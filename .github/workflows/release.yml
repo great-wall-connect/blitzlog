@@ -409,7 +409,13 @@ jobs:
           # GITHUB_TOKEN is consumed by 03-bake-images.sh to `docker login
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
-          GH_TOKEN_FOR_PACKER: ${{ secrets.GITHUB_TOKEN }}
+          # The workflow's own token by default — it is short-lived and
+          # scoped to this repo, and the workflow has `packages: write`.
+          # A repository secret overrides it when the automatic token
+          # cannot reach the package (the image lives in another repo,
+          # or the package linkage is not in place): a classic PAT with
+          # `read:packages` (and `write:packages` for the push).
+          GH_TOKEN_FOR_PACKER: ${{ secrets.PACKER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # -force skips the "Do you want to proceed?" prompt that Packer
@@ -1070,7 +1076,13 @@ jobs:
           # GITHUB_TOKEN is consumed by 03-bake-images.sh to `docker login
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
-          GH_TOKEN_FOR_PACKER: ${{ secrets.GITHUB_TOKEN }}
+          # The workflow's own token by default — it is short-lived and
+          # scoped to this repo, and the workflow has `packages: write`.
+          # A repository secret overrides it when the automatic token
+          # cannot reach the package (the image lives in another repo,
+          # or the package linkage is not in place): a classic PAT with
+          # `read:packages` (and `write:packages` for the push).
+          GH_TOKEN_FOR_PACKER: ${{ secrets.PACKER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # -force skips the "Do you want to proceed?" prompt that Packer

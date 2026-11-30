@@ -487,6 +487,10 @@ export SECURITY_TOKEN="$ALICLOUD_SECURITY_TOKEN"
 # same value the AWS bake uses — one file, both clouds (see
 # infra/packer.env). Packer reads a variable from the environment as
 # PACKER_VAR_<name>, so it does not have to be on the command line.
+#
+# CI does not need this file: the bake uses the workflow's own
+# GITHUB_TOKEN, and a repository secret named PACKER_GITHUB_TOKEN
+# overrides it when the automatic token cannot reach the package.
 source ../../packer.env
 
 packer build -force \
