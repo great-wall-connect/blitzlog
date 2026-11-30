@@ -34,6 +34,6 @@ packages/images/agent/.env.test
 typescript
 
 # Packer local-build artifacts
-infra/aws/packer/.env
+infra/packer.env
 infra/aws/packer/manifest.json
 typescript.*

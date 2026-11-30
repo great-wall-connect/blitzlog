@@ -483,6 +483,12 @@ packer init agent-ecs-ubuntu.pkr.hcl
 source ../../../scripts/aliyun-env.sh
 export SECURITY_TOKEN="$ALICLOUD_SECURITY_TOKEN"
 
+# The GitHub token the bake pulls the agent image with. It is the
+# same value the AWS bake uses — one file, both clouds (see
+# infra/packer.env). Packer reads a variable from the environment as
+# PACKER_VAR_<name>, so it does not have to be on the command line.
+source ../../packer.env
+
 packer build -force \
   -var environment=dev \
   -var stt_models_bucket=gwc-blitzlog-stt-models \
@@ -491,7 +497,6 @@ packer build -force \
   -var vswitch_id=vsw-j6cnyi1xrg6gbi3zc5ddg \
   -var zone_id=cn-hongkong-b \
   -var eip_id="$(cd ../../bootstrap && terraform output -raw packer_eip_id)" \
-  -var github_token="$(grep -oP 'GITHUB_TOKEN=\K\S+' ../../aws/packer/.env)" \
   agent-ecs-ubuntu.pkr.hcl
 ```
 

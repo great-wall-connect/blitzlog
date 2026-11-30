@@ -65,6 +65,13 @@ deregisters the AMI and deletes the snapshot the moment a build fails
 # Ubuntu dev
 cd infra/packer
 packer init agent-docker-ubuntu.pkr.hcl
+
+# The GitHub token the build pulls the agent image with — the same
+# value the Alicloud bake uses (infra/packer.env). Packer reads a
+# variable from the environment as PACKER_VAR_<name>, so it does not
+# have to be on the command line.
+source ../../packer.env
+
 packer build \
     -var "environment=dev" \
     -var-file=docker-images.pkrvars.hcl \
