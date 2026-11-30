@@ -33,5 +33,5 @@ PyJWT
 # runtime is AL2023 (new enough for the newer wheels), but pinning
 # both keeps the development environment installable — and the
 # Alicloud bundle is the one that cannot move.
-cryptography<44
+cryptography<51
 requests
