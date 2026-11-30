@@ -446,30 +446,40 @@ than failing the launch.
 
 ### Running the bake locally
 
-The CI job needs three repo variables — the VPC and the VSwitch the
-bake instance is launched into, and the elastic IP it gets its
-public address from:
+The CI job needs two repo variables — the VPC and the VSwitch the bake
+instance is launched into:
 
 ```bash
 gh variable set ALICLOUD_VPC_ID --body "$(cd infra/alicloud/bootstrap && terraform output -raw vpc_id)"
 gh variable set ALICLOUD_VSWITCH_ID --body vsw-j6cnyi1xrg6gbi3zc5ddg
-gh variable set ALICLOUD_EIP_ID --body "$(cd infra/alicloud/bootstrap && terraform output -raw packer_eip_id)"
 ```
 
 The VSwitch must be in a zone where the ARM64 instance type is
 offered (`cn-hongkong-b` and `cn-hongkong-d` today; `cn-hongkong-c`
 has no ARM64 spot inventory).
 
-The EIP is not optional. The build instance lives in a VPC, and the
-`alicloud-ecs` builder only reaches a VPC instance over an elastic
-IP — it cannot use the instance's own public IP, and it cannot
-allocate the EIP itself either: it sends the same
-`internet_max_bandwidth_out` to both the RunInstances call and the
-AllocateEipAddress call, and the two constraints collide (the EIP
-call rejects a bandwidth below 1, while any non-zero bandwidth makes
-ECS hand the instance an ECS-managed public IP that cannot be
-replaced by an EIP). The bootstrap stack therefore owns the EIP and
-the bake takes it as `-var eip_id=...`.
+The elastic IP is not optional, but it is not a repo variable either.
+The build instance lives in a VPC, and the `alicloud-ecs` builder only
+reaches a VPC instance over an elastic IP — it cannot use the
+instance's own public IP, and it cannot allocate the EIP itself
+either: it sends the same `internet_max_bandwidth_out` to both the
+RunInstances call and the AllocateEipAddress call, and the two
+constraints collide (the EIP call rejects a bandwidth below 1, while
+any non-zero bandwidth makes ECS hand the instance an ECS-managed
+public IP that cannot be replaced by an EIP). So the **bake job**
+allocates the EIP before the build and releases it after
+(`scripts/alicloud/bake-eip.sh`).
+
+Why not keep one EIP around permanently? Because a pay-as-you-go EIP
+bills an hourly **public IP retention fee** (the EIP configuration
+fee) from the moment it exists, and Alicloud only waives that fee
+while the EIP is directly bound to a VPC ECS instance — which it is
+for the ~20 minutes the bake runs, not for the rest of the month. A
+per-bake EIP costs one billed hour; a permanent one costs every hour
+of every day for an address the bake uses for minutes. (The traffic
+itself is negligible — under `PayByTraffic` the peak bandwidth is
+only a cap, and the international CDT allowance covers the bake's
+~600 MiB.)
 
 Locally, the same bake runs with:
 
@@ -490,6 +500,11 @@ export SECURITY_TOKEN="$ALICLOUD_SECURITY_TOKEN"
 # (infra/aws/packer/.env).
 source .env
 
+# The EIP: allocate one for this build, and release it afterwards.
+EIP_ID=$(../../../scripts/alicloud/bake-eip.sh allocate \
+  --name "blitzlog-packer-local" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["allocation_id"])')
+
 packer build -force \
   -var environment=dev \
   -var stt_models_bucket=gwc-blitzlog-stt-models \
@@ -497,9 +512,19 @@ packer build -force \
   -var vpc_id=vpc-j6csy1qafim6vio53korm \
   -var vswitch_id=vsw-j6cnyi1xrg6gbi3zc5ddg \
   -var zone_id=cn-hongkong-b \
-  -var eip_id="$(cd ../../bootstrap && terraform output -raw packer_eip_id)" \
+  -var eip_id="$EIP_ID" \
   agent-ecs-ubuntu.pkr.hcl
+
+# The Packer plugin unassociates the EIP when the build ends but never
+# releases it — that is the caller's job.
+../../../scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 ```
+
+If a build dies hard (a killed runner, a cancelled job), the EIP can
+be left behind. The nightly
+[`alicloud-bake-cleanup`](../.github/workflows/alicloud-bake-cleanup.yml)
+workflow reclaims bake resources — EIPs and build instances named
+`blitzlog-packer-*` — that are more than a day old.
 
 Two things the bake needs that the AWS leg does not:
 
@@ -667,14 +692,18 @@ on the instance (SSH in, or read it after the run).
 - **The Packer build instance's network** is resolved from the
   bootstrap stack's VPC: the bake passes `vpc_id`, `vswitch_id`,
   `zone_id` and `eip_id` explicitly, so the plugin does not create a
-  throwaway VPC of its own. In CI those come from the repo variables
-  `ALICLOUD_VPC_ID` / `ALICLOUD_VSWITCH_ID` / `ALICLOUD_EIP_ID`;
-  locally they are `-var` flags. The EIP is not optional: the
-  `alicloud-ecs` builder only reaches a VPC instance over an elastic
-  IP, and it cannot allocate one itself (its own EIP allocation and
-  the RunInstances call share one bandwidth setting, and the two
-  constraints contradict each other — see the troubleshooting rows
-  above). The source image is the newest ARM64 Ubuntu 26.04 in
+  throwaway VPC of its own. In CI the first three come from the repo
+  variables `ALICLOUD_VPC_ID` / `ALICLOUD_VSWITCH_ID`; locally they
+  are `-var` flags. The EIP is not optional, but it is not a
+  long-lived resource either: the `alicloud-ecs` builder only reaches
+  a VPC instance over an elastic IP, and it cannot allocate one itself
+  (its own EIP allocation and the RunInstances call share one
+  bandwidth setting, and the two constraints contradict each other —
+  see the troubleshooting rows above). The bake job therefore
+  allocates one per build and releases it when the build ends
+  (`scripts/alicloud/bake-eip.sh`), because a permanent EIP bills an
+  hourly public IP retention fee that only a VPC-bound EIP is exempt
+  from. The source image is the newest ARM64 Ubuntu 26.04 in
   the region (the agent container image is ARM64-only, so an x86
   source image would refuse to boot it).
 - **ECS purchases need an account-side approval.** This account

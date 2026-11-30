@@ -824,113 +824,26 @@ jobs:
         with:
           version: 1.16.1
 
-      # The Alicloud credentials. The `aliyun` CLI picks up the
-      # credentials the role assumption step exports (OIDC → STS →
-      # ALIBABA_CLOUD_ACCESS_KEY_ID / ALIBABA_CLOUD_ACCESS_KEY_SECRET /
-      # ALIBABA_CLOUD_SECURITY_TOKEN), so the Packer build and its
-      # post-processor share one session.
+      # The Alicloud credentials AND the `aliyun` CLI itself, in one
+      # step: the CLI is NOT on the GitHub runner image (the
+      # ubuntu-24.04/26.04 x64 and arm64 image readmes list no aliyun
+      # tool), and it authenticates only from a profile file — not from
+      # the ALIBABA_CLOUD_* environment variables.
       #
       # The role is provisioned by infra/alicloud/bootstrap/packer-role.tf.
       # The account id comes from a repo variable — the same shape the
       # AWS leg uses for vars.AWS_ACCOUNT_ID.
       #
-      # The action's inputs are `oidc-provider-arn` + `role-to-assume`
-      # + `audience` (NOT `role_arn` + `region` — those were the
-      # names of a different action). The `audience` must match the
-      # OIDC provider's client id, which the RAM console sets to
-      # sts.aliyuncs.com.
-      - name: Configure Alicloud credentials (OIDC) for Packer
-        id: aliyun-credentials
-        uses: aliyun/configure-aliyun-credentials-action@v1
+      # The composite action lives in .github/actions/alicloud-credentials
+      # because the nightly cleanup workflow (alicloud-bake-cleanup.yml)
+      # needs the exact same setup, and a second copy of the OIDC +
+      # profile dance would drift.
+      - name: Set up Alicloud credentials
+        uses: ./.github/actions/alicloud-credentials
         with:
-          oidc-provider-arn: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:oidc-provider/blitzlog
-          role-to-assume: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:role/blitzlog-packer-build-role
-          audience: sts.aliyuncs.com
-
-
-      - name: Export Alicloud credentials for the aliyun CLI
-        env:
-          ALIYUN_ACCESS_KEY_ID: ${{ steps.aliyun-credentials.outputs.aliyun-access-key-id }}
-          ALIYUN_ACCESS_KEY_SECRET: ${{ steps.aliyun-credentials.outputs.aliyun-access-key-secret }}
-          ALIYUN_SECURITY_TOKEN: ${{ steps.aliyun-credentials.outputs.aliyun-security-token }}
-        run: |
-          set -euo pipefail
-          if [ -z "${ALIYUN_ACCESS_KEY_ID:-}" ]; then
-            echo "FATAL: the Alicloud OIDC step produced no credentials." >&2
-            echo "  Check that vars.ALICLOUD_ACCOUNT_ID is set and that the" >&2
-            echo "  Alicloud OIDC provider + blitzlog-packer-build-role exist." >&2
-            exit 1
-          fi
-
-          # The `aliyun` CLI is not installed on the runner by
-          # default, and the step that resolves the bake network and
-          # the source image calls it.
-          #
-          # The ARM64 build: this job runs on an arm64 runner (the
-          # baked image is arm64-only), so the arm64 tarball — the
-          # same one the baked host image installs
-          # (infra/alicloud/packer/scripts-ecs-ubuntu/01-system.sh) —
-          # or the CLI cannot execute here at all ("Exec format
-          # error").
-          #
-          # The install runs in a subshell: a `cd` here would change
-          # the step's working directory.
-          if ! command -v aliyun >/dev/null 2>&1; then
-            (
-              cd /tmp
-              curl -fsSL -o aliyun-cli.tgz \
-                https://aliyuncli.alicdn.com/aliyun-cli-linux-3.5.4-arm64.tgz
-              tar -xzf aliyun-cli.tgz
-              sudo mv aliyun /usr/local/bin/aliyun
-              sudo chmod +x /usr/local/bin/aliyun
-              rm -f aliyun-cli.tgz
-            )
-          fi
-          {
-            echo "ALIBABA_CLOUD_ACCESS_KEY_ID=${ALIYUN_ACCESS_KEY_ID}"
-            echo "ALIBABA_CLOUD_ACCESS_KEY_SECRET=${ALIYUN_ACCESS_KEY_SECRET}"
-            echo "ALIBABA_CLOUD_SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
-            # The Packer alicloud plugin reads the access key from
-            # ALICLOUD_ACCESS_KEY / ALICLOUD_SECRET_KEY, and the STS
-            # token from SECURITY_TOKEN (not ALICLOUD_SECURITY_TOKEN).
-            echo "ALICLOUD_ACCESS_KEY=${ALIYUN_ACCESS_KEY_ID}"
-            echo "ALICLOUD_SECRET_KEY=${ALIYUN_ACCESS_KEY_SECRET}"
-            echo "SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
-            echo "ALIBABA_CLOUD_REGION=${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}"
-            echo "ALICLOUD_REGION=${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}"
-          } >> "$GITHUB_ENV"
-
-          # The aliyun CLI does NOT read the ALIBABA_CLOUD_*
-          # environment variables for authentication — it needs a
-          # profile file, and for STS credentials that profile must be
-          # in "StsToken" mode (an "AK" profile drops the token and the
-          # API rejects the request with MissingSecurityToken). The
-          # 05-publish-ami-id.sh post-processor runs `aliyun oos
-          # CreateSecretParameter`, so without this profile the bake
-          # would publish nothing.
-          mkdir -p "$HOME/.aliyun"
-          ALIYUN_ACCESS_KEY_ID="$ALIYUN_ACCESS_KEY_ID" \
-          ALIYUN_ACCESS_KEY_SECRET="$ALIYUN_ACCESS_KEY_SECRET" \
-          ALIYUN_SECURITY_TOKEN="$ALIYUN_SECURITY_TOKEN" \
-          ALICLOUD_REGION="${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}" \
-          python3 - <<'PY'
-          import json
-          import os
-          profile = {
-              "name": "default",
-              "mode": "StsToken",
-              "access_key_id": os.environ["ALIYUN_ACCESS_KEY_ID"],
-              "access_key_secret": os.environ["ALIYUN_ACCESS_KEY_SECRET"],
-              "sts_token": os.environ["ALIYUN_SECURITY_TOKEN"],
-              "region_id": os.environ["ALICLOUD_REGION"],
-              "output_format": "json",
-              "language": "en",
-          }
-          path = os.path.expanduser("~/.aliyun/config.json")
-          with open(path, "w", encoding="utf-8") as fh:
-              json.dump({"current": "default", "profiles": [profile], "meta_path": ""}, fh)
-          os.chmod(path, 0o600)
-          PY
+          account-id: ${{ vars.ALICLOUD_ACCOUNT_ID }}
+          role-name: blitzlog-packer-build-role
+          region: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
 
       - name: Resolve Packer vars from mode
         id: packer-vars
@@ -999,7 +912,6 @@ jobs:
           # "not set" even though it is.
           ALICLOUD_VPC_ID: ${{ vars.ALICLOUD_VPC_ID }}
           ALICLOUD_VSWITCH_ID: ${{ vars.ALICLOUD_VSWITCH_ID }}
-          ALICLOUD_EIP_ID: ${{ vars.ALICLOUD_EIP_ID }}
         run: |
           set -euo pipefail
           if [ -z "${ALICLOUD_VPC_ID:-}" ]; then
@@ -1012,13 +924,6 @@ jobs:
             echo "FATAL: vars.ALICLOUD_VSWITCH_ID is not set." >&2
             echo "  It must be a VSwitch in a zone where the ARM64" >&2
             echo "  instance type is offered (cn-hongkong-b / -d)." >&2
-            exit 1
-          fi
-          if [ -z "${ALICLOUD_EIP_ID:-}" ]; then
-            echo "FATAL: vars.ALICLOUD_EIP_ID is not set." >&2
-            echo "  The build instance is in a VPC, and the Packer" >&2
-            echo "  builder only reaches it over an elastic IP:" >&2
-            echo "    cd infra/alicloud/bootstrap && terraform output packer_eip_id" >&2
             exit 1
           fi
           VSWITCH_ID="$ALICLOUD_VSWITCH_ID"
@@ -1055,7 +960,45 @@ jobs:
           echo "vswitch_id=$VSWITCH_ID"     >> "$GITHUB_OUTPUT"
           echo "zone_id=$ZONE_ID"           >> "$GITHUB_OUTPUT"
           echo "source_image_id=$SOURCE_IMAGE" >> "$GITHUB_OUTPUT"
-          echo "Bake placement: vpc=$ALICLOUD_VPC_ID vswitch=$VSWITCH_ID zone=$ZONE_ID image=$SOURCE_IMAGE eip=$ALICLOUD_EIP_ID"
+          echo "Bake placement: vpc=$ALICLOUD_VPC_ID vswitch=$VSWITCH_ID zone=$ZONE_ID image=$SOURCE_IMAGE"
+
+      # The build instance's public address.
+      #
+      # The `alicloud-ecs` builder only reaches a VPC instance over an
+      # elastic IP, and it cannot allocate one itself: it sends the
+      # same `internet_max_bandwidth_out` to both the RunInstances call
+      # and the AllocateEipAddress call, and the two API constraints
+      # contradict each other (AllocateEipAddress rejects a bandwidth
+      # below 1, while any non-zero bandwidth makes ECS hand the
+      # instance an ECS-managed public IP that cannot be replaced with
+      # an EIP). So the EIP comes from here.
+      #
+      # It is allocated per bake and released when the bake ends (see
+      # the release step below) rather than living in the bootstrap
+      # stack: a pay-as-you-go EIP bills an hourly public IP retention
+      # fee from the moment it exists, and Alicloud only waives that
+      # fee while the EIP is directly bound to a VPC ECS instance —
+      # which it is for the ~20 minutes the bake runs, not for the rest
+      # of the month.
+      #
+      # The name carries the run id so that a leaked EIP is
+      # identifiable — and reclaimable by the nightly cleanup workflow.
+      - name: Allocate the bake EIP
+        id: allocate-eip
+        env:
+          ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+        run: |
+          set -euo pipefail
+          EIP_JSON=$(scripts/alicloud/bake-eip.sh allocate \
+            --name "blitzlog-packer-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          echo "$EIP_JSON"
+          EIP_ID=$(printf '%s' "$EIP_JSON" \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin).get("allocation_id", ""))')
+          if [ -z "$EIP_ID" ]; then
+            echo "FATAL: the EIP allocation returned no allocation id." >&2
+            exit 1
+          fi
+          echo "eip_id=$EIP_ID" >> "$GITHUB_OUTPUT"
 
       - name: Packer init
         working-directory: infra/alicloud/packer
@@ -1063,6 +1006,11 @@ jobs:
 
       - name: Packer build (bake ECS image, publish id to OOS)
         id: packer
+        # The template is relative to the working directory, and so is
+        # the manifest: the `manifest` post-processor writes
+        # manifest.json into the CWD and the shell-local
+        # post-processor (05-publish-ami-id.sh) reads it from there.
+        working-directory: infra/alicloud/packer
         env:
           BLITZLOG_ENV: ${{ steps.packer-vars.outputs.blitzlog_env }}
           STT_BUCKET: ${{ steps.packer-vars.outputs.stt_bucket }}
@@ -1072,7 +1020,7 @@ jobs:
           VSWITCH_ID: ${{ steps.bake-network.outputs.vswitch_id }}
           ZONE_ID: ${{ steps.bake-network.outputs.zone_id }}
           SOURCE_IMAGE_ID: ${{ steps.bake-network.outputs.source_image_id }}
-          EIP_ID: ${{ vars.ALICLOUD_EIP_ID }}
+          EIP_ID: ${{ steps.allocate-eip.outputs.eip_id }}
           # GITHUB_TOKEN is consumed by 03-bake-images.sh to `docker login
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
@@ -1116,6 +1064,31 @@ jobs:
           echo "Baked ECS image: $IMAGE_ID"
           echo "Published to /blitzlog/${BLITZLOG_ENV}/agent-ami-id-ecs-ubuntu via the Packer post-processor (05-publish-ami-id.sh)."
           echo "image_id=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+
+      # Release the EIP, whatever the bake's outcome.
+      #
+      # The Packer plugin unassociates the EIP when the build ends
+      # cleanly but never releases it — a caller-supplied EIP is not the
+      # plugin's to release — and a build that died mid-flight leaves it
+      # bound to an instance that no longer exists. The release step
+      # unbinds first, then releases.
+      #
+      # `if: always()` is the whole point: a failed bake must not leave
+      # a billable EIP behind. The nightly cleanup workflow
+      # (alicloud-bake-cleanup.yml) is the backstop for the case where
+      # the runner itself dies and this step never runs at all.
+      - name: Release the bake EIP
+        if: always()
+        env:
+          ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+          EIP_ID: ${{ steps.allocate-eip.outputs.eip_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EIP_ID:-}" ]; then
+            echo "No EIP was allocated; nothing to release."
+            exit 0
+          fi
+          scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 
   deploy:
     name: Apply terraform (${{ needs.release.outputs.mode == 'release' && 'prod' || 'dev' }})

@@ -124,10 +124,21 @@ resource "alicloud_ram_policy" "packer_build" {
         #
         # The list is the plugin's own documented minimum
         # (packer-plugin-alicloud's builder/alicloud-ecs README) plus
-        # the tag verbs this builder uses. The VPC / security-group /
-        # EIP verbs are needed because the plugin creates the build
-        # instance's own temporary security group and EIP rather than
-        # reusing a pre-existing one.
+        # the tag verbs this builder uses. The VPC / security-group
+        # verbs are needed because the plugin creates the build
+        # instance's own temporary security group rather than reusing
+        # a pre-existing one.
+        #
+        # The EIP verbs are the bake's, not the plugin's: the plugin
+        # cannot allocate the EIP itself (its AllocateEipAddress call
+        # and its RunInstances call share one bandwidth setting, and
+        # the two API constraints contradict each other), so the bake
+        # job allocates the EIP before the build and releases it after
+        # — see scripts/alicloud/bake-eip.sh. The Describe verbs are
+        # what both halves need: the plugin looks the EIP up before
+        # associating it, and the release step polls for the EIP to
+        # reach the Available state (ReleaseEipAddress only accepts
+        # an EIP in that state).
         Sid    = "AllowECSImageCreation"
         Effect = "Allow"
         Action = [
@@ -144,6 +155,7 @@ resource "alicloud_ram_policy" "packer_build" {
           "ecs:DescribeKeyPairs",
           "ecs:DescribeDisks",
           "ecs:DescribeImageFromFamily",
+          "ecs:DescribeEipAddresses",
           "ecs:CreateKeyPair",
           "ecs:DeleteKeyPairs",
           "ecs:ImportKeyPair",
@@ -168,6 +180,10 @@ resource "alicloud_ram_policy" "packer_build" {
           "ecs:TerminateInstances",
           "ecs:CreateInstance",
           "ecs:DeleteInstance",
+          # The plural form is the cleanup sweep's: it terminates a
+          # build instance a dead runner left behind
+          # (scripts/alicloud/sweep-bake-resources.sh).
+          "ecs:DeleteInstances",
           "ecs:RebootInstance",
           "ecs:RenewInstance",
           "ecs:AllocatePublicIpAddress",
@@ -181,6 +197,7 @@ resource "alicloud_ram_policy" "packer_build" {
           "vpc:DescribeVSwitches",
           "vpc:CreateVSwitch",
           "vpc:DeleteVSwitch",
+          "vpc:DescribeEipAddresses",
           "vpc:AllocateEipAddress",
           "vpc:AssociateEipAddress",
           "vpc:UnassociateEipAddress",

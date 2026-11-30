@@ -60,9 +60,14 @@ sudo apt-get install -y --no-install-recommends docker-ce docker-ce-cli containe
 #
 # The build instance's arch follows the instance type the caller
 # chose, so the tarball is selected from `uname -m` rather than
-# assumed. Aliyun publishes a versioned arm64 tarball too (only
-# `aliyun-cli-linux-latest-arm64.tgz`), so the arm64 branch uses the
-# floating "latest" name.
+# assumed. Both arches get the SAME pinned version — the release
+# workflow's Alicloud jobs install the same build, so the runner and
+# the baked host cannot drift apart.
+#
+# 3.5.4: the arm64 branch used to take the floating "latest" name
+# (Aliyun publishes no versioned arm64 tarball for the 3.0.6 series —
+# 3.0.6-arm64 is a 404), and the x86_64 branch took 3.0.6, a
+# December-2018 build that predates the OOS Parameter Store API.
 if ! command -v aliyun >/dev/null 2>&1; then
     echo "Installing aliyun CLI..."
     cd /tmp

@@ -666,7 +666,8 @@ class TestAlicloudTemplateMatchesTheBuilderSchema(unittest.TestCase):
         bandwidth below 1 (`IllegalParam.Bandwidth`), while a
         non-zero bandwidth makes ECS hand the instance an ECS-managed
         public IP that cannot be replaced by an EIP. So the EIP comes
-        in from outside."""
+        in from outside — the bake job allocates one per build and
+        releases it when the build ends."""
         self.assertIn(
             "eip_id",
             self.template,

@@ -141,7 +141,15 @@ class TestAlicloudWorkflowStepsGetTheirInputs(unittest.TestCase):
             if "aliyun " not in run:
                 continue
             job_text = yaml.safe_dump(self.workflows[wf_name]["jobs"][job_name])
-            if "config.json" not in job_text and "configure set" not in job_text:
+            if (
+                "config.json" not in job_text
+                and "configure set" not in job_text
+                # The shared credentials action writes the profile
+                # (.github/actions/alicloud-credentials): the bake job
+                # and the nightly cleanup workflow both call it, so the
+                # profile lives there rather than in either job.
+                and "alicloud-credentials" not in job_text
+            ):
                 problems.append(
                     f"{wf_name}:{job_name}: step {step.get('name')!r} calls the "
                     "aliyun CLI but no step in the job writes its profile"

@@ -857,7 +857,7 @@ class TestAlicloudNetworkIsOwnedByTheBootstrap(unittest.TestCase):
         )
 
 
-class TestAlicloudPackerEipIsOwnedByTheBootstrap(unittest.TestCase):
+class TestAlicloudBakeEipIsOwnedByTheBakeJob(unittest.TestCase):
     """The `alicloud-ecs` builder reaches a VPC instance over an
     elastic IP, and it cannot allocate one itself.
 
@@ -869,74 +869,120 @@ class TestAlicloudPackerEipIsOwnedByTheBootstrap(unittest.TestCase):
     ("natpublicip"), which Alicloud refuses to replace with an EIP
     (`EIP_CAN_NOT_ASSOCIATE_WITH_PUBLIC_IP`).
 
-    So the bootstrap stack owns the EIP and the bake takes it in as
-    `eip_id`.
+    So the EIP has to come from outside the builder — and it must not
+    be a long-lived resource. A pay-as-you-go EIP bills an hourly
+    "public IP retention fee" (the EIP configuration fee) from the
+    moment it is allocated, and Alicloud only waives that fee while
+    the EIP is directly bound to a VPC ECS instance. A permanently
+    allocated EIP therefore bills every hour of every day for an
+    address the bake uses for ~20 minutes.
+
+    So the bake job owns the EIP's whole lifecycle: allocate, bake,
+    release.
     """
 
     @classmethod
     def setUpClass(cls):
-        cls.eip = _read(os.path.join(ALICLOUD_BOOTSTRAP, "eip.tf"))
+        import yaml
+
+        cls.bootstrap_sources = "\n".join(
+            _read(os.path.join(ALICLOUD_BOOTSTRAP, name))
+            for name in sorted(os.listdir(ALICLOUD_BOOTSTRAP))
+            if name.endswith(".tf")
+        )
         cls.outputs = _read(os.path.join(ALICLOUD_BOOTSTRAP, "outputs.tf"))
+        cls.policy = _read(os.path.join(ALICLOUD_BOOTSTRAP, "packer-role.tf"))
         cls.template = _read(
             os.path.join(REPO_ROOT, "infra/alicloud/packer/agent-ecs-ubuntu.pkr.hcl")
         )
         cls.workflow = _read(RELEASE_YML)
+        cls.job = yaml.safe_load(cls.workflow)["jobs"]["alicloud-packer"]
 
-    def test_bootstrap_creates_the_eip(self):
-        self.assertIn(
-            'resource "alicloud_eip_address" "packer"',
-            self.eip,
-            "the bootstrap stack must own the EIP — the builder cannot "
-            "allocate one itself",
+    def test_the_bootstrap_stack_does_not_own_an_eip(self):
+        """A Terraform-owned EIP bills the retention fee for as long as
+        it exists — which is forever, for an address the bake uses for
+        minutes. The bake allocates its own."""
+        self.assertNotIn(
+            "alicloud_eip_address",
+            self.bootstrap_sources,
+            "the bootstrap stack must not own a long-lived elastic IP — "
+            "it bills an hourly public IP retention fee for as long as it "
+            "exists",
         )
 
-    def test_eip_is_pay_as_you_go_by_traffic(self):
-        """An international account can only buy a pay-as-you-go EIP
-        billed by traffic — the `PayByBandwidth` combination fails with
-        `COMMODITY.INVALID_COMPONENT`. Billed by traffic, an idle EIP
-        costs nothing."""
-        self.assertRegex(
-            self.eip,
-            r'payment_type\s*=\s*"PayAsYouGo"',
-            "the EIP must be pay-as-you-go — a subscription EIP cannot be "
-            "created by the provider",
-        )
-        self.assertRegex(
-            self.eip,
-            r'internet_charge_type\s*=\s*"PayByTraffic"',
-            "an international account can only buy an EIP billed by " "traffic",
-        )
-
-    def test_the_eip_id_is_published(self):
-        self.assertIn(
+    def test_the_bootstrap_stack_does_not_publish_an_eip_id(self):
+        self.assertNotIn(
             "packer_eip_id",
             self.outputs,
-            "the operator (and the CI job) needs the EIP id to hand it " "to the bake",
-        )
-        self.assertRegex(
-            self.outputs,
-            r"alicloud_eip_address\.packer\.id",
-            "the output must be the EIP's id",
+            "the EIP id is per-build now; a stack output would point at "
+            "an address that no longer exists",
         )
 
-    def test_the_bake_takes_the_eip(self):
+    def test_the_bake_job_allocates_the_eip(self):
+        self.assertIn(
+            "bake-eip.sh allocate",
+            self.workflow,
+            "the bake job must allocate the EIP the build instance gets "
+            "its public address from",
+        )
+
+    def test_the_bake_job_releases_the_eip(self):
+        self.assertIn(
+            "bake-eip.sh release",
+            self.workflow,
+            "the bake job must release the EIP when the build ends — an "
+            "unassociated EIP bills the retention fee",
+        )
+
+    def test_the_release_step_runs_even_when_the_bake_fails(self):
+        """A failed bake must not leave a billable EIP behind."""
+        release = next(
+            step
+            for step in self.job["steps"]
+            if step.get("name") == "Release the bake EIP"
+        )
+        self.assertEqual(
+            str(release.get("if", "")).strip(),
+            "always()",
+            "the release step must run on every bake outcome — otherwise "
+            "a failed bake leaks a billable EIP",
+        )
+
+    def test_the_ci_job_no_longer_reads_an_eip_repo_variable(self):
+        """A repo variable would point at a single, permanent EIP — the
+        exact thing this change removes."""
+        self.assertNotIn(
+            "ALICLOUD_EIP_ID",
+            self.workflow,
+            "the EIP is allocated per build; a repo variable would pin it "
+            "to one long-lived address",
+        )
+
+    def test_the_pack_role_can_manage_the_bake_eip(self):
+        """The plugin looks the EIP up before associating it, and the
+        release step polls for the Available state before releasing it.
+        Without the Describe verbs both fail with Forbidden. The
+        cleanup sweep additionally terminates a leaked build instance."""
+        for action in (
+            "ecs:DescribeEipAddresses",
+            "vpc:DescribeEipAddresses",
+            "ecs:DeleteInstances",
+        ):
+            self.assertIn(
+                action,
+                self.policy,
+                f"{action} must be granted — the plugin queries the EIP "
+                "before associating it, the release step polls for the "
+                "Available state, and the cleanup sweep terminates a "
+                "leaked build instance",
+            )
+
+    def test_the_bake_still_takes_the_eip(self):
         self.assertIn(
             "eip_id",
             self.template,
             "the bake must pass the EIP to the builder — it is the "
             "instance's only public address",
-        )
-
-    def test_the_ci_job_passes_the_eip(self):
-        self.assertIn(
-            "ALICLOUD_EIP_ID",
-            self.workflow,
-            "the CI bake job must read the EIP id from a repo variable",
-        )
-        self.assertIn(
-            '-var "eip_id=${EIP_ID}"',
-            self.workflow,
-            "the CI bake job must pass the EIP id to Packer",
         )
 
 

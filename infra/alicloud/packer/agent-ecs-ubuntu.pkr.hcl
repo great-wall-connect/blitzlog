@@ -78,7 +78,7 @@ variable "zone_id" {
 
 variable "eip_id" {
   type        = string
-  description = "ID of the elastic IP the build instance gets its public address from (e.g. `eip-j6c...`). Required: the builder only reaches a VPC instance over an EIP, and it cannot allocate one itself — see the `eip_id` note on the source block. The bootstrap stack owns it: `cd infra/alicloud/bootstrap && terraform output packer_eip_id`."
+  description = "ID of the elastic IP the build instance gets its public address from (e.g. `eip-j6c...`). Required: the builder only reaches a VPC instance over an EIP, and it cannot allocate one itself — see the `eip_id` note on the source block. The bake job allocates it per build and releases it when the build ends (scripts/alicloud/bake-eip.sh)."
 }
 
 variable "ecs_ram_role_name" {
@@ -113,10 +113,17 @@ source "alicloud-ecs" "ubuntu" {
   # ("EIP_CAN_NOT_ASSOCIATE_WITH_PUBLIC_IP: instance already bind
   # natpublicip, cannot bind eip").
   #
-  # So the EIP is created by the bootstrap stack and passed in here.
-  # The builder associates it with the build instance and drops the
-  # association when the build ends; the EIP itself survives for the
-  # next bake.
+  # So the EIP is allocated by the bake job and passed in here. The
+  # builder associates it with the build instance and drops the
+  # association when the build ends; the bake job then releases it.
+  #
+  # It is allocated per build rather than owned by the bootstrap stack
+  # because a pay-as-you-go EIP bills an hourly public IP retention fee
+  # from the moment it exists, and Alicloud only waives that fee while
+  # the EIP is directly bound to a VPC ECS instance — which it is for
+  # the ~20 minutes the build runs, not for the rest of the month.
+  # (Under PayByTraffic billing the peak bandwidth is only a cap, so a
+  # wide one costs nothing unless it is used.)
   eip_id = var.eip_id
 
   # The build instance downloads the whisper model from OSS with
