@@ -67,10 +67,16 @@ cd infra/packer
 packer init agent-docker-ubuntu.pkr.hcl
 
 # The GitHub token the build pulls the agent image with — a classic
-# PAT with the `read:packages` scope. Packer reads a variable from
-# the environment as PACKER_VAR_<name>, so it does not have to be on
-# the command line. The Alicloud bake keeps its own copy of this
-# file (infra/alicloud/packer/.env).
+# PAT with the `read:packages` scope. The file exports it as
+# PKR_VAR_github_token, which is the prefix Packer reads a variable's
+# value from (PKR_VAR_, not PACKER_VAR_ — Packer has no such prefix).
+# The export matters: a plain assignment in a sourced file stays a
+# shell variable and never reaches Packer's own process.
+#
+#   export PKR_VAR_github_token=ghp_...
+#
+# The Alicloud bake keeps its own copy of this file
+# (infra/alicloud/packer/.env).
 source .env
 
 packer build \
