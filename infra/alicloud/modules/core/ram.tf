@@ -242,6 +242,9 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Effect = "Allow"
         Action = [
           "kms:Decrypt",
+          # The data key for a secret the function creates (the
+          # per-issue ephemeral token). Scoped to the one CMK.
+          "kms:GenerateDataKey",
         ]
         # The parameters are encrypted with the per-env CMK. OOS
         # decrypts them server-side, but Alicloud's own docs are
@@ -271,6 +274,35 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # parameter is missing or empty" — it is neither.
         Resource = [
           "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/*",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          # Writing an OOS parameter means writing the KMS secret
+          # behind it (`secret/oos/<parameter path>`): the secret has
+          # to be created, its value encrypted, and — on the update
+          # path the bot-pool lock and the ephemeral token take — the
+          # secret updated.
+          #
+          # The CI deploy role never needed these: it only CREATES
+          # the deploy-time parameters (the provider ignores changes
+          # to their value, so it never updates one). The function
+          # writes at runtime, and its first write failed with
+          # `Kms.SecretFailed` / `Forbidden.NoPermission` (the
+          # operation on the secret behind the ephemeral parameter
+          # was forbidden), and the webhook answered
+          # `EC2 launch failed`.
+          "kms:CreateSecret",
+          "kms:EncryptSecret",
+          "kms:UpdateSecret",
+          "kms:DeleteSecret",
+        ]
+        # Scoped to the two namespaces the function writes: the
+        # per-env ephemeral tokens and the per-user bot-pool locks.
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/ephemeral/*",
           "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
         ]
       },

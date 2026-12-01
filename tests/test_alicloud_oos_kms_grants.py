@@ -93,6 +93,18 @@ class TestAlicloudOosReadersCanDecryptTheServiceKey(unittest.TestCase):
         for name, path in self.ROLES:
             text = path.read_text()
             for actions, resources in self._statements_touching(text, "secret/oos"):
+                if any(
+                    action in actions
+                    for action in (
+                        "kms:CreateSecret",
+                        "kms:EncryptSecret",
+                        "kms:UpdateSecret",
+                    )
+                ):
+                    # A WRITE grant (the function's) is not a read
+                    # grant — it is checked by
+                    # TestTheFunctionCanWriteItsOosSecrets.
+                    continue
                 self.assertIn(
                     GET_SECRET_VALUE,
                     actions,
@@ -200,6 +212,111 @@ class TestAlicloudOosReadersCanDecryptTheServiceKey(unittest.TestCase):
                 f"the CI deploy role must not hold {verb} — it reads the "
                 "OOS parameters, it does not manage them",
             )
+
+
+class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
+    """The FC function WRITES OOS parameters at runtime: the per-issue
+    ephemeral GitHub token, and the per-user bot-pool locks.
+
+    Writing a parameter means writing the KMS secret behind it
+    (`secret/oos/<parameter path>`) — the secret has to be created,
+    its value encrypted, and (on the update path) the secret updated.
+    Without those verbs the write fails with
+
+        Kms.SecretFailed / Forbidden.NoPermission
+        This operation for acs:kms:<region>:<account>:secret/oos/
+        blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue> is forbidden
+
+    and the webhook answers "EC2 launch failed" — the read grant
+    (`kms:GetSecretValue`) is not enough.
+
+    The CI deploy role never needed them: it only CREATES the
+    deploy-time parameters (the provider's `ignore_changes = [value]`
+    means it never updates one).
+    """
+
+    WRITE_ACTIONS = (
+        "kms:CreateSecret",
+        "kms:EncryptSecret",
+        "kms:UpdateSecret",
+    )
+
+    @staticmethod
+    def _statements_touching(text: str, resource_prefix: str):
+        return [
+            (actions, resources)
+            for actions, resources in _statements(text)
+            if any(resource_prefix in resource for resource in resources)
+        ]
+
+    @classmethod
+    def _write_grants(cls, text: str, resource_fragment: str):
+        """The statements that GRANT a write on a matching resource."""
+        return [
+            (actions, resources)
+            for actions, resources in cls._statements_touching(text, "secret/oos/")
+            if any(resource_fragment in resource for resource in resources)
+            and any(action in actions for action in cls.WRITE_ACTIONS)
+        ]
+
+    def test_the_function_role_can_write_the_ephemeral_secrets(self):
+        text = CORE_RAM.read_text()
+        matching = self._write_grants(text, "ephemeral")
+        self.assertTrue(
+            matching,
+            "the FC execution role must be able to write the OOS secrets "
+            "behind the per-issue ephemeral tokens — the read grant "
+            "(`kms:GetSecretValue`) does not cover a write",
+        )
+        for actions, resources in matching:
+            for action in self.WRITE_ACTIONS:
+                self.assertIn(
+                    action,
+                    actions,
+                    f"the FC execution role's ephemeral-secret grant "
+                    f"{actions} on {resources} must include {action}",
+                )
+
+    def test_the_function_role_can_write_the_bot_pool_locks(self):
+        """The bot-pool locks live under the per-user namespace and
+        are written (and released) by the same function."""
+        text = CORE_RAM.read_text()
+        matching = self._write_grants(text, "users")
+        self.assertTrue(
+            matching,
+            "the FC execution role must be able to write the bot-pool "
+            "locks — they are created and released at runtime",
+        )
+        for actions, resources in matching:
+            for action in self.WRITE_ACTIONS:
+                self.assertIn(
+                    action,
+                    actions,
+                    f"the FC execution role's bot-pool grant {actions} on "
+                    f"{resources} must include {action}",
+                )
+
+    def test_the_write_grant_is_scoped_to_the_namespaces_it_writes(self):
+        """The grant must not cover every secret in the account: the
+        function writes the per-env ephemeral tokens and the per-user
+        bot-pool locks, and nothing else."""
+        text = CORE_RAM.read_text()
+        for actions, resources in self._statements_touching(text, "secret/oos/"):
+            if not any(
+                action in actions
+                for action in (
+                    "kms:CreateSecret",
+                    "kms:EncryptSecret",
+                    "kms:UpdateSecret",
+                )
+            ):
+                continue
+            for resource in resources:
+                self.assertTrue(
+                    "ephemeral" in resource or "users" in resource,
+                    f"the write grant {actions} covers {resource}, which is "
+                    "neither the ephemeral-token nor the bot-pool namespace",
+                )
 
 
 if __name__ == "__main__":
