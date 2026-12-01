@@ -60,13 +60,13 @@ variable "instance_type" {
 
 variable "vpc_id" {
   type        = string
-  description = "VPC for the build instance. Empty means 'let the plugin create one' — which it cannot do without vpc:CreateVpc, so pass the bootstrap stack's VPC."
+  description = "VPC for the build instance. LEAVE IT EMPTY: the plugin's 'use an existing VPC' path looks the VPC up with DescribeVpcs and comes up empty, and the build then aborts with 'The specified vpc {...} doesn't exist'. With no VPC the plugin creates a throwaway one (the packer role has vpc:CreateVpc) and deletes it with the build."
   default     = ""
 }
 
 variable "vswitch_id" {
   type        = string
-  description = "VSwitch for the build instance, inside `vpc_id`. Must be in a zone where the ARM64 instance type is offered."
+  description = "VSwitch for the build instance, inside `vpc_id`. Leave it empty too — the plugin makes its own VSwitch in `zone_id`. Only `zone_id` has to be passed: the ARM64 instance type must be offered there."
   default     = ""
 }
 

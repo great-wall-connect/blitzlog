@@ -902,7 +902,7 @@ jobs:
       # variables so the bake lands in the same network the agent
       # instances run in — the Packer builder would otherwise create
       # a throwaway VPC it cannot create without vpc:CreateVpc.
-      - name: Resolve Alicloud bake network + source image
+      - name: Resolve Alicloud bake zone + source image
         id: bake-network
         env:
           ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
@@ -910,34 +910,35 @@ jobs:
           # one the script reads has to be mapped in here, or the
           # script sees an empty value and reports the variable as
           # "not set" even though it is.
-          ALICLOUD_VPC_ID: ${{ vars.ALICLOUD_VPC_ID }}
           ALICLOUD_VSWITCH_ID: ${{ vars.ALICLOUD_VSWITCH_ID }}
         run: |
           set -euo pipefail
-          if [ -z "${ALICLOUD_VPC_ID:-}" ]; then
-            echo "FATAL: vars.ALICLOUD_VPC_ID is not set." >&2
-            echo "  Set it to the VPC the agent instances run in:" >&2
-            echo "    cd infra/alicloud/bootstrap && terraform output vpc_id" >&2
-            exit 1
-          fi
           if [ -z "${ALICLOUD_VSWITCH_ID:-}" ]; then
             echo "FATAL: vars.ALICLOUD_VSWITCH_ID is not set." >&2
             echo "  It must be a VSwitch in a zone where the ARM64" >&2
             echo "  instance type is offered (cn-hongkong-b / -d)." >&2
             exit 1
           fi
-          VSWITCH_ID="$ALICLOUD_VSWITCH_ID"
 
-          # The zone the VSwitch sits in — the builder needs both.
-          # No `--output json`: aliyun CLI 3.x's `--output` is the
-          # TABLE formatter (`--output cols=Field1,Field2`) and rejects
-          # `json`; the CLI's default output is already JSON.
-          ZONE_ID=$(aliyun ecs DescribeVSwitches \
+          # The zone the VSwitch sits in — the builder needs the ZONE,
+          # and only the zone: the build instance gets its own VPC
+          # (the plugin's "use an existing VPC" path looks the VPC up
+          # and comes up empty, so the bake lets the plugin make one
+          # and delete it with the build).
+          #
+          # The VSwitch lookup is in the VPC product, not ECS:
+          # `aliyun ecs DescribeVSwitches` is not an API the ECS
+          # product exposes — the CLI rejects it outright ("not a
+          # valid api"). No `--output json`: aliyun CLI 3.x's
+          # `--output` is the TABLE formatter (`--output
+          # cols=Field1,Field2`) and rejects `json`; the CLI's
+          # default output is already JSON.
+          ZONE_ID=$(aliyun vpc DescribeVSwitches \
             --RegionId "$ALICLOUD_REGION" \
-            --VSwitchId "$VSWITCH_ID" \
+            --VSwitchId "$ALICLOUD_VSWITCH_ID" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["VSwitches"]["VSwitch"][0]["ZoneId"])')
           if [ -z "$ZONE_ID" ]; then
-            echo "FATAL: could not resolve the zone of VSwitch $VSWITCH_ID" >&2
+            echo "FATAL: could not resolve the zone of VSwitch $ALICLOUD_VSWITCH_ID" >&2
             exit 1
           fi
 
@@ -956,11 +957,9 @@ jobs:
             exit 1
           fi
 
-          echo "vpc_id=$ALICLOUD_VPC_ID"   >> "$GITHUB_OUTPUT"
-          echo "vswitch_id=$VSWITCH_ID"     >> "$GITHUB_OUTPUT"
           echo "zone_id=$ZONE_ID"           >> "$GITHUB_OUTPUT"
           echo "source_image_id=$SOURCE_IMAGE" >> "$GITHUB_OUTPUT"
-          echo "Bake placement: vpc=$ALICLOUD_VPC_ID vswitch=$VSWITCH_ID zone=$ZONE_ID image=$SOURCE_IMAGE"
+          echo "Bake placement: zone=$ZONE_ID image=$SOURCE_IMAGE (the builder makes its own VPC)"
 
       # The build instance's public address.
       #
@@ -1016,8 +1015,6 @@ jobs:
           STT_BUCKET: ${{ steps.packer-vars.outputs.stt_bucket }}
           AGENT_IMAGE_TAG: ${{ steps.packer-vars.outputs.agent_image_tag }}
           ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
-          VPC_ID: ${{ steps.bake-network.outputs.vpc_id }}
-          VSWITCH_ID: ${{ steps.bake-network.outputs.vswitch_id }}
           ZONE_ID: ${{ steps.bake-network.outputs.zone_id }}
           SOURCE_IMAGE_ID: ${{ steps.bake-network.outputs.source_image_id }}
           EIP_ID: ${{ steps.allocate-eip.outputs.eip_id }}
@@ -1041,8 +1038,6 @@ jobs:
               -var "stt_models_bucket=${STT_BUCKET}" \
               -var "github_token=${GH_TOKEN_FOR_PACKER}" \
               -var "alicloud_region=${ALICLOUD_REGION}" \
-              -var "vpc_id=${VPC_ID}" \
-              -var "vswitch_id=${VSWITCH_ID}" \
               -var "zone_id=${ZONE_ID}" \
               -var "source_image_id=${SOURCE_IMAGE_ID}" \
               -var "eip_id=${EIP_ID}" \

@@ -446,17 +446,25 @@ than failing the launch.
 
 ### Running the bake locally
 
-The CI job needs two repo variables — the VPC and the VSwitch the bake
+The CI job needs one repo variable — the VSwitch whose ZONE the bake
 instance is launched into:
 
 ```bash
-gh variable set ALICLOUD_VPC_ID --body "$(cd infra/alicloud/bootstrap && terraform output -raw vpc_id)"
 gh variable set ALICLOUD_VSWITCH_ID --body vsw-j6cnyi1xrg6gbi3zc5ddg
 ```
 
 The VSwitch must be in a zone where the ARM64 instance type is
 offered (`cn-hongkong-b` and `cn-hongkong-d` today; `cn-hongkong-c`
 has no ARM64 spot inventory).
+
+The bake does **not** run the build instance in the agent VPC, and
+that is deliberate: the packer plugin's "use an existing VPC" path
+looks the VPC up with `DescribeVpcs`, comes up empty, and aborts the
+build with *"The specified vpc {...} doesn't exist"* — even for a VPC
+that exists and that the API answers with when asked directly. With
+no VPC the plugin makes a throwaway one (the packer role has
+`vpc:CreateVpc`) and deletes it with the build. Only the ZONE
+matters, and the zone is read from the agent VPC's VSwitch.
 
 The elastic IP is not optional, but it is not a repo variable either.
 The build instance lives in a VPC, and the `alicloud-ecs` builder only
@@ -534,8 +542,6 @@ packer build -force \
   -var stt_models_bucket=gwc-blitzlog-stt-models \
   -var agent_image_tag=v0.7.0 \
   -var source_image_id="$SOURCE_IMAGE" \
-  -var vpc_id=vpc-j6csy1qafim6vio53korm \
-  -var vswitch_id=vsw-j6cnyi1xrg6gbi3zc5ddg \
   -var zone_id=cn-hongkong-b \
   -var eip_id="$EIP_ID" \
   agent-ecs-ubuntu.pkr.hcl
@@ -715,11 +721,12 @@ on the instance (SSH in, or read it after the run).
   token-refresh schedule group before it terminates the instance;
   there is nothing equivalent to delete here.
 - **The Packer build instance's network** is resolved from the
-  bootstrap stack's VPC: the bake passes `vpc_id`, `vswitch_id`,
-  `zone_id` and `eip_id` explicitly, so the plugin does not create a
-  throwaway VPC of its own. In CI the first three come from the repo
-  variables `ALICLOUD_VPC_ID` / `ALICLOUD_VSWITCH_ID`; locally they
-  are `-var` flags. The EIP is not optional, but it is not a
+  bootstrap stack's VPC: the bake passes `zone_id` and `eip_id`
+  explicitly. The plugin makes its own throwaway VPC and VSwitch (its
+  "use an existing VPC" path is broken — it aborts the build with
+  *"The specified vpc {...} doesn't exist"*), and the zone comes from
+  the agent VPC's VSwitch — the repo variable `ALICLOUD_VSWITCH_ID`
+  in CI, a `-var` flag locally. The EIP is not optional, but it is not a
   long-lived resource either: the `alicloud-ecs` builder only reaches
   a VPC instance over an elastic IP, and it cannot allocate one itself
   (its own EIP allocation and the RunInstances call share one
