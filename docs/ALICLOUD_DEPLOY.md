@@ -505,10 +505,29 @@ EIP_ID=$(../../../scripts/alicloud/bake-eip.sh allocate \
   --name "blitzlog-packer-local" \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["allocation_id"])')
 
+# The source image: the newest ARM64 Ubuntu 26.04 the region offers.
+# The template carries a default, but it is only a fallback —
+# Alicloud retires public images from the marketplace, and a retired
+# one fails the plugin's prevalidation ("No alicloud image was found
+# matching filters") before the build starts. Resolve it here, the way
+# the CI bake does.
+SOURCE_IMAGE=$(aliyun ecs DescribeImages \
+  --RegionId "${ALICLOUD_REGION:-cn-hongkong}" \
+  --ImageOwnerAlias system \
+  --Architecture arm64 \
+  --ImageName 'ubuntu_26_04_arm64*' \
+  --Status Available \
+  | python3 -c 'import sys,json; imgs=json.load(sys.stdin)["Images"]["Image"]; print(max((i["ImageId"] for i in imgs), default=""))')
+if [ -z "$SOURCE_IMAGE" ]; then
+  echo "FATAL: no ARM64 Ubuntu 26.04 image found in ${ALICLOUD_REGION:-cn-hongkong}." >&2
+  exit 1
+fi
+
 packer build -force \
   -var environment=dev \
   -var stt_models_bucket=gwc-blitzlog-stt-models \
   -var agent_image_tag=v0.7.0 \
+  -var source_image_id="$SOURCE_IMAGE" \
   -var vpc_id=vpc-j6csy1qafim6vio53korm \
   -var vswitch_id=vsw-j6cnyi1xrg6gbi3zc5ddg \
   -var zone_id=cn-hongkong-b \

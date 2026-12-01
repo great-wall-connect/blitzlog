@@ -48,8 +48,8 @@ variable "github_token" {
 
 variable "source_image_id" {
   type        = string
-  description = "The Alicloud-published Ubuntu image to build from, as an image ID (e.g. `ubuntu_26_04_arm64_20G_alibase_20261016.vhd`). The plugin's key is `source_image`; there is no `image_id`."
-  default     = "ubuntu_26_04_arm64_20G_alibase_20261016.vhd"
+  description = "The Alicloud-published Ubuntu image to build from, as an image ID (e.g. `ubuntu_26_04_arm64_20G_alibase_20261123.vhd`). The plugin's key is `source_image`; there is no `image_id`. The default is a fallback only: Alicloud retires public images from the marketplace, and a retired one fails the plugin's prevalidation (\"No alicloud image was found matching filters\") before the build starts — so resolve the newest ARM64 Ubuntu image at bake time and pass it in."
+  default     = "ubuntu_26_04_arm64_20G_alibase_20261123.vhd"
 }
 
 variable "instance_type" {
