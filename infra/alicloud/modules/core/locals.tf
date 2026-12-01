@@ -89,11 +89,41 @@ locals {
   # OSS key under the shared agent-logs bucket where the terraform
   # deployer uploads the per-env function-code zip. The function
   # cold-starts from here (see alicloud_oss_bucket_object.fc_code
-  # and alicloud_fcv3_function.handler in function_compute.tf). The
-  # fc execution role has oss:GetObject on this exact key only —
-  # see ram.tf's `oos:CreateSecretParameter` Sid's neighbour for the
-  # grant.
-  fc_code_object_key = "fc-code/${var.environment}/function.zip"
+  # and alicloud_fcv3_function.handler in function_compute.tf).
+  #
+  # The key carries the CODE VERSION, because FC pulls the zip from
+  # OSS when the function's code REFERENCE changes — and a fixed key
+  # means the reference never changes. The zip is then re-uploaded
+  # in place and the function keeps running the code it was created
+  # with: the fix is in the repository and in OSS, but not in the
+  # running function. (That is exactly what happened to the base64
+  # padding fix — the apply re-uploaded the zip, the function's
+  # codeChecksum did not move, and the webhook kept answering
+  # "GitHub App auth failed: Incorrect padding".)
+  #
+  # A content-addressed key makes a code change a reference change:
+  # the object is replaced under a new key, the function's reference
+  # changes with it, and FC pulls the new zip.
+  #
+  # The FC execution role has oss:GetObject on this env's `fc-code/`
+  # prefix — see ram.tf.
+  fc_code_object_key = "fc-code/${var.environment}/${local.lambda_code_version}/function.zip"
+
+  # A version string for the lambda bundle: a hash of the files the
+  # bundle is built from.
+  #
+  # `null_resource.lambda_build.triggers` holds the MD5 of every
+  # file that goes into the zip, so hashing the map gives a string
+  # that changes exactly when the bundle's content changes. The
+  # requirements are pinned with hashes (lambda/requirements-*.txt),
+  # so the dependency install is deterministic too.
+  #
+  # The zip's own MD5 would be the obvious alternative, but
+  # `archive_file` stamps the entries with the build directory's
+  # file mtimes, so the same sources produce a different zip on
+  # every apply — the key would change (and FC would re-pull a
+  # 23 MB object) for no reason.
+  lambda_code_version = md5(join(",", [for k, v in null_resource.lambda_build.triggers : "${k}=${v}"]))
 
   # MNS queue ARN format: acs:mns:<region>:<account-id>:/queues/<queue-name>
   # The data source returns queue names but not ARNs, so we build them.

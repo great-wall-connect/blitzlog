@@ -284,10 +284,13 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # function_compute.tf and the
         # code{oss_bucket_name=…,oss_object_name=…} block on
         # alicloud_fcv3_function.handler). The grant is restricted to
-        # the per-env key so the role cannot read other paths under
-        # the agent-logs bucket. The deploy-time AK that uploads the
-        # zip is the bucket owner; it does not need a RAM grant.
-        Resource = "${local.agent_logs_bucket_arn}/${local.fc_code_object_key}"
+        # this env's `fc-code/` prefix so the role cannot read other
+        # paths under the agent-logs bucket. The prefix (rather than
+        # one exact key) because the key carries the code version —
+        # see `local.fc_code_object_key`. The deploy-time AK that
+        # uploads the zip is the bucket owner; it does not need a RAM
+        # grant.
+        Resource = "${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*"
       },
     ]
   })

@@ -1249,21 +1249,49 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         `oss:GetObject` on the function-code object key — without
         this the function cannot fetch its own zip on cold start.
 
-        The grant is scoped to `${bucket}/${fc_code_object_key}`
-        (exact path) to keep blast radius minimal.
+        The grant is scoped to this env's `fc-code/` prefix: the key
+        carries the code version (see `local.fc_code_object_key`), so
+        it is not one exact path any more, but the prefix still keeps
+        the blast radius to this env's own code.
         """
         ram = (self.ALICLOUD_MODULE / "ram.tf").read_text()
         self.assertIn(
-            "${local.agent_logs_bucket_arn}/${local.fc_code_object_key}",
+            "${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*",
             ram,
-            "ram.tf must grant oss:GetObject on the per-env FC code object key "
-            "(local.agent_logs_bucket_arn/local.fc_code_object_key). Without "
-            "this, alicloud_fcv3_function fails to fetch its own code at cold start.",
+            "ram.tf must grant oss:GetObject on the per-env FC code prefix "
+            "(${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*). "
+            "Without this, alicloud_fcv3_function fails to fetch its own "
+            "code at cold start.",
         )
         self.assertIn(
             "oss:GetObject",
             ram,
             "ram.tf must grant oss:GetObject for the FC code download",
+        )
+
+    def test_the_fc_code_key_carries_the_code_version(self):
+        """FC pulls the zip from OSS when the function's code
+        REFERENCE changes. A fixed key means the reference never
+        changes: the zip is re-uploaded in place and the function
+        keeps running the code it was created with.
+
+        That is not hypothetical — the base64 padding fix sat in the
+        repository and in OSS while the webhook kept answering
+        "GitHub App auth failed: Incorrect padding", because the
+        apply re-uploaded the zip under the same key and the
+        function's codeChecksum never moved.
+        """
+        locals_tf = (self.ALICLOUD_MODULE / "locals.tf").read_text()
+        self.assertIn(
+            'fc_code_object_key = "fc-code/${var.environment}/${local.lambda_code_version}/function.zip"',
+            locals_tf,
+            "the FC code key must carry the code version, or a code "
+            "change never reaches the running function",
+        )
+        self.assertIn(
+            "lambda_code_version = md5(",
+            locals_tf,
+            "the code version must be a hash of the bundle's sources",
         )
 
     def test_ecs_agent_policy_grants_put_object_for_its_own_env_prefix(self):

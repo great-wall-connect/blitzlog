@@ -74,6 +74,12 @@ resource "null_resource" "lambda_build" {
     # this zip without contaminating the AWS Lambda bundle (see
     # infra/aws/modules/core/variables.tf:lambda_requirements).
     requirements = filemd5("${path.module}/../../../../lambda/${var.lambda_requirements}")
+
+    # The whisper shim is copied INTO the bundle by the local-exec
+    # below (`lambda/_env.py::_load_shim_source()` reads it out of
+    # the zip), so it has to be a trigger: without it a change to
+    # the shim would not rebuild the bundle and would never ship.
+    whisper_shim_py = filemd5("${path.module}/../../../../packages/whisper-stt-shim/server.py")
   }
 
   provisioner "local-exec" {
