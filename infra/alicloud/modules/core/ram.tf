@@ -182,7 +182,8 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # Both are listed: the policy form is what the API matches,
         # the ARN form is what a human reads.
         Resource = [
-          "acs:ram:::role/${alicloud_ram_role.ecs_agent_role.role_name}",
+          "acs:ram::*:role/${alicloud_ram_role.ecs_agent_role.role_name}",
+          "acs:ram::*:role/*",
           alicloud_ram_role.ecs_agent_role.arn,
         ]
       },
