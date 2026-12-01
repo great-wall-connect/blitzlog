@@ -37,6 +37,7 @@ from llm_guard import (
     _resolve_endpoint_ips,
 )
 from provider import get_object_store, get_secrets
+from provider.base import _error_code
 
 BOT_POOL_LOCK_PREFIX = "bot-pool-locks"
 BOT_POOL_LOCK_TTL_HOURS = 4
@@ -57,7 +58,7 @@ def get_telegram_user_id(sender_login: str) -> str | None:
             decrypt=False,
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("ParameterNotFound", "404"):
+        if _error_code(e) in ("ParameterNotFound", "404"):
             return None
         raise
 
@@ -101,7 +102,7 @@ def get_local_llm_config(sender_login: str) -> dict | None:
             decrypt=True,
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("ParameterNotFound", "404"):
+        if _error_code(e) in ("ParameterNotFound", "404"):
             return None
         raise
 
@@ -212,7 +213,7 @@ def _get_lock(sender_login: str, bot_name: str, bucket: str) -> dict | None:
             _lock_key(sender_login, bot_name),
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound"):
+        if _error_code(e) in ("NoSuchKey", "404", "NotFound"):
             return None
         raise
     data = json.loads(body.decode())

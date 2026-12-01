@@ -598,6 +598,35 @@ class TestAlicloudObjectStore(unittest.TestCase):
         self.assertEqual(value, b"hello")
         mock_bucket.get_object.assert_called_once_with("k")
 
+    def test_get_translates_a_missing_key_into_a_client_error(self):
+        """The store's contract (`provider/base.py`) is a
+        ClientError-shaped exception with the provider's "no such
+        key" code when the key is missing.
+
+        `oss2` raises its own `NoSuchKey`, which is neither
+        botocore's `ClientError` nor a `TeaException` — so a caller
+        that catches `ClientError` (the bot pool's lock read) would
+        not catch it, and a missing lock would escape as an
+        unhandled exception instead of meaning "no lock held".
+        """
+        import oss2
+        from Tea.exceptions import TeaException
+
+        with patch("provider.alicloud._oss_bucket") as mock_bucket_factory:
+            mock_bucket = mock_bucket_factory.return_value
+            mock_bucket.get_object.side_effect = oss2.exceptions.NoSuchKey(
+                404, {}, {"Code": "NoSuchKey"}, {}
+            )
+            store = AlicloudObjectStore()
+            with self.assertRaises(TeaException) as caught:
+                store.get("my-bucket", "missing")
+        self.assertEqual(
+            caught.exception.code,
+            "NoSuchKey",
+            "the code is what the callers match on (bot_pool reads it "
+            "through provider.base._error_code)",
+        )
+
     def test_head_returns_true_when_key_exists(self):
         with patch("provider.alicloud._oss_bucket") as mock_bucket_factory:
             mock_bucket = mock_bucket_factory.return_value

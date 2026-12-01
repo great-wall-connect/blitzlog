@@ -455,7 +455,28 @@ class AlicloudObjectStore(ObjectStore):
         _oss_bucket(bucket).put_object(key, body)
 
     def get(self, bucket: str, key: str) -> bytes:
-        return _oss_bucket(bucket).get_object(key).read()
+        """Return the bytes at `(bucket, key)`.
+
+        A missing key raises a ClientError-shaped exception carrying
+        the provider's "no such key" code — the contract in
+        `provider/base.py`.
+
+        `oss2` raises its own `NoSuchKey`, which is neither
+        botocore's `ClientError` nor a `TeaException`, so a caller
+        that catches `ClientError` would not catch it. The bot
+        pool's lock read does exactly that: a missing lock means
+        "no lock held", and without the translation the missing
+        object escapes as an unhandled exception (the webhook
+        answered a bare 502).
+        """
+        from Tea.exceptions import TeaException
+
+        try:
+            return _oss_bucket(bucket).get_object(key).read()
+        except oss2.exceptions.NoSuchKey as exc:
+            raise TeaException(
+                {"code": "NoSuchKey", "message": f"no such key: {key}"}
+            ) from exc
 
     def head(self, bucket: str, key: str) -> bool:
         try:
@@ -591,24 +612,30 @@ class AlicloudCompute(ComputeProvider):
         `system` owner alias + the Ubuntu image-name prefix.
 
         Alicloud publishes the Ubuntu image id as a name pattern
-        `ubuntu_<codename>_<version>_<arch>_*.vhd`; e.g. for
+        `ubuntu_<codename>_<version>_<arch>*.vhd`; e.g. for
         `ubuntu_version="26.04"` the matcher is
-        `ubuntu_*_26.04_amd64_*`. The wildcard on the
+        `ubuntu_*_26.04_arm64_*`. The wildcard on the
         `<codename>` segment catches every release (`noble`,
         `jammy`, `resolute`, ...).
+
+        The architecture is ARM64, like the AWS fallback (which reads
+        Canonical's `arm64/hvm` image): the agent container image is
+        arm64-only, and ECS refuses to boot it on an x86 instance.
 
         Returns the first matching image id. Empty list raises
         `IndexError` (a programming error — Terraform should have
         published a `agent-ami-id` SSM param so this fallback
         is unreachable).
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
 
         request = ecs_models.DescribeImagesRequest(
+            region_id=_aliyun_region(),
             image_owner_alias="system",
             status="Available",
             page_size=50,
-            image_name=f"ubuntu_*_{ubuntu_version}_amd64_*",
+            image_name=f"ubuntu_*_{ubuntu_version}_arm64_*",
         )
         response = _ecs_client().describe_images_with_options(
             request,
@@ -623,9 +650,11 @@ class AlicloudCompute(ComputeProvider):
         deregistered images. Returns the raw response object —
         the consumer only needs to know the call did not raise.
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
 
         request = ecs_models.DescribeImagesRequest(
+            region_id=_aliyun_region(),
             image_id=[image_id],
             status="Available",
         )
@@ -707,12 +736,17 @@ class AlicloudCompute(ComputeProvider):
         Mirrors `AwsCompute.az_subnet_map`: one `DescribeVSwitches`
         call per VPC.
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
         from Tea.exceptions import TeaException
 
         if not vpc_id:
             return {}
-        request = ecs_models.DescribeVSwitchesRequest(vpc_id=vpc_id, page_size=50)
+        request = ecs_models.DescribeVSwitchesRequest(
+            region_id=_aliyun_region(),
+            vpc_id=vpc_id,
+            page_size=50,
+        )
         try:
             response = _ecs_client().describe_vswitches_with_options(
                 request,
@@ -852,7 +886,17 @@ bash /tmp/bootstrap.sh
             # what made every fallback a spot request with a price
             # limit of 0 — a request no market price satisfies.)
             "system_disk": ecs_models.RunInstancesRequestSystemDisk(
-                size=spec.volume_size_gb,
+                # No size: ECS refuses a system disk SMALLER than the
+                # image ("InvalidSystemDiskSize.LessThanImageSize"),
+                # and the baked image's disk is 40 GB
+                # (infra/alicloud/packer/agent-ecs-ubuntu.pkr.hcl:
+                # `system_disk_mapping { disk_size = 40 }`) while the
+                # shared LaunchSpec carries the AWS figure (20 GB).
+                #
+                # Omitting the size lets ECS apply its documented
+                # default, max{40, the size of the image}, so the disk
+                # always fits the image — and follows it if the bake
+                # ever changes the disk size.
                 category="cloud_essd",
             ),
             "tag": [
