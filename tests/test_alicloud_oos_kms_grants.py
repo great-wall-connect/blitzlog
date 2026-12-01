@@ -97,7 +97,7 @@ class TestAlicloudOosReadersCanDecryptTheServiceKey(unittest.TestCase):
                     action in actions
                     for action in (
                         "kms:CreateSecret",
-                        "kms:EncryptSecret",
+                        "kms:PutSecretValue",
                         "kms:UpdateSecret",
                     )
                 ):
@@ -237,7 +237,7 @@ class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
 
     WRITE_ACTIONS = (
         "kms:CreateSecret",
-        "kms:EncryptSecret",
+        "kms:PutSecretValue",
         "kms:UpdateSecret",
     )
 
@@ -306,7 +306,7 @@ class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
                 action in actions
                 for action in (
                     "kms:CreateSecret",
-                    "kms:EncryptSecret",
+                    "kms:PutSecretValue",
                     "kms:UpdateSecret",
                 )
             ):

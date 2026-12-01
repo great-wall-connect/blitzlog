@@ -282,9 +282,9 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Action = [
           # Writing an OOS parameter means writing the KMS secret
           # behind it (`secret/oos/<parameter path>`): the secret has
-          # to be created, its value encrypted, and — on the update
-          # path the bot-pool lock and the ephemeral token take — the
-          # secret updated.
+          # to be created, and a new version of its value stored —
+          # which is `PutSecretValue` in the KMS Secrets Manager
+          # API (there is no `EncryptSecret`).
           #
           # The CI deploy role never needed these: it only CREATES
           # the deploy-time parameters (the provider ignores changes
@@ -295,7 +295,7 @@ resource "alicloud_ram_policy" "lambda_policy" {
           # was forbidden), and the webhook answered
           # `EC2 launch failed`.
           "kms:CreateSecret",
-          "kms:EncryptSecret",
+          "kms:PutSecretValue",
           "kms:UpdateSecret",
           "kms:DeleteSecret",
         ]
