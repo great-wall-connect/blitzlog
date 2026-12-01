@@ -753,23 +753,36 @@ class TestAlicloudComputeDescribeImage(unittest.TestCase):
 
 class TestAlicloudComputeGetLatestImage(unittest.TestCase):
     def test_get_latest_image_returns_first_image_id(self):
-        with patch("provider.alicloud._ecs_client") as mock_factory:
-            mock_ecs = mock_factory.return_value
-            image_a = MagicMock()
-            image_a.image_id = "m-bp123"
-            image_b = MagicMock()
-            image_b.image_id = "m-bp456"
-            body = MagicMock()
-            body.images.image = [image_a, image_b]
-            response = MagicMock()
-            response.body = body
-            mock_ecs.describe_images_with_options.return_value = response
-            compute = AlicloudCompute()
-            image_id = compute.get_latest_image("26.04")
+        with patch.dict(os.environ, {"ALIYUN_REGION": "cn-hongkong"}):
+            with patch("provider.alicloud._ecs_client") as mock_factory:
+                mock_ecs = mock_factory.return_value
+                image_a = MagicMock()
+                image_a.image_id = "m-bp123"
+                image_b = MagicMock()
+                image_b.image_id = "m-bp456"
+                body = MagicMock()
+                body.images.image = [image_a, image_b]
+                response = MagicMock()
+                response.body = body
+                mock_ecs.describe_images_with_options.return_value = response
+                compute = AlicloudCompute()
+                image_id = compute.get_latest_image("26.04")
         self.assertEqual(image_id, "m-bp123")
         request = mock_ecs.describe_images_with_options.call_args.args[0]
         self.assertEqual(request.image_owner_alias, "system")
-        self.assertEqual(request.image_name, "ubuntu_*_26.04_amd64_*")
+        self.assertEqual(
+            request.image_name,
+            "ubuntu_*_26.04_arm64_*",
+            "the fallback image must be the ARM64 one — the agent "
+            "container image is arm64-only and ECS refuses to boot it "
+            "on an x86 instance (the AWS fallback reads Canonical's "
+            "arm64/hvm image for the same reason)",
+        )
+        self.assertEqual(
+            request.region_id,
+            "cn-hongkong",
+            "DescribeImages without a RegionId is rejected with " "MissingParameter",
+        )
 
 
 class TestAlicloudComputeGetInstanceProfileArn(unittest.TestCase):

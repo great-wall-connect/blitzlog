@@ -1198,5 +1198,54 @@ class TestMiseIsRunnableAsAnUnprivilegedUid(unittest.TestCase):
         )
 
 
+class TestToolchainIsNotOnTheHomeTmpfs(unittest.TestCase):
+    """The agent's HOME is a tmpfs, and Docker sizes an unsized tmpfs
+    at HALF THE INSTANCE'S RAM — 2 GiB on a 4 GiB agent instance.
+
+    The project's toolchain and the package caches are not agent
+    state, and they do not fit: the rust toolchain alone is ~1.3 GB.
+    On the first Alicloud run the toolchain plus the npm cache filled
+    the mount and the Telegram bot's npm install died with ENOSPC —
+    the bot never started, the agent idled forever, and the log said
+    "All services running".
+
+    So the entrypoint points mise, rustup, cargo and npm at the
+    container's writable layer (the host's disk).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.entrypoint = _read(ENTRYPOINT)
+
+    def test_the_toolchain_and_caches_are_pointed_off_the_home_tmpfs(self):
+        for var in ("MISE_DATA_DIR", "RUSTUP_HOME", "CARGO_HOME", "npm_config_cache"):
+            self.assertIn(
+                f"export {var}=",
+                self.entrypoint,
+                f"the entrypoint must export {var} — without it the "
+                "toolchain and the package caches land in the RAM-backed "
+                "HOME tmpfs",
+            )
+
+    def test_the_toolchain_dir_is_outside_the_container_home(self):
+        self.assertIn(
+            'TOOLCHAIN_DIR="${BLITZLOG_TOOLCHAIN_DIR:-/blitzlog-toolchain}"',
+            self.entrypoint,
+            "the toolchain directory must default to a path outside the "
+            "agent's HOME (the tmpfs)",
+        )
+
+    def test_the_toolchain_paths_are_set_before_the_bootstrap(self):
+        """Both the toolchain bootstrap and the bot's npm install read
+        these variables, so the setup has to happen before either."""
+        setup = self.entrypoint.index("setup_toolchain_paths\n")
+        bootstrap = self.entrypoint.index('"$MISE_BIN" install -y')
+        self.assertLess(
+            setup,
+            bootstrap,
+            "the toolchain paths must be exported before mise installs " "anything",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

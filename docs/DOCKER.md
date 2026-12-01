@@ -301,7 +301,7 @@ Writable:
 | Path | Mode | Mechanism | What the agent writes there |
 |---|---|---|---|
 | `/tmp` | rw | tmpfs | Scratch space — pip/npm/node temporaries, and the tailscaled state + control socket when the Tailnet path is enabled. |
-| `/home/blitzlog` | rw | tmpfs | The agent's `HOME`: the global git config, mise's toolchain, the npm/npx cache, opencode's config + state, and the telegram bot's config. |
+| `/home/blitzlog` | rw | tmpfs | The agent's `HOME`: the global git config, opencode's config + state, and the telegram bot's config. The project's toolchain and the package caches are deliberately NOT here — the tmpfs is RAM (half the instance's RAM), and the rust toolchain plus the npm cache filled it and killed the bot's install with ENOSPC. The entrypoint points mise, rustup, cargo and npm at the container's writable layer instead. |
 | `/var/log/blitzlog` | rw | bind mount | The entrypoint's and the services' logs. The watchdog uploads them to S3 after the run. |
 | `/workspace` | rw | bind mount | The cloned repository, plus the `.blitzlog/` session artifacts and the `.idle` / `.shutdown` signal files. |
 | `/home/blitzlog/.config/gh` | rw | bind mount | The `gh` CLI's config. The host owns it and rewrites `hosts.yml` in place on every token rotation, so the agent always sees a current token. Writable because gh migrates its own config on first use — see below. |
