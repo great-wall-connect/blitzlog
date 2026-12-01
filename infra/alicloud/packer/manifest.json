@@ -3,12 +3,12 @@
     {
       "name": "ubuntu",
       "builder_type": "alicloud-ecs",
-      "build_time": 1795440676,
+      "build_time": 1796088483,
       "files": null,
-      "artifact_id": "cn-hongkong:m-j6cderbtuzqb7q5idymd",
-      "packer_run_uuid": "31eda830-e85f-e2c0-0dca-3db30a770b71",
+      "artifact_id": "cn-hongkong:m-j6c5cxkr6efq51y983ki",
+      "packer_run_uuid": "e86af5ad-e9e0-7d1f-21e5-8f80d8603dd7",
       "custom_data": null
     }
   ],
-  "last_run_uuid": "31eda830-e85f-e2c0-0dca-3db30a770b71"
+  "last_run_uuid": "e86af5ad-e9e0-7d1f-21e5-8f80d8603dd7"
 }

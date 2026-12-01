@@ -839,7 +839,7 @@ class TestAlicloudComputeAzSubnetMap(unittest.TestCase):
 
 class TestAlicloudComputeLaunchSpot(unittest.TestCase):
     def _spec(self, **overrides) -> LaunchSpec:
-        return LaunchSpec(
+        params = dict(
             image_id="m-bp1",
             instance_type="ecs.t6-c1m2.large",
             user_data_b64="Zm9v",
@@ -848,8 +848,9 @@ class TestAlicloudComputeLaunchSpot(unittest.TestCase):
             instance_profile_name="my-role",
             volume_size_gb=20,
             tags={"Issue": "42", "SpotPriceCap": "0.05"},
-            **overrides,
         )
+        params.update(overrides)
+        return LaunchSpec(**params)
 
     def test_launch_spot_returns_instance_id_from_first_quote(self):
         with patch("provider.alicloud._ecs_client") as mock_factory:
@@ -955,16 +956,131 @@ class TestAlicloudComputeLaunchSpot(unittest.TestCase):
             )
             instance_id = compute.launch_spot(self._spec())
         self.assertEqual(instance_id, "i-bpfod")
-        # The second call (the on-demand fallback) uses the
-        # same `common_params` — `spot_strategy` is still
-        # `SpotWithPriceLimit` because we share the params
-        # across the loop AND the on-demand fallback. (Aliyun
-        # ignores SpotStrategy on a non-preemptible instance;
-        # the fallback intentionally keeps the price-limit
-        # envelope so an operator who set a cap is never
-        # exceeded.) The test asserts the fallback fired by
-        # checking the call count rather than the strategy.
         self.assertEqual(mock_ecs.run_instances_with_options.call_count, 2)
+        # The second call is the ON-DEMAND fallback: it must NOT
+        # carry a spot strategy.
+        #
+        # `SpotStrategy` decides what kind of instance the call
+        # makes — `SpotWithPriceLimit` / `SpotAsPriceGo` make a spot
+        # instance, `NoSpot` (the API default, i.e. the parameter
+        # absent) a regular pay-as-you-go one. The fallback used to
+        # inherit the spot strategy from the shared params, which
+        # made it a spot request with a price limit of 0 — a request
+        # no market price satisfies, so the fallback could not
+        # launch either.
+        fallback = mock_ecs.run_instances_with_options.call_args_list[1].args[0]
+        self.assertIsNone(
+            fallback.spot_strategy,
+            "the on-demand fallback must not ask for a spot instance",
+        )
+        self.assertIsNone(fallback.spot_price_limit)
+
+    def test_the_on_demand_fallback_launches_an_arm64_type(self):
+        """The baked agent image is arm64-only, and ECS refuses to
+        boot an arm64 image on an x86 instance. The fallback used to
+        name `ecs.t4-c1m1.large` — an Intel 1 GiB type that is not
+        in the region's inventory either."""
+        from Tea.exceptions import TeaException
+
+        with patch("provider.alicloud._ecs_client") as mock_factory:
+            mock_ecs = mock_factory.return_value
+            compute = AlicloudCompute()
+            compute.spot_prices = MagicMock(
+                return_value=[
+                    SpotQuote(
+                        availability_zone="cn-hongzhou-h",
+                        instance_type="ecs.g8y.large",
+                        price_usd_hour=0.01,
+                    )
+                ]
+            )
+            compute.az_subnet_map = MagicMock(return_value={"cn-hongzhou-h": "vsw-aaa"})
+            mock_ecs.run_instances_with_options = MagicMock(
+                side_effect=TeaException({"code": "QuotaExceeded", "message": "no"})
+            )
+            with self.assertRaises(TeaException):
+                compute.launch_spot(self._spec())
+        launched = [
+            call.args[0].instance_type
+            for call in mock_ecs.run_instances_with_options.call_args_list
+        ]
+        self.assertTrue(
+            launched,
+            "the fallback must try to launch something",
+        )
+        for instance_type in launched:
+            self.assertNotIn(
+                "t4-c1m1",
+                instance_type,
+                "the fallback must not name an Intel type — the agent "
+                "image is arm64-only",
+            )
+
+    def test_without_a_price_cap_the_spot_request_bids_at_the_market(self):
+        """`SpotPriceCap` is opt-in and nothing sets it today. A
+        `SpotWithPriceLimit` request with a limit of 0 is below
+        every market price, so the call would create nothing."""
+        with patch("provider.alicloud._ecs_client") as mock_factory:
+            mock_ecs = mock_factory.return_value
+            compute = AlicloudCompute()
+            compute.spot_prices = MagicMock(
+                return_value=[
+                    SpotQuote(
+                        availability_zone="cn-hongkong-b",
+                        instance_type="ecs.c8y.large",
+                        price_usd_hour=0.024,
+                    )
+                ]
+            )
+            compute.az_subnet_map = MagicMock(return_value={"cn-hongkong-b": "vsw-aaa"})
+            ids = MagicMock()
+            ids.instance_id_set = ["i-spot"]
+            response = MagicMock()
+            response.body.instance_id_sets = ids
+            mock_ecs.run_instances_with_options.return_value = response
+            spec = self._spec(tags={"Issue": "42"})
+            self.assertEqual(compute.launch_spot(spec), "i-spot")
+        request = mock_ecs.run_instances_with_options.call_args.args[0]
+        self.assertEqual(request.spot_strategy, "SpotAsPriceGo")
+        self.assertIsNone(request.spot_price_limit)
+
+    def test_a_price_cap_makes_it_a_spot_with_price_limit_request(self):
+        with patch("provider.alicloud._ecs_client") as mock_factory:
+            mock_ecs = mock_factory.return_value
+            compute = AlicloudCompute()
+            compute.spot_prices = MagicMock(
+                return_value=[
+                    SpotQuote(
+                        availability_zone="cn-hongkong-b",
+                        instance_type="ecs.c8y.large",
+                        price_usd_hour=0.024,
+                    )
+                ]
+            )
+            compute.az_subnet_map = MagicMock(return_value={"cn-hongkong-b": "vsw-aaa"})
+            ids = MagicMock()
+            ids.instance_id_set = ["i-spot"]
+            response = MagicMock()
+            response.body.instance_id_sets = ids
+            mock_ecs.run_instances_with_options.return_value = response
+            spec = self._spec(tags={"Issue": "42", "SpotPriceCap": "0.05"})
+            self.assertEqual(compute.launch_spot(spec), "i-spot")
+        request = mock_ecs.run_instances_with_options.call_args.args[0]
+        self.assertEqual(request.spot_strategy, "SpotWithPriceLimit")
+        self.assertEqual(request.spot_price_limit, 0.05)
+
+    def test_the_default_instance_types_are_arm(self):
+        """The env var is unset on a function that never got one, and
+        the default has to be usable: the agent image is arm64-only,
+        and ECS refuses to boot it on an x86 instance."""
+        compute = AlicloudCompute()
+        for instance_type in compute._default_spot_instance_types():
+            self.assertNotIn(
+                "t4-",
+                instance_type,
+                "the t4 family is Intel; the default must be ARM",
+            )
+            self.assertNotIn("t6-", instance_type)
 
 
 class TestAlicloudComputeTerminate(unittest.TestCase):
