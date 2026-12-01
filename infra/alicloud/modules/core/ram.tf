@@ -171,19 +171,18 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Action = [
           "ram:PassRole",
         ]
-        # The role's ARN and the RAM-policy form of the same resource.
+        # A RAM policy names a role `acs:ram:::role/<name>` — no
+        # region, no account id. That is the form the ECS API's
+        # PassRole check matches; the role's own `arn` attribute
+        # (`acs:ram::<account-id>:role/<name>`) is a different string,
+        # and a grant written that way is invisible to the check:
+        # the launch answers `InvalidUser.PassRoleForbidden` ("The RAM
+        # user does not have the privilege to pass a RAM role").
         #
-        # Alicloud's RAM policies name a role as
-        # `acs:ram::*:role/<name>` (the account is a wildcard), while
-        # the role's own `arn` attribute is
-        # `acs:ram::<account-id>:role/<name>` — the account filled in.
-        # The ECS API's PassRole check matches the POLICY form, so the
-        # grant needs the wildcard: with only the ARN, the check
-        # answers `InvalidUser.PassRoleForbidden` ("The RAM user does
-        # not have the privilege to pass a RAM role") and the launch
-        # fails.
+        # Both are listed: the policy form is what the API matches,
+        # the ARN form is what a human reads.
         Resource = [
-          "acs:ram::*:role/${alicloud_ram_role.ecs_agent_role.role_name}",
+          "acs:ram:::role/${alicloud_ram_role.ecs_agent_role.role_name}",
           alicloud_ram_role.ecs_agent_role.arn,
         ]
       },

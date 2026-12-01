@@ -248,7 +248,12 @@ resource "alicloud_ram_policy" "packer_build" {
         Action = [
           "ram:PassRole",
         ]
+        # A RAM policy names a role `acs:ram:::role/<name>` — no
+        # region, no account id. That is the form the ECS API's
+        # PassRole check matches; the role's own `arn` attribute
+        # (`acs:ram::<account-id>:role/<name>`) is a different string.
         Resource = [
+          "acs:ram:::role/${alicloud_ram_role.packer_build.role_name}",
           alicloud_ram_role.packer_build.arn,
         ]
       },
