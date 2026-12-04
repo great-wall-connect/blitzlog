@@ -20,16 +20,30 @@ Four vertical sections, top to bottom:
    bridge host and container
 4. **Container** — the `blitzlog-agent` container: services, plugins, tool
 
-## Three shutdown flows
+## Four shutdown flows
 
 | Flow | Trigger | Path |
 |---|---|---|
 | **Normal** | User finishes → typed `/shutdown` | container tool → `assisted-shutdown.sh` → touch `.shutdown` |
 | **Spot interrupt** | ECIM 2-min spot reclamation | `spot-watchdog.service` → touch `.interrupted` → plugin → `assisted-shutdown.sh` → touch `.shutdown` |
 | **User shutdown** | Same as Normal, just shown separately | container tool → touch `.shutdown` |
+| **Deadline** | The run went on too long, or the agent went quiet | host watchdog → `docker exec assisted-shutdown.sh` → touch `.shutdown` |
 
 The single `/workspace/.shutdown` sentinel file is the convergence point —
-three shutdown paths terminate via the same mechanism.
+four shutdown paths terminate via the same mechanism.
+
+The deadline flow exists because the container-side idle watchdog is an
+opencode **plugin**: it lives and dies with the opencode process, so an
+opencode that was OOM-killed took the only in-band backstop with it. The
+deadlines live on the **host**, where nothing the agent does can reach
+them. The host runs the same `assisted-shutdown.sh` inside the container,
+so a deadline-triggered shutdown archives the session and notifies the
+user exactly like an agent-initiated one.
+
+In force on the Alicloud path; the AWS watchdog's equivalent is tracked
+in [#200](https://github.com/great-wall-connect/blitzlog/issues/200). The
+diagram above still shows the AWS host's three flows, which is what that
+path implements today.
 
 ## Component overview
 
@@ -54,6 +68,8 @@ Packer-baked Ubuntu 26.04 with two systemd services:
   - Forks a watcher that polls `/workspace/.shutdown` and SIGTERMs the
     container when the agent invokes its shutdown tool (or the spot
     interrupt path runs `assisted-shutdown.sh`)
+  - Forks a deadline watcher that stops a run which exceeded
+    `BLITZLOG_MAX_RUN_SECONDS` or went quiet for `BLITZLOG_IDLE_SECONDS`
   - On container exit: uploads logs and session artifacts to S3, releases
     the bot-pool lock, terminates the EC2 instance
 - **`spot-watchdog.service`** runs the host-side spot-interrupt script,
@@ -74,7 +90,10 @@ Packer-baked Ubuntu 26.04 with two systemd services:
 - **`entrypoint.sh`** — points git and `gh` at the host's read-only
   credential mounts, renders `opencode.json`, boots services.
 - **`opencode/plugins/`**:
-  - `idle_watchdog` — 5-min autosave, 35-min Telegram ping, 3-h hard shutdown
+  - `idle_watchdog` — 5-min autosave, 35-min Telegram ping, and the
+    agent-activity heartbeat the host's idle deadline reads
+    (`/workspace/.activity`). Its own hard-shutdown timer is switched off
+    where the host owns the deadline (the Alicloud path).
   - `periodic_autosave` — every 5 min, force-push to
     `autosave/issue-${ISSUE_NUMBER}`
   - `session_archive` — exports session + metadata on
@@ -96,10 +115,18 @@ by the container are visible to the host (and vice versa):
 | File | Written by | Read by | Purpose |
 |---|---|---|---|
 | `.idle` | entrypoint.sh | host (cosmetic marker) | "container is alive" |
-| `.shutdown` | `assisted-shutdown.sh` (via shutdown tool OR spot_watchdog plugin) | `watchdog.sh` watcher | SIGTERM trigger |
+| `.activity` | `idle_watchdog` plugin (container), while a session is active | `watchdog.sh` deadline watcher | "the agent is still working" — the last activity timestamp |
+| `.shutdown` | `assisted-shutdown.sh` (via shutdown tool OR spot_watchdog plugin OR the host's deadline watcher) | `watchdog.sh` watcher | SIGTERM trigger |
 | `.interrupted` | `spot-watchdog.service` (host) | `spot_watchdog` plugin (container) | spot interrupt signal |
 | `.blitzlog/session-archive-*.json` | `session_archive` plugin + `assisted-shutdown.sh` | `watchdog.sh` post-exit | S3 upload |
 | `.blitzlog/metadata.json` | `assisted-shutdown.sh` | `watchdog.sh` post-exit | S3 upload |
+
+`.activity` is a separate file from `.idle` on purpose. `.idle` is created
+before the container starts, so its mtime cannot distinguish "the agent is
+busy" from "the plugin has never run" — and a stale `.idle` would fire the
+idle deadline during the container's bootstrap. `.activity` only exists once
+the plugin has written it, so "no file" means "no idle deadline yet" and
+the run-length deadline still applies.
 
 ## Key invariants
 
@@ -107,9 +134,13 @@ by the container are visible to the host (and vice versa):
 2. **Single autosave branch per issue** — `autosave/issue-${ISSUE_NUMBER}`.
    Multiple `git push --force` overwrites are fine; the commit message
    distinguishes them.
-3. **Single shutdown mechanism** — three flows converge on
+3. **Single shutdown mechanism** — four flows converge on
    `/workspace/.shutdown`. No parallel SIGTERM paths.
-4. **Git credentials via host-side helper**, not env var. The host owns
+4. **The host owns the deadline** — the run-length and idle caps are
+   enforced by the watchdog, not by a container-side plugin. A plugin
+   dies with the process it lives in, and a run with no deadline is a
+   run that bills until the platform reclaims it.
+5. **Git credentials via host-side helper**, not env var. The host owns
    the credential files and bind-mounts them **read-only** into the
    container at `$HOME/.git-credentials.d/github` and
    `$HOME/.config/gh/hosts.yml`; the token is not passed to the container
