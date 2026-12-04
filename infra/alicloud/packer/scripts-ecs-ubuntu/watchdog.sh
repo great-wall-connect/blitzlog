@@ -270,12 +270,13 @@ COMMON_ARGS=(
     # inspect` and every same-uid process could read it).
     -e "GIT_AUTHOR_NAME=$GIT_AUTHOR_NAME"
     -e "GIT_AUTHOR_EMAIL=$GIT_AUTHOR_EMAIL"
-    # Issue #200 (AWS side) / the Alicloud host deadlines: the HOST
-    # owns the shutdown deadline, so the plugin's own idle-shutdown
-    # timer is switched off (0 = disabled) — two timers racing would
-    # send the user two Telegram notices for one shutdown. The plugin
-    # is told the host's deadline so its idle ping can say how long is
-    # actually left instead of promising a time that has moved.
+    # The HOST owns the shutdown deadline, so the plugin's own
+    # idle-shutdown timer is switched off (0 = disabled) — two timers
+    # racing would send the user two Telegram notices for one
+    # shutdown. The plugin is told the host's deadline so its idle ping
+    # can say how long is actually left instead of promising a time
+    # that has moved. The AWS watchdog has no deadline yet (#200), so
+    # there the plugin's own timer is still what stops an idle run.
     -e "BLITZLOG_IDLE_SHUTDOWN_MINUTES=0"
     -e "BLITZLOG_IDLE_DEADLINE_MINUTES=$((IDLE_SECONDS / 60))"
     # Issue #165 / #175: the container has NO Alicloud credentials BY
