@@ -206,6 +206,12 @@ resource "alicloud_fcv3_function" "handler" {
     RAM_INSTANCE_PROFILE_NAME = alicloud_ram_role.ecs_agent_role.role_name
     OPENCODE_MODEL            = var.opencode_model
     OPENCODE_AGENT_MAX_STEPS  = tostring(var.opencode_agent_max_steps)
+    # The host-side deadlines. The watchdog enforces them on the
+    # instance, so they survive an opencode process that died (issue
+    # #143). The run-length default is the value the pre-Docker AWS
+    # flow used (a `timeout 7200` around the agent command).
+    BLITZLOG_MAX_RUN_SECONDS  = tostring(var.agent_max_run_seconds)
+    BLITZLOG_IDLE_SECONDS     = tostring(var.agent_idle_seconds)
     OSS_LOGS_BUCKET           = local.agent_logs_bucket_name_resolved
     # JSON-encoded so a single env var can carry the ordered list; the
     # function parses it once at cold start (see lambda/ec2.py).

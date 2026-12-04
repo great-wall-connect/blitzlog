@@ -65,6 +65,9 @@ module "core" {
   opencode_agent_max_steps = var.opencode_agent_max_steps
   opencode_api_key         = var.opencode_api_key
 
+  agent_max_run_seconds = var.agent_max_run_seconds
+  agent_idle_seconds    = var.agent_idle_seconds
+
   agent_logs_bucket_name = var.agent_logs_bucket_name
 
   stt_api_url            = var.stt_api_url

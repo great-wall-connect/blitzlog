@@ -83,6 +83,13 @@ def build_autonomous_user_data(
     )
 
     opencode_max_steps = int(os.environ.get("OPENCODE_AGENT_MAX_STEPS", "500"))
+    # The host-side deadlines. The watchdog enforces them on the HOST,
+    # so a run cannot outlive its budget even when the opencode
+    # process died (issue #143). The run-length default is the value
+    # the pre-Docker AWS flow used (a `timeout 7200` around the agent
+    # command).
+    max_run_seconds = int(os.environ.get("BLITZLOG_MAX_RUN_SECONDS", "7200"))
+    idle_seconds = int(os.environ.get("BLITZLOG_IDLE_SECONDS", "3600"))
 
     header = script_header(
         mode="autonomous",
@@ -171,6 +178,12 @@ GITHUB_TOKEN_SSM_PARAM="/blitzlog/${{BLITZLOG_ENV}}/ephemeral/gh/${{REPO}}/${{IS
 # equivalent, so there is no token-refresh chain and no schedule
 # group to tear down. The Alicloud watchdog (issue #125) does not
 # read GITHUB_TOKEN_SCHED_GROUP at all.
+# The host-side deadlines. The watchdog enforces them on the HOST, so
+# they survive an opencode process that died (issue #143). The
+# run-length default is the value the pre-Docker AWS flow used (a
+# `timeout 7200` around the agent command).
+BLITZLOG_MAX_RUN_SECONDS="{max_run_seconds}"
+BLITZLOG_IDLE_SECONDS="{idle_seconds}"
 ENVEOF
 
 # Unit is already enabled (Packer 02-systemd.sh). Start it; watchdog

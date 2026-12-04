@@ -390,6 +390,120 @@ class TestAlicloudWatchdogReleasesTheInstance(unittest.TestCase):
         )
 
 
+class TestAlicloudWatchdogEnforcesHostDeadlines(unittest.TestCase):
+    """The instance must not be able to outlive its budget.
+
+    The container-side idle watchdog is an opencode plugin, so it lives
+    and dies with the opencode process: when opencode is OOM-killed
+    (issue #143) the plugin dies with it, the entrypoint's `wait` blocks
+    on the telegram bot, `docker run` never returns, and nothing is
+    left to stop the run. The deadlines therefore live on the HOST.
+
+    The run-length default is the value the pre-Docker AWS flow used — a
+    `timeout 7200` around the agent command — so a run cannot outlive
+    its budget on this path either. The AWS side has no equivalent yet;
+    that is issue #200, and this test deliberately does not pin the
+    absence.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+
+    def test_the_run_length_cap_defaults_to_two_hours(self):
+        self.assertIn(
+            'MAX_RUN_SECONDS="${BLITZLOG_MAX_RUN_SECONDS:-7200}"',
+            self.watchdog_code,
+            "the run-length cap must default to 7200 s — the value the "
+            "pre-Docker AWS flow used (`timeout 7200`)",
+        )
+
+    def test_the_idle_cap_has_a_default(self):
+        self.assertIn(
+            'IDLE_SECONDS="${BLITZLOG_IDLE_SECONDS:-3600}"',
+            self.watchdog_code,
+            "the idle cap must have a default — an unset variable would "
+            "abort the watchdog under `set -u`",
+        )
+
+    def test_the_idle_cap_reads_the_activity_heartbeat(self):
+        self.assertIn(
+            "/workspace/.activity",
+            self.watchdog_code,
+            "the idle cap must read the heartbeat the opencode plugin "
+            "writes while the agent is working",
+        )
+
+    def test_a_stale_heartbeat_cannot_be_mistaken_for_a_fresh_one(self):
+        """The heartbeat carries epoch milliseconds, so the deadline does
+        not depend on the mtime surviving the bind mount — and a
+        leftover file from an earlier run cannot make the deadline look
+        expired the moment the container starts."""
+        self.assertIn(
+            "rm -f /workspace/.activity",
+            self.watchdog_code,
+            "a leftover heartbeat from an earlier run must be cleared "
+            "before the container starts",
+        )
+
+    def test_each_deadline_names_its_reason(self):
+        for reason in ("run_length_cap", "idle_timeout"):
+            self.assertIn(
+                f'"{reason}"',
+                self.watchdog_code,
+                f"{reason} must reach the run's metadata.json so the "
+                "operator can tell which deadline fired",
+            )
+
+    def test_the_deadline_archives_the_session_before_the_sigterm(self):
+        """The graceful path runs assisted-shutdown.sh INSIDE the
+        container — it is what exports the session, writes metadata.json
+        and notifies the user on Telegram. A bare `docker kill` would
+        lose the archive."""
+        exec_at = self.watchdog_code.index("assisted-shutdown.sh")
+        kill_at = self.watchdog_code.index("docker kill --signal TERM blitzlog-agent")
+        self.assertLess(
+            exec_at,
+            kill_at,
+            "the session must be archived BEFORE the container is "
+            "stopped — otherwise a deadline-triggered shutdown loses it",
+        )
+
+    def test_a_container_that_ignores_sigterm_is_escalated(self):
+        self.assertIn(
+            "--signal KILL",
+            self.watchdog_code,
+            "a container that ignores SIGTERM would keep `docker run` "
+            "blocked and the instance billing — the exact failure the "
+            "deadline exists to prevent",
+        )
+
+    def test_the_deadline_watcher_is_stopped_with_the_container(self):
+        self.assertIn(
+            'kill "$DEADLINE_PID"',
+            self.watchdog_code,
+            "the deadline watcher must be killed when the container "
+            "exits — otherwise it fires against a container that is gone",
+        )
+
+    def test_the_plugin_owns_no_deadline(self):
+        """The host owns the deadline, so the plugin's own shutdown timer
+        is switched off. Two timers racing would send the user two
+        Telegram notices for one shutdown."""
+        self.assertIn(
+            '-e "BLITZLOG_IDLE_SHUTDOWN_MINUTES=0"',
+            self.watchdog_code,
+            "the container must be told that the HOST owns the deadline",
+        )
+        self.assertIn(
+            '-e "BLITZLOG_IDLE_DEADLINE_MINUTES=$((IDLE_SECONDS / 60))"',
+            self.watchdog_code,
+            "the plugin needs the host's deadline so its idle ping can "
+            "say how long is actually left",
+        )
+
+
 class TestAlicloudMetadataBlockIsFailClosed(unittest.TestCase):
     """Issue #175: the container must not be able to reach the
     instance metadata service and assume the instance role.

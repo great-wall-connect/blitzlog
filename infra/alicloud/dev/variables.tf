@@ -65,6 +65,18 @@ variable "opencode_agent_max_steps" {
   default     = 500
 }
 
+variable "agent_max_run_seconds" {
+  description = "Hard cap on a dev agent run, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 7200
+}
+
+variable "agent_idle_seconds" {
+  description = "Cap on dev agent inactivity, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 3600
+}
+
 variable "opencode_api_key" {
   description = "API key for the OpenCode inference provider used by dev agents."
   type        = string
