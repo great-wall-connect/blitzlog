@@ -85,13 +85,21 @@ export const IdleWatchdog = async ({ $, client, directory }) => {
   // Refresh the activity heartbeat. Best-effort: a failed write must
   // not break the agent's session, and the host's run-length cap does
   // not depend on it.
+  //
+  // The write is atomic (write to a sibling, then rename). A plain
+  // write truncates the file first, and the host polls it — a reader
+  // that caught the file between the truncate and the write would see
+  // an empty heartbeat, which looks like an agent that has been silent
+  // since the beginning of time.
   async function touchActivity() {
     const now = Date.now();
     if (now - lastActivityWrite < ACTIVITY_WRITE_INTERVAL_MS) return;
     lastActivityWrite = now;
     try {
       const fs = await import("fs/promises");
-      await fs.writeFile(ACTIVITY_PATH, String(now));
+      const tmp = `${ACTIVITY_PATH}.tmp`;
+      await fs.writeFile(tmp, String(now));
+      await fs.rename(tmp, ACTIVITY_PATH);
     } catch (e) {
       await log("warn", `Could not write the activity heartbeat: ${e?.message || e}`);
     }

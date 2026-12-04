@@ -71,11 +71,25 @@ class TestIdleWatchdogHeartbeat(unittest.TestCase):
 
     def test_the_heartbeat_carries_the_timestamp(self):
         self.assertIn(
-            "fs.writeFile(ACTIVITY_PATH, String(now))",
+            "String(now)",
             self.source,
             "the heartbeat must carry the epoch milliseconds of the last "
             "activity, so the host does not depend on a bind mount's "
             "mtime",
+        )
+
+    def test_the_heartbeat_is_written_atomically(self):
+        """A plain write truncates the file first, and the host polls
+        it — a reader that caught the file between the truncate and the
+        write would see an empty heartbeat, which reads as "the agent
+        has been silent since the beginning of time" and would fire the
+        idle deadline under a working agent."""
+        self.assertIn(
+            "rename",
+            self.source,
+            "the heartbeat must be written to a sibling and renamed into "
+            "place — a truncate-then-write leaves a window the host can "
+            "read as an empty heartbeat",
         )
 
     def test_the_heartbeat_write_is_throttled(self):

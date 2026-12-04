@@ -447,6 +447,23 @@ class TestAlicloudWatchdogEnforcesHostDeadlines(unittest.TestCase):
             "before the container starts",
         )
 
+    def test_an_unreadable_heartbeat_does_not_fire_the_deadline(self):
+        """The plugin writes the heartbeat atomically, but the host must
+        not depend on that: a heartbeat it cannot read is not evidence
+        that the agent has been silent since the beginning of time. It
+        keeps the last value it read and moves on."""
+        self.assertIn(
+            "last_active=",
+            self.watchdog_code,
+            "the deadline watcher must remember the last heartbeat it " "read",
+        )
+        self.assertIn(
+            "''|*[!0-9]*)",
+            self.watchdog_code,
+            "an empty or non-numeric heartbeat must be ignored, not read "
+            "as activity that never happened",
+        )
+
     def test_each_deadline_names_its_reason(self):
         for reason in ("run_length_cap", "idle_timeout"):
             self.assertIn(

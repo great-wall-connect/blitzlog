@@ -395,6 +395,11 @@ WATCHER_PID=$!
 # doing anything.
 (
     started=$SECONDS
+    # The last activity timestamp we managed to read. Empty until the
+    # plugin has written a readable one: the file only appears once
+    # the agent has done something, and a torn read must not look like
+    # an agent that has been silent since the beginning of time.
+    last_active=""
     while :; do
         sleep 10
         now=$SECONDS
@@ -409,15 +414,18 @@ WATCHER_PID=$!
         # agent activity, so the deadline does not depend on the mtime
         # surviving the bind mount.
         if [ -f /workspace/.activity ]; then
-            last_active=$(cat /workspace/.activity 2>/dev/null || echo 0)
-            case "$last_active" in
-                ''|*[!0-9]*) last_active=0 ;;
+            raw=$(cat /workspace/.activity 2>/dev/null || echo "")
+            case "$raw" in
+                ''|*[!0-9]*) : ;;
+                *) last_active=$raw ;;
             esac
-            idle_for=$(( (now - last_active / 1000) ))
-            if [ "$idle_for" -ge "$IDLE_SECONDS" ]; then
-                log "idle cap reached (${IDLE_SECONDS}s without agent activity) — stopping the agent"
-                bl_graceful_shutdown "idle_timeout"
-                break
+            if [ -n "$last_active" ]; then
+                idle_for=$(( now - last_active / 1000 ))
+                if [ "$idle_for" -ge "$IDLE_SECONDS" ]; then
+                    log "idle cap reached (${IDLE_SECONDS}s without agent activity) — stopping the agent"
+                    bl_graceful_shutdown "idle_timeout"
+                    break
+                fi
             fi
         fi
     done
