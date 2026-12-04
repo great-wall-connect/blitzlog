@@ -210,9 +210,9 @@ resource "alicloud_fcv3_function" "handler" {
     # instance, so they survive an opencode process that died (issue
     # #143). The run-length default is the value the pre-Docker AWS
     # flow used (a `timeout 7200` around the agent command).
-    BLITZLOG_MAX_RUN_SECONDS  = tostring(var.agent_max_run_seconds)
-    BLITZLOG_IDLE_SECONDS     = tostring(var.agent_idle_seconds)
-    OSS_LOGS_BUCKET           = local.agent_logs_bucket_name_resolved
+    BLITZLOG_MAX_RUN_SECONDS = tostring(var.agent_max_run_seconds)
+    BLITZLOG_IDLE_SECONDS    = tostring(var.agent_idle_seconds)
+    OSS_LOGS_BUCKET          = local.agent_logs_bucket_name_resolved
     # JSON-encoded so a single env var can carry the ordered list; the
     # function parses it once at cold start (see lambda/ec2.py).
     SPOT_INSTANCE_TYPES_JSON = jsonencode(var.spot_instance_types)
