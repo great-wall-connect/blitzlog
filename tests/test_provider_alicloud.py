@@ -753,20 +753,22 @@ class TestAlicloudComputeDescribeImage(unittest.TestCase):
 
 class TestAlicloudComputeGetLatestImage(unittest.TestCase):
     def test_get_latest_image_returns_first_image_id(self):
-        with patch.dict(os.environ, {"ALIYUN_REGION": "cn-hongkong"}):
-            with patch("provider.alicloud._ecs_client") as mock_factory:
-                mock_ecs = mock_factory.return_value
-                image_a = MagicMock()
-                image_a.image_id = "m-bp123"
-                image_b = MagicMock()
-                image_b.image_id = "m-bp456"
-                body = MagicMock()
-                body.images.image = [image_a, image_b]
-                response = MagicMock()
-                response.body = body
-                mock_ecs.describe_images_with_options.return_value = response
-                compute = AlicloudCompute()
-                image_id = compute.get_latest_image("26.04")
+        with (
+            patch.dict(os.environ, {"ALIYUN_REGION": "cn-hongkong"}),
+            patch("provider.alicloud._ecs_client") as mock_factory,
+        ):
+            mock_ecs = mock_factory.return_value
+            image_a = MagicMock()
+            image_a.image_id = "m-bp123"
+            image_b = MagicMock()
+            image_b.image_id = "m-bp456"
+            body = MagicMock()
+            body.images.image = [image_a, image_b]
+            response = MagicMock()
+            response.body = body
+            mock_ecs.describe_images_with_options.return_value = response
+            compute = AlicloudCompute()
+            image_id = compute.get_latest_image("26.04")
         self.assertEqual(image_id, "m-bp123")
         request = mock_ecs.describe_images_with_options.call_args.args[0]
         self.assertEqual(request.image_owner_alias, "system")
@@ -881,16 +883,16 @@ class TestAlicloudComputeAzSubnetMap(unittest.TestCase):
 
 class TestAlicloudComputeLaunchSpot(unittest.TestCase):
     def _spec(self, **overrides) -> LaunchSpec:
-        params = dict(
-            image_id="m-bp1",
-            instance_type="ecs.t6-c1m2.large",
-            user_data_b64="Zm9v",
-            subnet_id="vsw-aaa",
-            security_group_id="sg-1",
-            instance_profile_name="my-role",
-            volume_size_gb=20,
-            tags={"Issue": "42", "SpotPriceCap": "0.05"},
-        )
+        params = {
+            "image_id": "m-bp1",
+            "instance_type": "ecs.t6-c1m2.large",
+            "user_data_b64": "Zm9v",
+            "subnet_id": "vsw-aaa",
+            "security_group_id": "sg-1",
+            "instance_profile_name": "my-role",
+            "volume_size_gb": 20,
+            "tags": {"Issue": "42", "SpotPriceCap": "0.05"},
+        }
         params.update(overrides)
         return LaunchSpec(**params)
 
