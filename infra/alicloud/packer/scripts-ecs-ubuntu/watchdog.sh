@@ -471,10 +471,29 @@ if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
         --region "$REGION" 2>/dev/null || true
 fi
 
-# Terminate the ECS instance
-log "Terminating instance ${INSTANCE_ID}"
-aliyun ecs DeleteInstances \
-    --RegionId "$REGION" \
-    --InstanceId "$INSTANCE_ID" 2>/dev/null || true
+# Release the ECS instance.
+#
+# `--Force true` is REQUIRED, not an optimisation: DeleteInstances
+# releases an instance only when it is already Stopped, and the default
+# (Force=false) is a no-op for a Running instance. The instance is
+# Running at this point — the watchdog is releasing the box it is
+# running on. The repo's own bake-cleanup sweep uses the same shape
+# (scripts/alicloud/sweep-bake-resources.sh) and so does the provider
+# (lambda/provider/alicloud.py — `force=True`).
+#
+# The failure is LOGGED rather than swallowed. `2>/dev/null || true`
+# made this call invisible: the run would end, the artifacts would
+# upload, the bot lock would be released — and the instance would stay
+# up, billing, with nothing in the log to say why.
+if ! term_out=$(aliyun ecs DeleteInstances \
+        --RegionId "$REGION" \
+        --InstanceId "$INSTANCE_ID" \
+        --Force true 2>&1); then
+    log "ERROR: failed to release ECS instance ${INSTANCE_ID}: ${term_out}"
+    log "ERROR: the instance is still running and still billing — release it by hand:"
+    log "ERROR:   aliyun ecs DeleteInstances --RegionId ${REGION} --InstanceId ${INSTANCE_ID} --Force true"
+else
+    log "Released ECS instance ${INSTANCE_ID}"
+fi
 
 exit "$CONTAINER_EXIT"

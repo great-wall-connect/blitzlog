@@ -22,6 +22,20 @@
 #                                   issue for the Aliyun scheduler
 #                                   equivalent of #145.
 #
+# ONE THING DOES NOT CARRY OVER, and it is the kind of rename that
+# looks right and does nothing: the TAG CONDITION KEY.
+#
+#   * AWS `ec2:ResourceTag/<key>` -> Alicloud `acs:ResourceTag/<key>`
+#
+# The condition key is spelled `ecs:ResourceTag/...` here and that is
+# wrong: Alicloud's GLOBAL condition keys are `acs:RequestTag/<key>`
+# and `acs:ResourceTag/<key>` (the service-specific ECS key is
+# `ecs:tag`, a "key:value" string). `ecs:ResourceTag/...` is neither
+# — it is the AWS spelling with the service prefix swapped — so the
+# condition never matches and the statement denies everything it
+# covers. Aliyun's own ECS tag-permission documentation uses
+# `acs:ResourceTag/<key>`.
+#
 # The Alicloud secret store is the OOS Parameter Store, so the
 # secret grants are `oos:*` on
 # `acs:oos:<region>:<account>:secretparameter/<name>`. The OOS
@@ -97,8 +111,8 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Resource = ["*"]
         Condition = {
           StringEquals = {
-            "ecs:ResourceTag/Purpose"     = "autonomous-agent"
-            "ecs:ResourceTag/Environment" = var.environment
+            "acs:ResourceTag/Purpose"     = "autonomous-agent"
+            "acs:ResourceTag/Environment" = var.environment
           }
         }
       },
@@ -390,12 +404,18 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
         Effect = "Allow"
         Action = [
           "ecs:TerminateInstances",
+          # The instance releases ITSELF at the end of a run: the
+          # watchdog calls `aliyun ecs DeleteInstances --Force true`
+          # (infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh).
+          # Without this grant the teardown is denied and the instance
+          # stays up, billing, after every run.
+          "ecs:DeleteInstances",
         ]
         Resource = ["*"]
         Condition = {
           StringEquals = {
-            "ecs:ResourceTag/Purpose"     = "autonomous-agent"
-            "ecs:ResourceTag/Environment" = var.environment
+            "acs:ResourceTag/Purpose"     = "autonomous-agent"
+            "acs:ResourceTag/Environment" = var.environment
           }
         }
       },

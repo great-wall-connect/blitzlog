@@ -312,6 +312,84 @@ class TestAlicloudWatchdogUsesOssNotS3(unittest.TestCase):
         )
 
 
+class TestAlicloudWatchdogReleasesTheInstance(unittest.TestCase):
+    """The instance must actually go away when the run ends.
+
+    Two things have to line up for that, and both were wrong.
+
+    `DeleteInstances` releases an instance only when it is already
+    Stopped. The default (`Force=false`) is a no-op for a Running
+    instance — and the instance IS Running: the watchdog is releasing
+    the box it is running on. The repo's own bake-cleanup sweep passes
+    `--Force true` (scripts/alicloud/sweep-bake-resources.sh) and so
+    does the provider (lambda/provider/alicloud.py — `force=True`), so
+    the watchdog was the one caller that did not release anything.
+
+    And the failure has to be VISIBLE. The call was wrapped in
+    `2>/dev/null || true`, so a denied release looked exactly like a
+    successful one: the run ended, the artifacts uploaded, the bot
+    lock was released, and the instance sat there billing with nothing
+    in the log to say why.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+
+    def _terminate_command(self):
+        """The `aliyun ecs DeleteInstances` invocation, with the shell
+        line continuations joined into one logical command.
+
+        Read from the comment-stripped source: the watchdog's header
+        documents the AWS→Alicloud substitution in prose, and that
+        prose names the very command this test is looking for.
+        """
+        lines = []
+        buffer = ""
+        for raw in self.watchdog_code.splitlines():
+            stripped = raw.strip()
+            buffer = f"{buffer} {stripped}".strip() if buffer else stripped
+            if buffer.endswith("\\"):
+                buffer = buffer[:-1].rstrip()
+                continue
+            lines.append(buffer)
+            buffer = ""
+        for line in lines:
+            if "aliyun ecs DeleteInstances" in line:
+                return line
+        self.fail(
+            "the watchdog no longer releases the instance with `aliyun ecs "
+            "DeleteInstances` — update this test"
+        )
+
+    def test_terminate_forces_the_release(self):
+        self.assertIn(
+            "--Force true",
+            self._terminate_command(),
+            "DeleteInstances releases an instance only when it is already "
+            "Stopped; without --Force true the call is a no-op for the "
+            "Running instance the watchdog is running on",
+        )
+
+    def test_terminate_failure_is_not_swallowed(self):
+        self.assertNotIn(
+            "2>/dev/null",
+            self._terminate_command(),
+            "the release failure must reach the bootstrap log — a silent "
+            "`2>/dev/null || true` made a denied release look like a "
+            "successful one",
+        )
+
+    def test_terminate_failure_is_logged(self):
+        self.assertRegex(
+            self.watchdog_code,
+            r"ERROR: failed to release ECS instance",
+            "a failed release must be logged, and the operator needs the "
+            "exact command to run by hand",
+        )
+
+
 class TestAlicloudMetadataBlockIsFailClosed(unittest.TestCase):
     """Issue #175: the container must not be able to reach the
     instance metadata service and assume the instance role.

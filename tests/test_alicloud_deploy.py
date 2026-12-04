@@ -1702,5 +1702,75 @@ class TestAlicloudOosParameterStore(unittest.TestCase):
         )
 
 
+class TestAlicloudAgentRoleCanReleaseItsOwnInstance(unittest.TestCase):
+    """The agent instance releases ITSELF at the end of a run.
+
+    The watchdog runs on the instance, with the instance RAM role, and
+    calls `aliyun ecs DeleteInstances --Force true`. Two things have
+    to line up for that to work, and both were wrong.
+
+    THE ACTION. The agent role granted `ecs:TerminateInstances` while
+    the watchdog calls `ecs:DeleteInstances` — a different RAM action
+    (they are separate APIs with separate permission points), so every
+    release was denied. The instance stayed up, billing, after every
+    run, and the denial was swallowed by `2>/dev/null || true`.
+
+    THE CONDITION KEY. The AWS policy keys the grant on
+    `ec2:ResourceTag/Purpose`; the port renamed the service prefix
+    and produced `ecs:ResourceTag/Purpose`. That is neither of
+    Alicloud's two spellings — the global key is
+    `acs:ResourceTag/Purpose`, the service-specific one is `ecs:tag`
+    (a "key:value" string) — so the condition never matches and the
+    statement denies everything it covers. The failure looks exactly
+    like the action being wrong, which is why both had to be fixed
+    together.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ram = _read(os.path.join(REPO_ROOT, "infra/alicloud/modules/core/ram.tf"))
+        cls.ram_code = _strip_hcl_comments(cls.ram)
+
+    def _agent_policy(self):
+        """The ECS agent role's policy block."""
+        match = re.search(
+            r'resource "alicloud_ram_policy" "ecs_agent_policy" \{(.*?)\n\}',
+            self.ram_code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "the ECS agent policy resource is missing")
+        return match.group(1)
+
+    def test_the_agent_role_grants_the_action_the_watchdog_calls(self):
+        self.assertIn(
+            "ecs:DeleteInstances",
+            self._agent_policy(),
+            "the agent role must grant ecs:DeleteInstances — that is the "
+            "action the watchdog calls to release the instance it runs on",
+        )
+
+    def test_the_tag_condition_uses_the_alicloud_spelling(self):
+        for key in ("Purpose", "Environment"):
+            self.assertIn(
+                f'"acs:ResourceTag/{key}"',
+                self.ram_code,
+                f"the tag condition must be spelled acs:ResourceTag/{key} — "
+                "that is Alicloud's global condition key",
+            )
+
+    def test_the_tag_condition_is_not_the_aws_spelling(self):
+        """`ecs:ResourceTag/...` is a rename that matches nothing: it
+        is neither Alicloud's global key (`acs:ResourceTag/...`) nor
+        its service-specific one (`ecs:tag`). A condition that never
+        matches denies everything it covers, silently."""
+        self.assertNotIn(
+            "ecs:ResourceTag/",
+            self.ram_code,
+            "the tag condition key must not be the AWS spelling with the "
+            "service prefix swapped — Alicloud spells it "
+            "acs:ResourceTag/<key>",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
