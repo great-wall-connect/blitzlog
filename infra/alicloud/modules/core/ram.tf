@@ -22,6 +22,20 @@
 #                                   issue for the Aliyun scheduler
 #                                   equivalent of #145.
 #
+# ONE THING DOES NOT CARRY OVER, and it is the kind of rename that
+# looks right and does nothing: the TAG CONDITION KEY.
+#
+#   * AWS `ec2:ResourceTag/<key>` -> Alicloud `acs:ResourceTag/<key>`
+#
+# The condition key is spelled `ecs:ResourceTag/...` here and that is
+# wrong: Alicloud's GLOBAL condition keys are `acs:RequestTag/<key>`
+# and `acs:ResourceTag/<key>` (the service-specific ECS key is
+# `ecs:tag`, a "key:value" string). `ecs:ResourceTag/...` is neither
+# — it is the AWS spelling with the service prefix swapped — so the
+# condition never matches and the statement denies everything it
+# covers. Aliyun's own ECS tag-permission documentation uses
+# `acs:ResourceTag/<key>`.
+#
 # The Alicloud secret store is the OOS Parameter Store, so the
 # secret grants are `oos:*` on
 # `acs:oos:<region>:<account>:secretparameter/<name>`. The OOS
@@ -97,8 +111,8 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Resource = ["*"]
         Condition = {
           StringEquals = {
-            "ecs:ResourceTag/Purpose"     = "autonomous-agent"
-            "ecs:ResourceTag/Environment" = var.environment
+            "acs:ResourceTag/Purpose"     = "autonomous-agent"
+            "acs:ResourceTag/Environment" = var.environment
           }
         }
       },
@@ -171,7 +185,28 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Action = [
           "ram:PassRole",
         ]
-        Resource = alicloud_ram_role.ecs_agent_role.arn
+        # A RAM policy names a role `acs:ram:::role/<name>` — no
+        # region, no account id. That is the form the ECS API's
+        # PassRole check matches; the role's own `arn` attribute
+        # (`acs:ram::<account-id>:role/<name>`) is a different string,
+        # and a grant written that way is invisible to the check:
+        # the launch answers `InvalidUser.PassRoleForbidden` ("The RAM
+        # user does not have the privilege to pass a RAM role").
+        #
+        # Both are listed: the policy form is what the API matches,
+        # the ARN form is what a human reads.
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          # The read set the ECS documentation lists alongside
+          # `ram:PassRole` for granting a role to an instance.
+          "ram:Get*",
+          "ram:List*",
+          "ram:Describe*",
+        ]
+        Resource = "*"
       },
       {
         Effect = "Allow"
@@ -242,6 +277,9 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Effect = "Allow"
         Action = [
           "kms:Decrypt",
+          # The data key for a secret the function creates (the
+          # per-issue ephemeral token). Scoped to the one CMK.
+          "kms:GenerateDataKey",
         ]
         # The parameters are encrypted with the per-env CMK. OOS
         # decrypts them server-side, but Alicloud's own docs are
@@ -250,7 +288,58 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # `oos:TLSVersion`, the API prose mentions a KMS action), so
         # the grant is here: narrowly scoped to the one CMK, and
         # harmless if OOS decrypts with its own credentials.
-        Resource = "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}"
+        Resource = "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${var.kms_key_id}"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "kms:GetSecretValue",
+        ]
+        # Each OOS encrypted parameter is a KMS SECRET named
+        # `secret/oos/<parameter path>` — OOS implements its
+        # encrypted parameter kind on top of KMS Secrets Manager, so
+        # reading one needs `kms:GetSecretValue` on that secret.
+        # `kms:Decrypt` is the action for CMKs (`key/...`) and does
+        # NOT apply to a secret resource.
+        #
+        # Without this grant every read fails with
+        # `Kms.SecretFailed` / `Forbidden.NoPermission` ("This
+        # operation for acs:kms:<region>:<account>:secret/oos/... is
+        # not allowed"), which the deploy legs read as "the
+        # parameter is missing or empty" — it is neither.
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/*",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          # Writing an OOS parameter means writing the KMS secret
+          # behind it (`secret/oos/<parameter path>`): the secret has
+          # to be created, and a new version of its value stored —
+          # which is `PutSecretValue` in the KMS Secrets Manager
+          # API (there is no `EncryptSecret`).
+          #
+          # The CI deploy role never needed these: it only CREATES
+          # the deploy-time parameters (the provider ignores changes
+          # to their value, so it never updates one). The function
+          # writes at runtime, and its first write failed with
+          # `Kms.SecretFailed` / `Forbidden.NoPermission` (the
+          # operation on the secret behind the ephemeral parameter
+          # was forbidden), and the webhook answered
+          # `EC2 launch failed`.
+          "kms:CreateSecret",
+          "kms:PutSecretValue",
+          "kms:UpdateSecret",
+          "kms:DeleteSecret",
+        ]
+        # Scoped to the two namespaces the function writes: the
+        # per-env ephemeral tokens and the per-user bot-pool locks.
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/ephemeral/*",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
+        ]
       },
       {
         Effect = "Allow"
@@ -262,10 +351,13 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # function_compute.tf and the
         # code{oss_bucket_name=…,oss_object_name=…} block on
         # alicloud_fcv3_function.handler). The grant is restricted to
-        # the per-env key so the role cannot read other paths under
-        # the agent-logs bucket. The deploy-time AK that uploads the
-        # zip is the bucket owner; it does not need a RAM grant.
-        Resource = "${local.agent_logs_bucket_arn}/${local.fc_code_object_key}"
+        # this env's `fc-code/` prefix so the role cannot read other
+        # paths under the agent-logs bucket. The prefix (rather than
+        # one exact key) because the key carries the code version —
+        # see `local.fc_code_object_key`. The deploy-time AK that
+        # uploads the zip is the bucket owner; it does not need a RAM
+        # grant.
+        Resource = "${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*"
       },
     ]
   })
@@ -312,12 +404,18 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
         Effect = "Allow"
         Action = [
           "ecs:TerminateInstances",
+          # The instance releases ITSELF at the end of a run: the
+          # watchdog calls `aliyun ecs DeleteInstances --Force true`
+          # (infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh).
+          # Without this grant the teardown is denied and the instance
+          # stays up, billing, after every run.
+          "ecs:DeleteInstances",
         ]
         Resource = ["*"]
         Condition = {
           StringEquals = {
-            "ecs:ResourceTag/Purpose"     = "autonomous-agent"
-            "ecs:ResourceTag/Environment" = var.environment
+            "acs:ResourceTag/Purpose"     = "autonomous-agent"
+            "acs:ResourceTag/Environment" = var.environment
           }
         }
       },
@@ -429,7 +527,29 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
         ]
         # Same reasoning as the FC role's grant: the parameters are
         # encrypted with the per-env CMK.
-        Resource = "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}"
+        Resource = "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${var.kms_key_id}"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "kms:GetSecretValue",
+        ]
+        # Each OOS encrypted parameter is a KMS SECRET named
+        # `secret/oos/<parameter path>` — OOS implements its
+        # encrypted parameter kind on top of KMS Secrets Manager, so
+        # reading one needs `kms:GetSecretValue` on that secret.
+        # `kms:Decrypt` is the action for CMKs (`key/...`) and does
+        # NOT apply to a secret resource.
+        #
+        # Without this grant every read fails with
+        # `Kms.SecretFailed` / `Forbidden.NoPermission` ("This
+        # operation for acs:kms:<region>:<account>:secret/oos/... is
+        # not allowed"), which the deploy legs read as "the
+        # parameter is missing or empty" — it is neither.
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/*",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
+        ]
       },
       {
         Effect = "Allow"

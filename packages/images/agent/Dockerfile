@@ -233,7 +233,20 @@ COPY --from=build /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=build /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --from=build /usr/local/bin/opencode /usr/local/bin/opencode
-COPY --from=build /usr/local/bin/opencode-telegram /usr/local/bin/opencode-telegram
+# The telegram bot's launcher is a SYMLINK into its package, and the
+# package's own copy has to stay reachable: the launcher imports
+# `./cli/args.js` and `./runtime/...` RELATIVE to itself, and the
+# package (copied above into /usr/local/lib/node_modules) is where
+# those siblings live.
+#
+# `COPY` dereferences symlinks, so copying the launcher turned it
+# into a bare file whose relative imports pointed at
+# /usr/local/bin/cli/args.js — which does not exist. The bot then
+# died at startup with ERR_MODULE_NOT_FOUND and the agent sat idle
+# with no way to be reached. A symlink keeps node resolving the
+# launcher's REAL path (inside the package), so the imports resolve.
+RUN ln -sf /usr/local/lib/node_modules/@grinev/opencode-telegram-bot/dist/cli.js \
+        /usr/local/bin/opencode-telegram
 
 # Shim + entrypoint + container-side shutdown helper
 COPY server.py /opt/whisper-stt/server.py

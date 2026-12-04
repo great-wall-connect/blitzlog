@@ -295,6 +295,39 @@ class TestAlicloudAutonomousUserData(unittest.TestCase):
             "OSS_LOGS_BUCKET must be passed through to /etc/blitzlog.env",
         )
 
+    def test_the_host_deadlines_are_published(self):
+        """The run-length and idle deadlines must reach
+        /etc/blitzlog.env, which is what the watchdog sources.
+
+        The deadlines are enforced on the HOST, so they survive an
+        opencode process that died (issue #143) — but only if the
+        watchdog can read the values.
+        """
+        ud = self._render()
+        for name in ("BLITZLOG_MAX_RUN_SECONDS", "BLITZLOG_IDLE_SECONDS"):
+            self.assertIn(
+                f'{name}="',
+                ud,
+                f"{name} must be published in /etc/blitzlog.env — the "
+                "watchdog sources that file for its deadlines",
+            )
+
+    def test_the_deadline_defaults_are_the_documented_ones(self):
+        """The run-length default is the value the pre-Docker AWS flow
+        used (`timeout 7200`), so a run cannot outlive its budget on
+        this path either."""
+        ud = self._render()
+        self.assertIn(
+            'BLITZLOG_MAX_RUN_SECONDS="7200"',
+            ud,
+            "the run-length cap must default to 7200 s",
+        )
+        self.assertIn(
+            'BLITZLOG_IDLE_SECONDS="3600"',
+            ud,
+            "the idle cap must default to 3600 s",
+        )
+
     def test_secret_paths_mirror_the_aws_paths(self):
         """The OOS parameter paths mirror the AWS SSM paths
         (`blitzlog/<env>/<service>/<name>` — the same paths without

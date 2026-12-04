@@ -455,7 +455,28 @@ class AlicloudObjectStore(ObjectStore):
         _oss_bucket(bucket).put_object(key, body)
 
     def get(self, bucket: str, key: str) -> bytes:
-        return _oss_bucket(bucket).get_object(key).read()
+        """Return the bytes at `(bucket, key)`.
+
+        A missing key raises a ClientError-shaped exception carrying
+        the provider's "no such key" code — the contract in
+        `provider/base.py`.
+
+        `oss2` raises its own `NoSuchKey`, which is neither
+        botocore's `ClientError` nor a `TeaException`, so a caller
+        that catches `ClientError` would not catch it. The bot
+        pool's lock read does exactly that: a missing lock means
+        "no lock held", and without the translation the missing
+        object escapes as an unhandled exception (the webhook
+        answered a bare 502).
+        """
+        from Tea.exceptions import TeaException
+
+        try:
+            return _oss_bucket(bucket).get_object(key).read()
+        except oss2.exceptions.NoSuchKey as exc:
+            raise TeaException(
+                {"code": "NoSuchKey", "message": f"no such key: {key}"}
+            ) from exc
 
     def head(self, bucket: str, key: str) -> bool:
         try:
@@ -540,12 +561,16 @@ class AlicloudCompute(ComputeProvider):
         """Fallback when the `SPOT_INSTANCE_TYPES_JSON` env var
         is unset or unparseable. Mirrors the AWS default of
         `["t4g.medium", "t4g.large", "t4g.xlarge"]` mapped to
-        the closest Aliyun equivalents (ARM, general-purpose).
-        Kept in sync with the pre-#84 default in
-        `lambda/ec2.py::_DEFAULT_SPOT_INSTANCE_TYPES` so the
-        existing test fixture's expected default doesn't drift.
+        the closest Aliyun equivalents.
+
+        The mapping has to land on **ARM** types: the baked agent
+        image is arm64-only, and ECS refuses to boot an arm64 image
+        on an x86 instance. The `t4`/`t6` families are Intel, so
+        they cannot be the answer here — the `g8y` family (the
+        general-purpose ARM line) is. `ecs.t4-c1m1.large` is not
+        even in the region's inventory any more.
         """
-        return ["ecs.t4-c1m1.large", "ecs.t6-c1m2.large", "ecs.t6-c2m2.large"]
+        return ["ecs.g8y.large", "ecs.g8y.xlarge", "ecs.g8y.2xlarge"]
 
     def _load_spot_instance_types(self) -> list[str]:
         """Read the per-Lambda `SPOT_INSTANCE_TYPES_JSON` env var
@@ -587,24 +612,30 @@ class AlicloudCompute(ComputeProvider):
         `system` owner alias + the Ubuntu image-name prefix.
 
         Alicloud publishes the Ubuntu image id as a name pattern
-        `ubuntu_<codename>_<version>_<arch>_*.vhd`; e.g. for
+        `ubuntu_<codename>_<version>_<arch>*.vhd`; e.g. for
         `ubuntu_version="26.04"` the matcher is
-        `ubuntu_*_26.04_amd64_*`. The wildcard on the
+        `ubuntu_*_26.04_arm64_*`. The wildcard on the
         `<codename>` segment catches every release (`noble`,
         `jammy`, `resolute`, ...).
+
+        The architecture is ARM64, like the AWS fallback (which reads
+        Canonical's `arm64/hvm` image): the agent container image is
+        arm64-only, and ECS refuses to boot it on an x86 instance.
 
         Returns the first matching image id. Empty list raises
         `IndexError` (a programming error — Terraform should have
         published a `agent-ami-id` SSM param so this fallback
         is unreachable).
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
 
         request = ecs_models.DescribeImagesRequest(
+            region_id=_aliyun_region(),
             image_owner_alias="system",
             status="Available",
             page_size=50,
-            image_name=f"ubuntu_*_{ubuntu_version}_amd64_*",
+            image_name=f"ubuntu_*_{ubuntu_version}_arm64_*",
         )
         response = _ecs_client().describe_images_with_options(
             request,
@@ -619,9 +650,11 @@ class AlicloudCompute(ComputeProvider):
         deregistered images. Returns the raw response object —
         the consumer only needs to know the call did not raise.
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
 
         request = ecs_models.DescribeImagesRequest(
+            region_id=_aliyun_region(),
             image_id=[image_id],
             status="Available",
         )
@@ -703,12 +736,17 @@ class AlicloudCompute(ComputeProvider):
         Mirrors `AwsCompute.az_subnet_map`: one `DescribeVSwitches`
         call per VPC.
         """
+        from _env import _aliyun_region
         from alibabacloud_ecs20140526 import models as ecs_models
         from Tea.exceptions import TeaException
 
         if not vpc_id:
             return {}
-        request = ecs_models.DescribeVSwitchesRequest(vpc_id=vpc_id, page_size=50)
+        request = ecs_models.DescribeVSwitchesRequest(
+            region_id=_aliyun_region(),
+            vpc_id=vpc_id,
+            page_size=50,
+        )
         try:
             response = _ecs_client().describe_vswitches_with_options(
                 request,
@@ -782,17 +820,32 @@ bash /tmp/bootstrap.sh
         fully-populated `LaunchSpec`.
 
         Mirrors `AwsCompute.launch_spot`'s contract: returns
-        the instance id, raises on unrecoverable failure. The
-        pre-#84 on-demand fallback path is preserved here
-        verbatim — if every spot price candidate fails to
-        launch, we attempt one `InstanceChargeType=PostPaid`
-        instance of the first configured type.
+        the instance id, raises on unrecoverable failure. If every
+        spot candidate fails to launch, the configured instance
+        types are tried as regular pay-as-you-go instances — the
+        same shape as the AWS provider, whose on-demand fallback
+        drops the spot market options entirely.
 
-        Spot pricing on Aliyun is opt-in per-instance via
-        `SpotStrategy=SpotWithPriceLimit` + `SpotPriceLimit`.
+        Spot pricing on Aliyun is opt-in per-instance, and the
+        strategy is what decides what kind of instance the call
+        makes (the SDK's own wording for `SpotStrategy`):
+
+          * `SpotWithPriceLimit` — a spot instance with a ceiling.
+            `SpotPriceLimit` "takes effect when `SpotStrategy` is
+            set to `SpotWithPriceLimit`", so the two travel
+            together.
+          * `SpotAsPriceGo` — a spot instance the system bids at
+            the current market price for.
+          * `NoSpot` (the API default) — a regular pay-as-you-go
+            instance.
+
         The cap is read from `spec.tags["SpotPriceCap"]` so the
         Lambda can pass a per-launch ceiling without an env-var
-        round-trip (matches the issue's Phase 2 plan).
+        round-trip. It is OPT-IN: nothing sets it today, and a
+        limit of 0 under `SpotWithPriceLimit` is below every
+        market price, so the call would create nothing. Without a
+        cap, `SpotAsPriceGo` is the analogue of an AWS spot request
+        that carries no `MaxPrice`.
 
         Returns the Aliyun instance id (an `i-bp1...` string)
         for parity with the consumer's
@@ -826,10 +879,24 @@ bash /tmp/bootstrap.sh
             "internet_max_bandwidth_out": 100,
             "ram_role_name": spec.instance_profile_name,
             "instance_charge_type": "PostPaid",
-            "spot_strategy": "SpotWithPriceLimit",
-            "spot_price_limit": float(spec.tags.get("SpotPriceCap", 0) or 0),
+            # `spot_strategy` / `spot_price_limit` are NOT here: they
+            # decide whether the call makes a SPOT instance or a
+            # regular pay-as-you-go one, and the on-demand fallback
+            # must not carry them. (Sharing them across both paths is
+            # what made every fallback a spot request with a price
+            # limit of 0 — a request no market price satisfies.)
             "system_disk": ecs_models.RunInstancesRequestSystemDisk(
-                size=spec.volume_size_gb,
+                # No size: ECS refuses a system disk SMALLER than the
+                # image ("InvalidSystemDiskSize.LessThanImageSize"),
+                # and the baked image's disk is 40 GB
+                # (infra/alicloud/packer/agent-ecs-ubuntu.pkr.hcl:
+                # `system_disk_mapping { disk_size = 40 }`) while the
+                # shared LaunchSpec carries the AWS figure (20 GB).
+                #
+                # Omitting the size lets ECS apply its documented
+                # default, max{40, the size of the image}, so the disk
+                # always fits the image — and follows it if the bake
+                # ever changes the disk size.
                 category="cloud_essd",
             ),
             "tag": [
@@ -838,6 +905,15 @@ bash /tmp/bootstrap.sh
                 if k != "SpotPriceCap"
             ],
         }
+
+        # The spot bid. A cap makes it a `SpotWithPriceLimit` request;
+        # without one the system bids at the market price.
+        cap = float(spec.tags.get("SpotPriceCap", 0) or 0)
+        spot_params: dict = (
+            {"spot_strategy": "SpotWithPriceLimit", "spot_price_limit": cap}
+            if cap > 0
+            else {"spot_strategy": "SpotAsPriceGo"}
+        )
 
         ecs = _ecs_client()
         instance_types = self._load_spot_instance_types()
@@ -853,6 +929,7 @@ bash /tmp/bootstrap.sh
                 try:
                     request = ecs_models.RunInstancesRequest(
                         **common_params,
+                        **spot_params,
                         zone_id=quote.availability_zone,
                         v_switch_id=vswitch_id,
                         instance_type=quote.instance_type,
@@ -864,45 +941,65 @@ bash /tmp/bootstrap.sh
                         self._runtime_options(),
                     )
                     ids = response.body.instance_id_sets.instance_id_set
-                    return ids[0]
-                except TeaException:
+                    if ids:
+                        return ids[0]
+                    # The API accepted the request and created
+                    # nothing — a spot price above the cap. Try the
+                    # next candidate rather than indexing an empty
+                    # list.
                     continue
-        else:
-            fallback_vswitch = os.environ.get("ALIYUN_DEFAULT_VSWITCH_ID", "")
-            for instance_type in instance_types:
-                try:
-                    request = ecs_models.RunInstancesRequest(
-                        **common_params,
-                        instance_type=instance_type,
-                        v_switch_id=fallback_vswitch,
-                        amount=1,
-                        min_amount=1,
-                    )
-                    response = ecs.run_instances_with_options(
-                        request,
-                        self._runtime_options(),
-                    )
-                    ids = response.body.instance_id_sets.instance_id_set
-                    return ids[0]
                 except TeaException:
                     continue
 
-        # All spot types failed — on-demand fallback. Mirrors the
-        # AWS `t4g.medium` fallback; the Aliyun default is the
-        # cheapest general-purpose ARM type.
-        request = ecs_models.RunInstancesRequest(
-            **common_params,
-            instance_type="ecs.t4-c1m1.large",
-            v_switch_id=os.environ.get("ALIYUN_DEFAULT_VSWITCH_ID", ""),
-            amount=1,
-            min_amount=1,
+        # The on-demand fallback: a regular pay-as-you-go instance
+        # (no `SpotStrategy` → the API's `NoSpot` default), on the
+        # default VSwitch.
+        #
+        # The instance types are the CONFIGURED ones, and they are
+        # ARM64: the baked agent image is arm64-only, and ECS
+        # refuses to boot an arm64 image on an x86 instance. (The
+        # fallback used to name `ecs.t4-c1m1.large`, an Intel 1 GiB
+        # type that is not in the region's inventory either.)
+        fallback_vswitch = os.environ.get("ALIYUN_DEFAULT_VSWITCH_ID", "")
+        if not fallback_vswitch and az_subnet_map:
+            fallback_vswitch = next(iter(az_subnet_map.values()), "")
+        last_error: Exception | None = None
+        for instance_type in instance_types:
+            try:
+                request = ecs_models.RunInstancesRequest(
+                    **common_params,
+                    instance_type=instance_type,
+                    v_switch_id=fallback_vswitch,
+                    amount=1,
+                    min_amount=1,
+                )
+                response = ecs.run_instances_with_options(
+                    request,
+                    self._runtime_options(),
+                )
+                ids = response.body.instance_id_sets.instance_id_set
+                if ids:
+                    return ids[0]
+            except TeaException as exc:
+                last_error = exc
+                continue
+
+        # Nothing launched. The caller (the webhook handler) turns
+        # this into a 500 with the message, so the reason has to
+        # survive — a bare `TeaException` is the type the handler's
+        # `except ClientError` clause catches on the Alicloud path
+        # (`ClientError` IS `TeaException` there, see
+        # lambda/_errors.py).
+        if last_error is not None:
+            raise last_error
+        raise TeaException(
+            {
+                "code": "InternalError",
+                "message": "no instance type could be launched; "
+                "SPOT_INSTANCE_TYPES_JSON is "
+                f"{os.environ.get('SPOT_INSTANCE_TYPES_JSON', '')!r}",
+            }
         )
-        response = ecs.run_instances_with_options(
-            request,
-            self._runtime_options(),
-        )
-        ids = response.body.instance_id_sets.instance_id_set
-        return ids[0]
 
     def terminate(self, instance_id: str) -> None:
         """Force-terminate the instance. `Force=True` skips the

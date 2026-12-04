@@ -74,6 +74,12 @@ resource "null_resource" "lambda_build" {
     # this zip without contaminating the AWS Lambda bundle (see
     # infra/aws/modules/core/variables.tf:lambda_requirements).
     requirements = filemd5("${path.module}/../../../../lambda/${var.lambda_requirements}")
+
+    # The whisper shim is copied INTO the bundle by the local-exec
+    # below (`lambda/_env.py::_load_shim_source()` reads it out of
+    # the zip), so it has to be a trigger: without it a change to
+    # the shim would not rebuild the bundle and would never ship.
+    whisper_shim_py = filemd5("${path.module}/../../../../packages/whisper-stt-shim/server.py")
   }
 
   provisioner "local-exec" {
@@ -200,7 +206,13 @@ resource "alicloud_fcv3_function" "handler" {
     RAM_INSTANCE_PROFILE_NAME = alicloud_ram_role.ecs_agent_role.role_name
     OPENCODE_MODEL            = var.opencode_model
     OPENCODE_AGENT_MAX_STEPS  = tostring(var.opencode_agent_max_steps)
-    OSS_LOGS_BUCKET           = local.agent_logs_bucket_name_resolved
+    # The host-side deadlines. The watchdog enforces them on the
+    # instance, so they survive an opencode process that died (issue
+    # #143). The run-length default is the value the pre-Docker AWS
+    # flow used (a `timeout 7200` around the agent command).
+    BLITZLOG_MAX_RUN_SECONDS = tostring(var.agent_max_run_seconds)
+    BLITZLOG_IDLE_SECONDS    = tostring(var.agent_idle_seconds)
+    OSS_LOGS_BUCKET          = local.agent_logs_bucket_name_resolved
     # JSON-encoded so a single env var can carry the ordered list; the
     # function parses it once at cold start (see lambda/ec2.py).
     SPOT_INSTANCE_TYPES_JSON = jsonencode(var.spot_instance_types)
@@ -225,7 +237,7 @@ resource "alicloud_fcv3_function" "handler" {
     # one parameter itself — the per-issue ephemeral GitHub token —
     # so it needs the key id at runtime (lambda/_env.py's
     # `_aliyun_kms_key_id()`).
-    ALIYUN_KMS_KEY_ID = alicloud_kms_key.secrets.id
+    ALIYUN_KMS_KEY_ID = var.kms_key_id
   }
 
   depends_on = [

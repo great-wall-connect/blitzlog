@@ -197,7 +197,9 @@ Since issue #164 those two files are mounted **read-only** into the container (a
 
 ## Handling Failures
 
-- If agent crashes or times out, the EC2 instance terminates automatically after 2 hours
+- If the agent crashes or hangs, the host watchdog stops it and releases the
+  instance — 2 hours by default on the Alicloud path. The AWS path has no
+  run-length cap yet ([#200](https://github.com/great-wall-connect/blitzlog/issues/200)).
 - Check CloudWatch logs for the Lambda and EC2 instance for debugging
 - Do NOT push incomplete or broken code
 - If an issue is too complex for a single PR, document what was attempted and what remains

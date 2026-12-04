@@ -387,30 +387,56 @@ class TestAlicloudOidcSubjectIsNotDoubled(unittest.TestCase):
             )
 
     def test_the_subject_matches_the_real_claim(self):
+        """Alicloud's RAM does not use the AWS condition keys for an
+        OIDC token — the claims live under `oidc:aud` / `oidc:iss` /
+        `oidc:sub`. With the AWS key names
+        (`oidc:token.actions.githubusercontent.com:*`) the service
+        populates nothing under them, so the conditions can never be
+        satisfied and every assume is denied with
+        `NoPermissionType: ImplicitDeny`."""
         for name, text in (("packer", self.packer), ("deploy", self.deploy)):
             self.assertIn(
-                '"oidc:token.actions.githubusercontent.com:sub" = '
-                '"repo:${local.github_repo}*:ref:refs/heads/*"',
+                '"oidc:sub" = "repo:great-wall-connect*/blitzlog*' ':ref:refs/heads/*"',
                 text,
-                f"the {name} role's sub condition must be "
-                '"repo:${local.github_repo}*:ref:refs/heads/*"',
+                f"the {name} role's sub condition must use Alicloud's "
+                '"oidc:sub" key and a wildcard that covers the numeric '
+                "owner/repo ids GitHub embeds in the subject",
+            )
+            self.assertIn(
+                '"oidc:aud" = "sts.aliyuncs.com"',
+                text,
+                f"the {name} role's audience condition must use "
+                'Alicloud\'s "oidc:aud" key — the claim is a plain '
+                "string",
+            )
+            self.assertNotIn(
+                '"oidc:token.actions.githubusercontent.com:aud"',
+                text,
+                f"the {name} role must not use the AWS condition keys — "
+                "Alicloud's STS never populates them, so the conditions "
+                "can never match",
             )
 
     def test_the_oidc_provider_arn_matches_the_workflow(self):
         """The role's Federated principal and the workflow's
-        `oidc-provider-arn` must name the SAME provider — the Alicloud
-        OIDC provider for a GitHub repo is registered under
-        `<org>/<repo>`."""
+        `oidc-provider-arn` must name the SAME provider.
+
+        The provider ARN's last segment is the IdP NAME from the RAM
+        console ("blitzlog"), NOT an `<org>/<repo>` path: Alicloud's
+        IdP-name field takes no slash, so the provider cannot be
+        registered as "great-wall-connect/blitzlog". Naming a
+        provider that does not exist fails the OIDC step with
+        "No such OIDC Provider registered"."""
         for name, text in (("packer", self.packer), ("deploy", self.deploy)):
             self.assertIn(
-                "oidc-provider/${local.github_repo}",
+                "oidc-provider/${local.oidc_provider_name}",
                 text,
-                f"the {name} role's Federated principal must be "
-                "oidc-provider/<owner>/<repo>",
+                f"the {name} role's Federated principal must name the "
+                "provider by its IdP name",
             )
         self.assertIn(
             "oidc-provider-arn: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:"
-            "oidc-provider/great-wall-connect/blitzlog",
+            "oidc-provider/blitzlog",
             self.workflow,
             "the workflow's oidc-provider-arn must match the trust "
             "policy's Federated principal",
@@ -441,9 +467,10 @@ class TestAlicloudDeployRoleExists(unittest.TestCase):
     def test_role_has_an_oidc_trust_policy(self):
         self.assertIn('resource "alicloud_ram_role" "deploy"', self.text)
         self.assertIn(
-            "oidc:token.actions.githubusercontent.com:aud",
+            '"oidc:aud"',
             self.text,
-            "the trust policy must condition on the OIDC audience",
+            "the trust policy must condition on the OIDC audience "
+            "(Alicloud's key, not the AWS one)",
         )
         self.assertIn(
             "sts.aliyuncs.com",
@@ -451,10 +478,11 @@ class TestAlicloudDeployRoleExists(unittest.TestCase):
             "the trust policy's audience must be sts.aliyuncs.com",
         )
         self.assertIn(
-            "repo:${local.github_repo}*:ref:refs/heads/*",
+            '"oidc:sub" = "repo:great-wall-connect*/blitzlog*' ':ref:refs/heads/*"',
             self.text,
-            "the trust policy must match the same branch wildcard as the "
-            "packer role",
+            "the trust policy must match the same subject wildcard as the "
+            "packer role (GitHub embeds the numeric owner/repo ids in "
+            "the subject, so the wildcard has to cover them)",
         )
 
     def test_role_grants_the_resources_the_apply_manages(self):
@@ -513,18 +541,19 @@ class TestAlicloudOosSecretFetchReplacesTfvars(unittest.TestCase):
         )
 
     def test_oos_step_reads_the_parameter_paths(self):
-        """The OOS parameter paths mirror the SSM paths, so the
-        mapping from leaf name to TF variable is the same."""
+        """The deploy-time parameters are the bootstrap's, under
+        `blitzlog/<env>/<leaf>` — the same leaf names the AWS side
+        uses for its SSM parameters."""
         for secret in (
-            "github-app/id",
-            "github-app/private-key",
-            "github-app/installation-id",
-            "github-webhook/secret",
-            "opencode/api-key",
-            "stt/api-key",
-            "stt/model",
-            "stt/language",
-            "stt/models-bucket",
+            "github-app-id",
+            "github-app-private-key",
+            "github-app-installation-id",
+            "github-webhook-secret",
+            "opencode-api-key",
+            "stt-api-key",
+            "stt-model",
+            "stt-language",
+            "stt-models-bucket-name",
         ):
             self.assertIn(
                 f'"{secret}"',
@@ -535,7 +564,12 @@ class TestAlicloudOosSecretFetchReplacesTfvars(unittest.TestCase):
     def test_oos_step_covers_every_required_secret_variable(self):
         """Each secret maps to a TF variable the stack declares. A
         missing mapping means the plan prompts for a value that CI
-        cannot supply."""
+        cannot supply.
+
+        The leaf name IS the variable name with hyphens replaced by
+        underscores, so the mapping is mechanical — a leaf that does
+        not map onto a declared variable would be a plan that prompts.
+        """
         for var in (
             "github_app_id",
             "github_app_private_key",
@@ -548,10 +582,16 @@ class TestAlicloudOosSecretFetchReplacesTfvars(unittest.TestCase):
             "stt_models_bucket_name",
         ):
             self.assertIn(
-                f"var={var}",
+                var.replace("_", "-"),
                 self.text,
-                f"the OOS render step must map a parameter to {var}",
+                f"the OOS render step must read the parameter behind {var}",
             )
+        self.assertIn(
+            'var="${leaf//-/_}"',
+            self.text,
+            "the leaf name must map onto the TF variable mechanically — "
+            "a mapping table is one more thing to keep in step",
+        )
 
     def test_plan_does_not_hard_fail_on_a_missing_tfvars_file(self):
         """The pre-#125 Alicloud plan FATAL'd when the tfvars file
@@ -817,7 +857,7 @@ class TestAlicloudNetworkIsOwnedByTheBootstrap(unittest.TestCase):
         )
 
 
-class TestAlicloudPackerEipIsOwnedByTheBootstrap(unittest.TestCase):
+class TestAlicloudBakeEipIsOwnedByTheBakeJob(unittest.TestCase):
     """The `alicloud-ecs` builder reaches a VPC instance over an
     elastic IP, and it cannot allocate one itself.
 
@@ -829,74 +869,120 @@ class TestAlicloudPackerEipIsOwnedByTheBootstrap(unittest.TestCase):
     ("natpublicip"), which Alicloud refuses to replace with an EIP
     (`EIP_CAN_NOT_ASSOCIATE_WITH_PUBLIC_IP`).
 
-    So the bootstrap stack owns the EIP and the bake takes it in as
-    `eip_id`.
+    So the EIP has to come from outside the builder — and it must not
+    be a long-lived resource. A pay-as-you-go EIP bills an hourly
+    "public IP retention fee" (the EIP configuration fee) from the
+    moment it is allocated, and Alicloud only waives that fee while
+    the EIP is directly bound to a VPC ECS instance. A permanently
+    allocated EIP therefore bills every hour of every day for an
+    address the bake uses for ~20 minutes.
+
+    So the bake job owns the EIP's whole lifecycle: allocate, bake,
+    release.
     """
 
     @classmethod
     def setUpClass(cls):
-        cls.eip = _read(os.path.join(ALICLOUD_BOOTSTRAP, "eip.tf"))
+        import yaml
+
+        cls.bootstrap_sources = "\n".join(
+            _read(os.path.join(ALICLOUD_BOOTSTRAP, name))
+            for name in sorted(os.listdir(ALICLOUD_BOOTSTRAP))
+            if name.endswith(".tf")
+        )
         cls.outputs = _read(os.path.join(ALICLOUD_BOOTSTRAP, "outputs.tf"))
+        cls.policy = _read(os.path.join(ALICLOUD_BOOTSTRAP, "packer-role.tf"))
         cls.template = _read(
             os.path.join(REPO_ROOT, "infra/alicloud/packer/agent-ecs-ubuntu.pkr.hcl")
         )
         cls.workflow = _read(RELEASE_YML)
+        cls.job = yaml.safe_load(cls.workflow)["jobs"]["alicloud-packer"]
 
-    def test_bootstrap_creates_the_eip(self):
-        self.assertIn(
-            'resource "alicloud_eip_address" "packer"',
-            self.eip,
-            "the bootstrap stack must own the EIP — the builder cannot "
-            "allocate one itself",
+    def test_the_bootstrap_stack_does_not_own_an_eip(self):
+        """A Terraform-owned EIP bills the retention fee for as long as
+        it exists — which is forever, for an address the bake uses for
+        minutes. The bake allocates its own."""
+        self.assertNotIn(
+            "alicloud_eip_address",
+            self.bootstrap_sources,
+            "the bootstrap stack must not own a long-lived elastic IP — "
+            "it bills an hourly public IP retention fee for as long as it "
+            "exists",
         )
 
-    def test_eip_is_pay_as_you_go_by_traffic(self):
-        """An international account can only buy a pay-as-you-go EIP
-        billed by traffic — the `PayByBandwidth` combination fails with
-        `COMMODITY.INVALID_COMPONENT`. Billed by traffic, an idle EIP
-        costs nothing."""
-        self.assertRegex(
-            self.eip,
-            r'payment_type\s*=\s*"PayAsYouGo"',
-            "the EIP must be pay-as-you-go — a subscription EIP cannot be "
-            "created by the provider",
-        )
-        self.assertRegex(
-            self.eip,
-            r'internet_charge_type\s*=\s*"PayByTraffic"',
-            "an international account can only buy an EIP billed by " "traffic",
-        )
-
-    def test_the_eip_id_is_published(self):
-        self.assertIn(
+    def test_the_bootstrap_stack_does_not_publish_an_eip_id(self):
+        self.assertNotIn(
             "packer_eip_id",
             self.outputs,
-            "the operator (and the CI job) needs the EIP id to hand it " "to the bake",
-        )
-        self.assertRegex(
-            self.outputs,
-            r"alicloud_eip_address\.packer\.id",
-            "the output must be the EIP's id",
+            "the EIP id is per-build now; a stack output would point at "
+            "an address that no longer exists",
         )
 
-    def test_the_bake_takes_the_eip(self):
+    def test_the_bake_job_allocates_the_eip(self):
+        self.assertIn(
+            "bake-eip.sh allocate",
+            self.workflow,
+            "the bake job must allocate the EIP the build instance gets "
+            "its public address from",
+        )
+
+    def test_the_bake_job_releases_the_eip(self):
+        self.assertIn(
+            "bake-eip.sh release",
+            self.workflow,
+            "the bake job must release the EIP when the build ends — an "
+            "unassociated EIP bills the retention fee",
+        )
+
+    def test_the_release_step_runs_even_when_the_bake_fails(self):
+        """A failed bake must not leave a billable EIP behind."""
+        release = next(
+            step
+            for step in self.job["steps"]
+            if step.get("name") == "Release the bake EIP"
+        )
+        self.assertEqual(
+            str(release.get("if", "")).strip(),
+            "always()",
+            "the release step must run on every bake outcome — otherwise "
+            "a failed bake leaks a billable EIP",
+        )
+
+    def test_the_ci_job_no_longer_reads_an_eip_repo_variable(self):
+        """A repo variable would point at a single, permanent EIP — the
+        exact thing this change removes."""
+        self.assertNotIn(
+            "ALICLOUD_EIP_ID",
+            self.workflow,
+            "the EIP is allocated per build; a repo variable would pin it "
+            "to one long-lived address",
+        )
+
+    def test_the_pack_role_can_manage_the_bake_eip(self):
+        """The plugin looks the EIP up before associating it, and the
+        release step polls for the Available state before releasing it.
+        Without the Describe verbs both fail with Forbidden. The
+        cleanup sweep additionally terminates a leaked build instance."""
+        for action in (
+            "ecs:DescribeEipAddresses",
+            "vpc:DescribeEipAddresses",
+            "ecs:DeleteInstances",
+        ):
+            self.assertIn(
+                action,
+                self.policy,
+                f"{action} must be granted — the plugin queries the EIP "
+                "before associating it, the release step polls for the "
+                "Available state, and the cleanup sweep terminates a "
+                "leaked build instance",
+            )
+
+    def test_the_bake_still_takes_the_eip(self):
         self.assertIn(
             "eip_id",
             self.template,
             "the bake must pass the EIP to the builder — it is the "
             "instance's only public address",
-        )
-
-    def test_the_ci_job_passes_the_eip(self):
-        self.assertIn(
-            "ALICLOUD_EIP_ID",
-            self.workflow,
-            "the CI bake job must read the EIP id from a repo variable",
-        )
-        self.assertIn(
-            '-var "eip_id=${EIP_ID}"',
-            self.workflow,
-            "the CI bake job must pass the EIP id to Packer",
         )
 
 
@@ -1190,27 +1276,44 @@ class TestAlicloudUserPoolStack(unittest.TestCase):
             "the user-pool parameters must not be env-prefixed",
         )
 
-    def test_no_kms_key_is_named(self):
-        """The per-env CMK cannot encrypt the pool: the namespace is
-        env-independent, so a CMK-encrypted parameter would be
-        readable by only one of dev/prod. OOS encrypts every parameter
-        with its own key when no key is named."""
-        self.assertNotIn(
-            "key_id",
+    def test_the_pool_parameters_use_the_shared_cmk(self):
+        """One CMK encrypts every parameter in the account.
+
+        The pool namespace is env-independent, which used to rule out
+        a CMK-encrypted parameter while the CMK was per-env (only one
+        of dev/prod could have read it). The key is account-wide now,
+        so the pool is encrypted with it like everything else — and
+        the readers already decrypt it.
+        """
+        self.assertIn(
+            "key_id                = var.kms_key_id",
             self.main_tf,
-            "the pool parameters must not name a KMS key — the per-env CMK "
-            "cannot encrypt an env-independent namespace",
+            "the pool parameters must be encrypted with the shared CMK",
         )
 
-    def test_the_git_author_values_are_operator_owned(self):
+    def test_the_git_author_values_keep_their_live_value(self):
         """Mirrors the AWS sibling: the resolved default derives from
         owner_login, so an apply must not churn the parameter when only
-        the derived default changed."""
+        the derived default changed.
+
+        The parameters read their live value back (with decryption)
+        instead of using `ignore_changes`: the value follows what is
+        in OOS, so a change to the derived default does not touch it
+        — and a parameter that has to be re-created (its encryption
+        key is fixed at creation) carries its value across rather
+        than being re-created empty.
+        """
         self.assertEqual(
             self.main_tf.count("ignore_changes = [value]"),
-            2,
-            "the two git-author parameters ignore upstream value changes — "
-            "the operator owns those values",
+            0,
+            "the pool parameters read their live value back; "
+            "`ignore_changes` would swallow the change that carries "
+            "the value across a re-creation",
+        )
+        self.assertIn(
+            'data "alicloud_oos_secret_parameters" "current"',
+            self.main_tf,
+            "the pool parameters must read their live value back",
         )
 
 
@@ -1447,28 +1550,54 @@ class TestAlicloudOosParameterStore(unittest.TestCase):
                 "clear",
             )
             self.assertIn(
-                "key_id                = alicloud_kms_key.secrets.id",
+                "key_id                = var.kms_key_id",
                 body,
                 f"the {name} parameter must be encrypted with the per-env " "CMK",
             )
 
-    def test_the_value_is_ignored_after_creation(self):
-        """The provider's read does not decrypt, so the value reads
-        back empty. Without `ignore_changes`, every plan would
-        diff and every apply would rewrite the value from the
-        tfvars — clobbering the real value the operator sets
-        out-of-band with `aliyun oos UpdateSecretParameter`."""
-        for name, body in re.findall(
+    def test_the_value_comes_from_the_deploy_time_set(self):
+        """The provider's read does not decrypt, so terraform's own
+        copy of a value is always empty. The value therefore comes
+        from the deploy-time set (read with decryption), which is
+        what makes two things work:
+
+        * a rotation reaches the runtime's copy on the next apply,
+        * a parameter can be moved onto another key — a re-creation
+          carries its value instead of being re-created empty.
+
+        `ignore_changes = [value]` would swallow exactly that: the
+        planned value would be the empty state copy, and the
+        re-creation would wipe the secret.
+        """
+        self.assertIn(
+            'data "alicloud_oos_secret_parameters" "deploy"',
+            self.secrets,
+            "the parameters must read the deploy-time set with "
+            "decryption — the provider's own read cannot",
+        )
+        self.assertIn(
+            "with_decryption       = true",
+            self.secrets,
+            "the data source must decrypt — otherwise it reads the "
+            "value as empty, like the resource's own read",
+        )
+        parameters = re.findall(
             r'resource "alicloud_oos_secret_parameter" "(\w+)" \{(.*?)\n\}',
             self.secrets,
             re.DOTALL,
-        ):
+        )
+        self.assertEqual(len(parameters), 10)
+        for name, body in parameters:
             self.assertIn(
+                "data.alicloud_oos_secret_parameters.deploy[",
+                body,
+                f"the {name} parameter must take its value from the " "deploy-time set",
+            )
+            self.assertNotIn(
                 "ignore_changes = [value]",
                 body,
-                f"the {name} parameter must ignore changes to its value — "
-                "the provider cannot read it back, so Terraform would "
-                "otherwise rewrite it on every apply",
+                f"the {name} parameter must not ignore value changes — "
+                "that would make a re-creation wipe the secret",
             )
 
     def test_parameter_names_carry_no_leading_slash(self):
@@ -1517,10 +1646,23 @@ class TestAlicloudOosParameterStore(unittest.TestCase):
                 f"the RAM policies must grant {action} — the Alicloud "
                 "secret store reads and writes OOS parameters",
             )
-        self.assertNotIn(
+        # OOS implements its ENCRYPTED parameter kind on top of KMS
+        # Secrets Manager: each parameter is a KMS secret named
+        # `secret/oos/<parameter path>`, and the GetSecretParameter
+        # API requires `kms:GetSecretValue` on it. A reader without
+        # that grant gets `Kms.SecretFailed` /
+        # `Forbidden.NoPermission` — which the deploy legs read as
+        # "the parameter is missing or empty".
+        #
+        # The plain OOS parameter kind (`alicloud_oos_parameter`) has
+        # no KMS dependency at all, but the secrets here are stored
+        # encrypted, so the grant is needed.
+        self.assertIn(
             "kms:GetSecretValue",
             self.ram,
-            "the KMS secret verbs are dead on the Alicloud path — the " "store is OOS",
+            "the RAM policies must grant kms:GetSecretValue — an OOS "
+            "encrypted parameter is a KMS secret, and reading one "
+            "without the grant fails with Kms.SecretFailed",
         )
 
     def test_the_fc_role_can_read_the_published_agent_image_id(self):
@@ -1557,6 +1699,76 @@ class TestAlicloudOosParameterStore(unittest.TestCase):
             "kms:CreateSecret",
             deploy_role,
             "the KMS secret verbs are dead on the Alicloud path",
+        )
+
+
+class TestAlicloudAgentRoleCanReleaseItsOwnInstance(unittest.TestCase):
+    """The agent instance releases ITSELF at the end of a run.
+
+    The watchdog runs on the instance, with the instance RAM role, and
+    calls `aliyun ecs DeleteInstances --Force true`. Two things have
+    to line up for that to work, and both were wrong.
+
+    THE ACTION. The agent role granted `ecs:TerminateInstances` while
+    the watchdog calls `ecs:DeleteInstances` — a different RAM action
+    (they are separate APIs with separate permission points), so every
+    release was denied. The instance stayed up, billing, after every
+    run, and the denial was swallowed by `2>/dev/null || true`.
+
+    THE CONDITION KEY. The AWS policy keys the grant on
+    `ec2:ResourceTag/Purpose`; the port renamed the service prefix
+    and produced `ecs:ResourceTag/Purpose`. That is neither of
+    Alicloud's two spellings — the global key is
+    `acs:ResourceTag/Purpose`, the service-specific one is `ecs:tag`
+    (a "key:value" string) — so the condition never matches and the
+    statement denies everything it covers. The failure looks exactly
+    like the action being wrong, which is why both had to be fixed
+    together.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ram = _read(os.path.join(REPO_ROOT, "infra/alicloud/modules/core/ram.tf"))
+        cls.ram_code = _strip_hcl_comments(cls.ram)
+
+    def _agent_policy(self):
+        """The ECS agent role's policy block."""
+        match = re.search(
+            r'resource "alicloud_ram_policy" "ecs_agent_policy" \{(.*?)\n\}',
+            self.ram_code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "the ECS agent policy resource is missing")
+        return match.group(1)
+
+    def test_the_agent_role_grants_the_action_the_watchdog_calls(self):
+        self.assertIn(
+            "ecs:DeleteInstances",
+            self._agent_policy(),
+            "the agent role must grant ecs:DeleteInstances — that is the "
+            "action the watchdog calls to release the instance it runs on",
+        )
+
+    def test_the_tag_condition_uses_the_alicloud_spelling(self):
+        for key in ("Purpose", "Environment"):
+            self.assertIn(
+                f'"acs:ResourceTag/{key}"',
+                self.ram_code,
+                f"the tag condition must be spelled acs:ResourceTag/{key} — "
+                "that is Alicloud's global condition key",
+            )
+
+    def test_the_tag_condition_is_not_the_aws_spelling(self):
+        """`ecs:ResourceTag/...` is a rename that matches nothing: it
+        is neither Alicloud's global key (`acs:ResourceTag/...`) nor
+        its service-specific one (`ecs:tag`). A condition that never
+        matches denies everything it covers, silently."""
+        self.assertNotIn(
+            "ecs:ResourceTag/",
+            self.ram_code,
+            "the tag condition key must not be the AWS spelling with the "
+            "service prefix swapped — Alicloud spells it "
+            "acs:ResourceTag/<key>",
         )
 
 

@@ -65,6 +65,18 @@ variable "opencode_agent_max_steps" {
   default     = 500
 }
 
+variable "agent_max_run_seconds" {
+  description = "Hard cap on a dev agent run, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 7200
+}
+
+variable "agent_idle_seconds" {
+  description = "Cap on dev agent inactivity, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 3600
+}
+
 variable "opencode_api_key" {
   description = "API key for the OpenCode inference provider used by dev agents."
   type        = string
@@ -106,6 +118,11 @@ variable "stt_models_bucket_name" {
   description = "Name of the OSS bucket hosting whisper.cpp model files. Defaults to blitzlog-dev-stt-models. Must be globally unique across OSS."
   type        = string
   default     = ""
+}
+
+variable "kms_key_id" {
+  description = "ID of the customer master key that encrypts the OOS parameters. The key is owned by the bootstrap stack (infra/alicloud/bootstrap) — the CI reads the id from the `blitzlog/shared/kms-key-id` OOS parameter; a local apply copies it from `cd infra/alicloud/bootstrap && terraform output kms_key_id`."
+  type        = string
 }
 
 variable "spot_instance_types" {

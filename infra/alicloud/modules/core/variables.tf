@@ -86,6 +86,41 @@ variable "opencode_agent_max_steps" {
   default     = 500
 }
 
+variable "agent_max_run_seconds" {
+  description = <<-EOT
+    The hard cap on an agent run, in seconds, enforced by the HOST
+    watchdog (infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh).
+
+    The default is the value the pre-Docker AWS flow used — a
+    `timeout 7200` around the agent command — so a run cannot outlive
+    its budget on this path either. The cap lives on the host because
+    the container-side idle watchdog is an opencode plugin: when
+    opencode is OOM-killed (issue #143) the plugin dies with it and
+    nothing is left to stop the run.
+
+    AWS analogue: same name.
+  EOT
+  type        = number
+  default     = 7200
+}
+
+variable "agent_idle_seconds" {
+  description = <<-EOT
+    The cap on agent INACTIVITY, in seconds, enforced by the HOST
+    watchdog. A run whose session has produced no activity for this
+    long is shut down gracefully (the session is archived, the user is
+    notified) and the instance is released.
+
+    Measured from the activity heartbeat the opencode idle-watchdog
+    plugin writes, so it also fires when the agent process died
+    outright rather than going quiet.
+
+    AWS analogue: same name.
+  EOT
+  type        = number
+  default     = 3600
+}
+
 variable "opencode_api_key" {
   description = "OpenCode inference provider API key. AWS analogue: same name."
   type        = string
@@ -109,6 +144,11 @@ variable "stt_api_key" {
   type        = string
   sensitive   = true
   default     = "placeholder-not-used-by-localhost-shim"
+}
+
+variable "kms_key_id" {
+  description = "ID of the customer master key that encrypts the OOS parameters. The key is owned by the bootstrap stack (infra/alicloud/bootstrap) — the CI reads the id from the `blitzlog/shared/kms-key-id` OOS parameter; a local apply copies it from `cd infra/alicloud/bootstrap && terraform output kms_key_id`."
+  type        = string
 }
 
 variable "stt_model" {

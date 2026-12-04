@@ -34,7 +34,7 @@ GitHub issue (labeled "autonomous")
     → OpenCode agent reads the issue, branches, implements, tests
     → pushes a PR branch
     → exits
-  → watchdog (2-hour timeout)
+  → watchdog (host-side run-length cap)
   → post-exit: self-terminate via IMDSv2
   → PR lands in your repo, ready for human review
 ```
@@ -1056,8 +1056,8 @@ The user has up to 10 minutes to reply.
 1. **Launch** — Lambda spawns a `t4g.medium` (or `t4g.large` / `t4g.xlarge`) spot instance from a Packer-built AMI. The AMI ships with `dockerd` and a pre-baked `ghcr.io/great-wall-connect/blitzlog-agent` container image. Cold start: ~22-60s. See [`docs/DOCKER.md`](docs/DOCKER.md).
 2. **Setup** — user-data reads SSM secrets, downloads the whisper model from S3, configures git credentials, and `docker run`s the agent container.
 3. **Agent run** — Inside the container, OpenCode reads the issue, creates a `feat/issue-{N}-{slug}` branch, implements, tests, lints, commits, pushes.
-4. **Watchdog** — host polls IMDS every 5s for spot interruption; on detection sends SIGTERM via `docker stop --time=120`. The 2-hour `timeout` forces termination if the agent hangs.
-5. **Shutdown** — post-exit script calls `ec2:TerminateInstances` via IMDSv2.
+4. **Watchdog** — the host-side watchdog owns the run's lifecycle. It polls for the agent's shutdown signal, and it enforces the deadlines that stop a run which hangs or goes quiet: `BLITZLOG_MAX_RUN_SECONDS` (2 h by default) and `BLITZLOG_IDLE_SECONDS` (1 h by default). The deadlines live on the **host** because the container-side idle watchdog is an opencode plugin and dies with the opencode process — an opencode that was OOM-killed used to take the only in-band backstop with it. In force on the Alicloud path; the AWS path is tracked in [#200](https://github.com/great-wall-connect/blitzlog/issues/200).
+5. **Shutdown** — post-exit the watchdog uploads the logs and the session archive, releases the bot-pool lock, and releases the instance (`ec2:TerminateInstances` on AWS, `ecs DeleteInstances --Force true` on Alicloud).
 6. **Cleanup** — git credentials are deleted after `git clone`; the GitHub installation token is repo-scoped with up to 8h lifetime (longer than the watchdog, intentionally).
 
 > ⚠️ Don't add `node = "..."` to `[tools]` in `mise.toml`. The bootstrap
@@ -1183,7 +1183,7 @@ List locks first with `aws s3 ls s3://<agent_logs_bucket>/bot-pool-locks/ --recu
 An error occurred (UnauthorizedOperation) when calling the TerminateInstances operation: ...
 no identity-based policy allows the ec2:TerminateInstances action
 ```
-The EC2 instance then sits idle for the full 2-hour EC2 lifecycle before self-terminating. (The `aws ec2 terminate-instances` line in the watchdog wraps the call in `|| true`, so the failure is silent in the bootstrap log.)
+The EC2 instance then sits idle until the platform reclaims it — there is no run-length cap on the AWS path yet ([#200](https://github.com/great-wall-connect/blitzlog/issues/200)). (The `aws ec2 terminate-instances` line in the watchdog wraps the call in `|| true`, so the failure is silent in the bootstrap log.)
 
 **Diagnose:** The EC2 agent role's `ec2:TerminateInstances` grant in `infra/aws/modules/core/iam.tf` is gated on the instance carrying the matching `ec2:ResourceTag/Environment` tag. If the launch path missed that tag, the IAM condition never matches and the call is denied. Inspect the instance's tags from the EC2 console or `aws ec2 describe-instances --instance-ids <id> --query 'Reservations[].Instances[].Tags'`.
 
