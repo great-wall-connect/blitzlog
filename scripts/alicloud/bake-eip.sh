@@ -45,6 +45,18 @@
 #       error: the release step runs on every bake outcome, including
 #       the failed ones.
 #
+#       Exits NON-ZERO when the EIP was not released — it was still
+#       bound, or the API refused. A release that released nothing is
+#       a failed release, and it has to be visible: the EIP bills an
+#       hourly retention fee from the moment it exists, so a silent
+#       "leaving it for the sweep" is a leak with a bill attached.
+#
+#   scripts/alicloud/bake-eip.sh status --allocation-id eip-...
+#       Prints the EIP's state ("released", or the live status such as
+#       "Available" / "InUse"). Exits 0 when the EIP is gone, 1 when it
+#       still exists. This is how a caller VERIFIES a release instead
+#       of assuming it worked.
+#
 # AUTHENTICATION
 #
 # The `aliyun` CLI authenticates from ~/.aliyun/config.json — a
@@ -68,6 +80,7 @@ usage() {
 usage:
   bake-eip.sh allocate [--name NAME]
   bake-eip.sh release --allocation-id ID
+  bake-eip.sh status --allocation-id ID
 EOF
     exit 2
 }
@@ -235,8 +248,14 @@ cmd_release() {
         return 0
     fi
     if [ "$status" != "Available" ]; then
-        echo "bake-eip: $allocation_id is still $status; leaving it for the sweep" >&2
-        return 0
+        # A release that released nothing is a FAILED release. The
+        # caller asked for the EIP to go away and it did not: it is
+        # still billing an hourly public-IP retention fee. Exiting 0
+        # here is what let a leaked EIP look like a clean bake — the
+        # CI release step runs under `set -e`, so a non-zero exit
+        # turns the leak into a red build instead of a quiet bill.
+        echo "bake-eip: $allocation_id is still $status; it was NOT released" >&2
+        return 1
     fi
 
     if aliyun_json vpc ReleaseEipAddress \
@@ -257,6 +276,36 @@ cmd_release() {
     die "could not release $allocation_id"
 }
 
+cmd_status() {
+    local allocation_id=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --allocation-id)
+                allocation_id="${2:-}"
+                shift 2
+                ;;
+            *)
+                usage
+                ;;
+        esac
+    done
+    [ -n "$allocation_id" ] || usage
+
+    local state status
+    state="$(eip_state "$allocation_id")" || die "could not read the state of $allocation_id"
+    status="${state%% *}"
+
+    # Exit 0 = gone, exit 1 = still there. The exit code is the point:
+    # it lets a caller VERIFY a release ("is it gone?") rather than
+    # inferring it from the absence of an error message.
+    if [ "$status" = "None" ]; then
+        echo "released"
+        return 0
+    fi
+    echo "$status"
+    return 1
+}
+
 case "${1:-}" in
     allocate)
         shift
@@ -265,6 +314,10 @@ case "${1:-}" in
     release)
         shift
         cmd_release "$@"
+        ;;
+    status)
+        shift
+        cmd_status "$@"
         ;;
     *)
         usage
