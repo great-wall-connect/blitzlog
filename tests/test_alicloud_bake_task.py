@@ -425,6 +425,26 @@ class TestTheBakeTaskIsWiredUp(unittest.TestCase):
             "lifecycle lives in one place",
         )
 
+    def test_the_deploy_doc_points_at_the_task(self):
+        """The doc used to carry the whole procedure by hand, including
+        the `source .env` line whose missing export was one of the
+        three ways the bake failed."""
+        with open(
+            os.path.join(REPO_ROOT, "docs/ALICLOUD_DEPLOY.md"), encoding="utf-8"
+        ) as handle:
+            doc = handle.read()
+        self.assertIn(
+            "mise run alicloud-bake",
+            doc,
+            "the local bake section must point at the task",
+        )
+        self.assertIn(
+            "set -a; source .env; set +a",
+            doc,
+            "the manual fallback must export the token — a plain `source "
+            ".env` leaves it a shell variable that Packer never sees",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

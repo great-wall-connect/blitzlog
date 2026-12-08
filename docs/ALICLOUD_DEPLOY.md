@@ -492,6 +492,55 @@ only a cap, and the international CDT allowance covers the bake's
 Locally, the same bake runs with:
 
 ```bash
+mise run alicloud-bake
+```
+
+That is the whole procedure. The task exists because the bake is long
+and has three ways to fail expensively **and invisibly**:
+
+- the GitHub token never reaches Packer (a plain assignment in a
+  sourced `.env` stays a shell variable, and Packer's own process
+  never sees it — the bake dies twenty minutes in with
+  `unauthorized`);
+- the image tag does not exist (same failure, same point);
+- the bake EIP leaks (the Packer plugin unassociates it but never
+  releases it, and an unbound pay-as-you-go EIP bills an hourly
+  public-IP retention fee from the moment it exists).
+
+The task checks the first two **before** it spends anything, and
+releases the EIP from a trap rather than from a step you have to
+remember — so a failed or interrupted bake cannot leak one.
+
+```bash
+# Check every precondition and change nothing.
+mise run alicloud-bake -- --preflight-only
+
+# Build and push the agent image only (the AMI bake is separate).
+mise run alicloud-bake-image
+
+# Bake an AMI from an image that is already pushed.
+ALICLOUD_BAKE_IMAGE_TAG=pr-197-watchdog mise run alicloud-bake -- --skip-image
+```
+
+The GitHub token is resolved in this order, and each candidate is
+**proven against ghcr.io** before it is accepted, so a stale PAT falls
+through to the next source instead of failing the bake:
+
+1. `$PKR_VAR_github_token` — an explicitly exported token;
+2. the PAT in `infra/alicloud/packer/.env` (scope: `read:packages`);
+3. the `gh` CLI's own session token.
+
+The task exports whichever one it picked, so Packer reads it
+(`PKR_VAR_` is the prefix Packer reads a variable's value from —
+`PACKER_VAR_` does not exist), and proves it arrived with
+`packer console`, which prints `<sensitive>` for a sensitive variable
+that IS set and nothing at all for one that is not.
+
+### The manual procedure
+
+The steps the task performs, for when you want to run them by hand:
+
+```bash
 cd infra/alicloud/packer
 packer init agent-ecs-ubuntu.pkr.hcl
 
@@ -502,17 +551,19 @@ source ../../../scripts/aliyun-env.sh
 export SECURITY_TOKEN="$ALICLOUD_SECURITY_TOKEN"
 
 # The GitHub token the bake pulls the agent image with — a classic
-# PAT with the `read:packages` scope. The file exports it as
+# PAT with the `read:packages` scope. The file holds it as
 # PKR_VAR_github_token, which is the prefix Packer reads a variable's
 # value from (PKR_VAR_, not PACKER_VAR_ — Packer has no such prefix).
-# The export matters: a plain assignment in a sourced file stays a
-# shell variable and never reaches Packer's own process.
+#
+# THE EXPORT MATTERS: a plain assignment in a sourced file stays a
+# shell variable and never reaches Packer's own process. `set -a`
+# around the source is what fixes it.
 #
 #   export PKR_VAR_github_token=ghp_...
 #
 # The AWS bake keeps its own copy of this file
 # (infra/aws/packer/.env).
-source .env
+set -a; source .env; set +a
 
 # The EIP: allocate one for this build, and release it afterwards.
 EIP_ID=$(../../../scripts/alicloud/bake-eip.sh allocate \
@@ -547,15 +598,19 @@ packer build -force \
   agent-ecs-ubuntu.pkr.hcl
 
 # The Packer plugin unassociates the EIP when the build ends but never
-# releases it — that is the caller's job.
+# releases it — that is the caller's job. This exits non-zero if the
+# EIP was NOT released, so a leak cannot pass unnoticed.
 ../../../scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 ```
 
-If a build dies hard (a killed runner, a cancelled job), the EIP can
-be left behind. The nightly
+If a build dies hard (a killed runner, a cancelled job, a SIGKILL),
+the EIP can still be left behind — no trap can catch a process that
+is killed outright. The nightly
 [`alicloud-bake-cleanup`](../.github/workflows/alicloud-bake-cleanup.yml)
 workflow reclaims bake resources — EIPs and build instances named
-`blitzlog-packer-*` — that are more than a day old.
+`blitzlog-packer-*` — that are more than a day old, and the bake
+task's preflight lists any orphan it finds so you see it at the start
+of the next bake rather than in the bill.
 
 Two things the bake needs that the AWS leg does not:
 
