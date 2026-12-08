@@ -341,7 +341,7 @@ class TestTheBakePreflight(BakeTaskTestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "the PAT in infra/alicloud/packer/.env was rejected",
+            "the token from $PKR_VAR_github_token was rejected",
             result.stdout + result.stderr,
             "the rejected source must be named",
         )

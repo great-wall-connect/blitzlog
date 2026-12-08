@@ -147,9 +147,12 @@ say "Checking the bake's preconditions"
 
 command -v aliyun >/dev/null 2>&1 ||
     die "the aliyun CLI is not on PATH (it is installed by the bake's host image; on a dev box: brew install aliyun-cli)"
-command -v packer >/dev/null 2>&1 || die "packer is not on PATH (mise install, or brew install packer)"
-command -v docker >/dev/null 2>&1 || die "docker is not on PATH"
 command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+# Packer is only needed for the AMI bake — the image step does not use
+# it.
+if [ "$IMAGE_ONLY" != "1" ]; then
+    command -v packer >/dev/null 2>&1 || die "packer is not on PATH (mise install, or brew install packer)"
+fi
 
 # The Alicloud credentials. The CLI authenticates from a CloudSSO
 # profile in ~/.aliyun/config.json, and that session's STS token
@@ -288,7 +291,7 @@ fi
 # sensitive variable that IS set — and nothing at all for one that is
 # not. That is the difference between the two failure modes this
 # script exists to prevent.
-if [ -d "$PACKER_DIR" ]; then
+if [ "$IMAGE_ONLY" != "1" ] && [ -d "$PACKER_DIR" ]; then
     console_out="$(cd "$PACKER_DIR" && echo 'var.github_token' | packer console agent-ecs-ubuntu.pkr.hcl 2>/dev/null | tr -d '\r')"
     if ! printf '%s' "$console_out" | grep -q 'sensitive'; then
         die "Packer's own environment does not carry the GitHub token — PKR_VAR_github_token is not reaching it (export it in the shell that runs this script)"
@@ -303,6 +306,7 @@ fi
 # --- The image -----------------------------------------------------------
 
 build_and_push_image() {
+    command -v docker >/dev/null 2>&1 || die "docker is not on PATH"
     say "Building and pushing the agent image $IMAGE_REF"
     if ! printf '%s' "$GITHUB_TOKEN" |
         docker login ghcr.io -u "$GITHUB_USER" --password-stdin >/dev/null 2>&1; then
