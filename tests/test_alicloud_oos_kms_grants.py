@@ -318,6 +318,40 @@ class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
                     "neither the ephemeral-token nor the bot-pool namespace",
                 )
 
+    def test_create_secret_is_granted_on_all_resources(self):
+        """`kms:CreateSecret` does NOT support resource-level
+        authorization, so it must be granted on `*`.
+
+        KMS's RAM table lists the action's resource type as "All
+        Resource `*`" — "For APIs without resource-level permissions
+        ... use an asterisk (*) in the Resource element". A grant
+        scoped to a secret path matches nothing, and the create is
+        denied with
+
+            Kms.SecretFailed / Forbidden.NoPermission
+            This operation for acs:kms:<region>:<account>:secret is
+            forbidden by permission system
+
+        (the bare `:secret` — there is no name to match). OOS
+        `CreateSecretParameter` needs it, so without this an issue whose
+        ephemeral-token parameter does not exist yet cannot launch.
+        """
+        text = CORE_RAM.read_text()
+        granting = [
+            (actions, resources)
+            for actions, resources in _statements(text)
+            if "kms:CreateSecret" in actions and "*" in resources
+        ]
+        self.assertTrue(
+            granting,
+            'kms:CreateSecret must be granted on Resource = "*": KMS does '
+            "not support resource-level authorization for it, so a "
+            "path-scoped grant is silently ineffective and every "
+            "CreateSecretParameter fails with Kms.SecretFailed — an issue "
+            "whose ephemeral token parameter does not exist yet can never "
+            "launch",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

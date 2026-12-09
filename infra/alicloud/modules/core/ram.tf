@@ -336,10 +336,47 @@ resource "alicloud_ram_policy" "lambda_policy" {
         ]
         # Scoped to the two namespaces the function writes: the
         # per-env ephemeral tokens and the per-user bot-pool locks.
+        #
+        # `kms:CreateSecret` is INEFFECTIVE here — KMS does not support
+        # resource-level authorization for it, so a path-scoped grant
+        # matches nothing. The statement that makes a create work is the
+        # wildcard-resource one below.
         Resource = [
           "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/ephemeral/*",
           "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/users/*",
         ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "kms:CreateSecret",
+        ]
+        # `kms:CreateSecret` has NO resource-level authorization: KMS's
+        # own RAM table lists its resource type as "All Resource `*`"
+        # ("For APIs without resource-level permissions ... use an
+        # asterisk (*) in the Resource element"), so a grant scoped to a
+        # secret path is silently ineffective and the create is denied
+        # with
+        #
+        #   Kms.SecretFailed / Forbidden.NoPermission
+        #   This operation for acs:kms:<region>:<account>:secret is
+        #   forbidden by permission system
+        #
+        # — note the bare `:secret`, with no name to match against.
+        #
+        # OOS `CreateSecretParameter` needs it (the API docs say so
+        # outright), so an issue whose ephemeral-token parameter does
+        # not exist yet could never launch at all. It stayed hidden
+        # because the parameter pre-existed from the first run and every
+        # later run took the UPDATE path — until the watchdog started
+        # deleting the parameter at teardown.
+        #
+        # The scope that still constrains this is the OOS one: the
+        # function can only create PARAMETERS under its own namespaces
+        # (`oos:CreateSecretParameter` on
+        # `secretparameter/blitzlog/<env>/ephemeral/*`). This wildcard
+        # only lets it create the KMS secret behind such a parameter.
+        Resource = "*"
       },
       {
         Effect = "Allow"
