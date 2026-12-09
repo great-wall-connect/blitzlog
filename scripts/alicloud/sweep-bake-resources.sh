@@ -163,7 +163,12 @@ for instance in orphan_instances:
             "DeleteInstances",
             "--RegionId",
             region,
-            "--InstanceId",
+            # `--InstanceId.1`, NOT `--InstanceId`: the API takes the
+            # instance ids as a REPEATED parameter, and the aliyun CLI
+            # only sends the indexed form — with the bare name the
+            # request goes out without the parameter and the API
+            # answers MissingParameter.
+            "--InstanceId.1",
             instance_id,
             "--Force",
             "true",

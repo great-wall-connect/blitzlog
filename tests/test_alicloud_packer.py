@@ -372,6 +372,28 @@ class TestAlicloudWatchdogReleasesTheInstance(unittest.TestCase):
             "Running instance the watchdog is running on",
         )
 
+    def test_terminate_passes_the_instance_id_as_a_repeated_parameter(self):
+        """`--InstanceId.1`, NOT `--InstanceId`.
+
+        The API takes the instance ids as a REPEATED parameter, and the
+        aliyun CLI only sends the indexed form — with the bare name the
+        request goes out without the parameter and the API answers
+        "MissingParameter: The input parameter \"InstanceId\" that is
+        mandatory for processing this request is not supplied".
+        """
+        self.assertIn(
+            "--InstanceId.1",
+            self._terminate_command(),
+            "the instance id must be passed as the indexed parameter "
+            "--InstanceId.1 — the API takes it as a repeated parameter "
+            "and the CLI drops the unindexed form",
+        )
+        self.assertNotIn(
+            "--InstanceId ",
+            self._terminate_command(),
+            "the unindexed --InstanceId is silently dropped by the CLI",
+        )
+
     def test_terminate_failure_is_not_swallowed(self):
         self.assertNotIn(
             "2>/dev/null",

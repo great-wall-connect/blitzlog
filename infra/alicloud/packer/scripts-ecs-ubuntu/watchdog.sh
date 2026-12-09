@@ -609,6 +609,14 @@ fi
 
 # Release the ECS instance.
 #
+# `--InstanceId.1`, NOT `--InstanceId`: the API takes the instance ids
+# as a REPEATED parameter, and the aliyun CLI only sends `--InstanceId.1`
+# — with the bare `--InstanceId` the request goes out without the
+# parameter at all and the API answers
+#
+#   MissingParameter: The input parameter "InstanceId" that is
+#   mandatory for processing this request is not supplied.
+#
 # `--Force true` is REQUIRED, not an optimisation: DeleteInstances
 # releases an instance only when it is already Stopped, and the default
 # (Force=false) is a no-op for a Running instance. The instance is
@@ -623,11 +631,11 @@ fi
 # up, billing, with nothing in the log to say why.
 if ! term_out=$(aliyun ecs DeleteInstances \
         --RegionId "$REGION" \
-        --InstanceId "$INSTANCE_ID" \
+        --InstanceId.1 "$INSTANCE_ID" \
         --Force true 2>&1); then
     log "ERROR: failed to release ECS instance ${INSTANCE_ID}: ${term_out}"
     log "ERROR: the instance is still running and still billing — release it by hand:"
-    log "ERROR:   aliyun ecs DeleteInstances --RegionId ${REGION} --InstanceId ${INSTANCE_ID} --Force true"
+    log "ERROR:   aliyun ecs DeleteInstances --RegionId ${REGION} --InstanceId.1 ${INSTANCE_ID} --Force true"
 else
     log "Released ECS instance ${INSTANCE_ID}"
 fi
