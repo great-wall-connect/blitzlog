@@ -599,6 +599,32 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
       {
         Effect = "Allow"
         Action = [
+          "kms:DeleteSecret",
+        ]
+        # `oos:DeleteSecretParameter` is NOT enough on its own: OOS
+        # deletes the KMS secret behind the parameter and authorizes the
+        # caller against it, so without this verb the watchdog's
+        # teardown delete fails with
+        #
+        #   Kms.SecretFailed / Forbidden.NoPermission
+        #   This operation for acs:kms:<region>:<account>:secret/oos/
+        #   blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue> is
+        #   forbidden by permission system
+        #
+        # — and the run leaves a LIVE GitHub App installation token in
+        # the store. (KMS's own DeleteSecret page claims the operation
+        # needs no authorization; OOS disagrees, and OOS is the caller.)
+        #
+        # Unlike `kms:CreateSecret`, this one DOES support resource-level
+        # authorization — the error names the full secret path — so it
+        # stays scoped to the only namespace the watchdog deletes from.
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/${var.environment}/ephemeral/*",
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
           "oss:GetObject",
         ]
         Resource = "${local.stt_models_bucket_arn}/*"

@@ -616,6 +616,17 @@ if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
     fi
 fi
 
+# Re-upload the host log so the TEARDOWN's own outcome reaches the
+# artifacts. The upload above runs BEFORE the token delete and the
+# instance release, so a failure in either left no trace anywhere: the
+# only record was on the instance, which the release then destroyed.
+# That is how a denied token delete went unnoticed for several runs —
+# the artifacts looked clean because they were taken too early.
+log "Uploading backend-bootstrap-teardown.log to OSS"
+blitzlog_oss_put "${OSS_LOGS_BUCKET}" \
+    "${OSS_LOG_PREFIX}/${RUN_TAG}_backend-bootstrap-teardown.log" \
+    /var/log/backend-bootstrap.log || true
+
 # Release the ECS instance.
 #
 # `--InstanceId.1`, NOT `--InstanceId`: the API takes the instance ids

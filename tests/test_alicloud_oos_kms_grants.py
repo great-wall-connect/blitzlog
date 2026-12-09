@@ -99,11 +99,13 @@ class TestAlicloudOosReadersCanDecryptTheServiceKey(unittest.TestCase):
                         "kms:CreateSecret",
                         "kms:PutSecretValue",
                         "kms:UpdateSecret",
+                        "kms:DeleteSecret",
                     )
                 ):
-                    # A WRITE grant (the function's) is not a read
-                    # grant — it is checked by
-                    # TestTheFunctionCanWriteItsOosSecrets.
+                    # A WRITE (or DELETE) grant is not a read grant —
+                    # it is checked by
+                    # TestTheFunctionCanWriteItsOosSecrets and
+                    # TestTheAgentCanDeleteTheRunToken.
                     continue
                 self.assertIn(
                     GET_SECRET_VALUE,
@@ -351,6 +353,59 @@ class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
             "whose ephemeral token parameter does not exist yet can never "
             "launch",
         )
+
+
+class TestTheAgentCanDeleteTheRunToken(unittest.TestCase):
+    """The watchdog deletes the per-run installation token at teardown,
+    and `oos:DeleteSecretParameter` alone is not enough.
+
+    OOS deletes the KMS secret behind the parameter and authorizes the
+    caller against it, so a role with only the OOS verb fails with
+
+        Kms.SecretFailed / Forbidden.NoPermission
+        This operation for acs:kms:<region>:<account>:secret/oos/
+        blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue> is forbidden
+        by permission system
+
+    and the run leaves a LIVE GitHub App installation token in the
+    store. (KMS's own DeleteSecret page claims the operation needs no
+    authorization — OOS disagrees, and OOS is the caller.)
+    """
+
+    @staticmethod
+    def _delete_grants(text: str):
+        return [
+            (actions, resources)
+            for actions, resources in _statements(text)
+            if "kms:DeleteSecret" in actions
+            and any("ephemeral" in resource for resource in resources)
+        ]
+
+    def test_the_agent_role_can_delete_the_ephemeral_secret(self):
+        text = CORE_RAM.read_text()
+        matching = self._delete_grants(text)
+        self.assertTrue(
+            matching,
+            "the ECS agent role needs kms:DeleteSecret on the ephemeral "
+            "secret namespace — the watchdog deletes the per-run token at "
+            "teardown, and oos:DeleteSecretParameter alone fails with "
+            "Kms.SecretFailed, leaving a live credential behind",
+        )
+
+    def test_the_delete_grant_is_scoped_to_the_ephemeral_namespace(self):
+        """`kms:DeleteSecret` DOES support resource-level authorization
+        (the error names the full secret path), so it must not be a
+        wildcard — unlike `kms:CreateSecret`."""
+        text = CORE_RAM.read_text()
+        for actions, resources in self._delete_grants(text):
+            for resource in resources:
+                self.assertNotEqual(
+                    resource,
+                    "*",
+                    "kms:DeleteSecret supports resource-level authorization — "
+                    "scope it to the ephemeral namespace instead of granting "
+                    "it on every secret in the account",
+                )
 
 
 if __name__ == "__main__":

@@ -455,6 +455,37 @@ class TestAlicloudWatchdogDeletesTheRunToken(unittest.TestCase):
             "it holds a live credential",
         )
 
+    def test_the_teardown_outcome_is_uploaded(self):
+        """The host log must be uploaded AGAIN after the teardown steps.
+
+        The first upload runs before the token delete and the instance
+        release, so a failure in either left no record anywhere: the only
+        copy was on the instance, which the release then destroyed. That
+        is how a denied token delete stayed invisible for several runs.
+        """
+        self.assertIn(
+            "backend-bootstrap-teardown.log",
+            self.watchdog_code,
+            "the watchdog must re-upload its log after the teardown steps, "
+            "under a distinct key — otherwise the delete/release outcome "
+            "dies with the instance",
+        )
+        delete_at = self.watchdog_code.index("DeleteSecretParameter")
+        upload_at = self.watchdog_code.index("backend-bootstrap-teardown.log")
+        release_at = self.watchdog_code.index("DeleteInstances")
+        self.assertLess(
+            delete_at,
+            upload_at,
+            "the teardown log must be uploaded AFTER the token delete, or it "
+            "cannot record whether the delete worked",
+        )
+        self.assertLess(
+            upload_at,
+            release_at,
+            "the teardown log must be uploaded BEFORE the instance is "
+            "released, or the upload never happens",
+        )
+
 
 class TestAlicloudWatchdogEnforcesHostDeadlines(unittest.TestCase):
     """The instance must not be able to outlive its budget.
