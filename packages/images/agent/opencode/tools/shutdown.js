@@ -17,7 +17,26 @@ export default {
     // mid-export. If we touched here first (as a previous version did),
     // the host's shutdown watcher (or production watchdog.sh) would
     // SIGTERM the container before the session could be archived.
-    await Bun.$`_SHUTDOWN_REASON=agent_requested /usr/local/bin/assisted-shutdown.sh`;
-    return "Shutdown signal sent. Host will finalize (S3 upload + terminate).";
+    try {
+      await Bun.$`_SHUTDOWN_REASON=agent_requested /usr/local/bin/assisted-shutdown.sh`.quiet();
+    } catch (e) {
+      return (
+        `Shutdown FAILED (exit ${e?.exitCode ?? "unknown"}): ${e?.message || e}. ` +
+        "The host was NOT told to stop the agent — check the container log for the reason."
+      );
+    }
+
+    // Report whether the session actually made it out. The helper is
+    // best-effort about the archive (the shutdown must proceed even if
+    // the opencode CLI cannot be reached), so a successful exit does
+    // not by itself mean the session was saved.
+    const archived = await Bun.$`ls /workspace/.blitzlog/session-archive-*.json 2>/dev/null || true`
+      .quiet()
+      .text()
+      .catch(() => "");
+
+    return archived.trim()
+      ? "Shutdown signal sent and the session was archived. The host will finalize (artifact upload + instance release)."
+      : "Shutdown signal sent, but NO session archive was produced — the opencode CLI could not be reached. The host will still finalize (artifact upload + instance release).";
   },
 };

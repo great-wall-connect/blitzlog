@@ -28,13 +28,12 @@ behaviour so the test suite and the consumer in
 
 import ipaddress
 import json
-import os
 import socket
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
-from _env import BOT_POOL_SSM_PATH, logger
-from botocore.exceptions import ClientError
+from _env import BOT_POOL_SSM_PATH, _logs_bucket, logger
+from _errors import ClientError
 from llm_guard import (
     _ip_always_blocked,
     _ip_is_opt_in_only,
@@ -43,6 +42,7 @@ from llm_guard import (
 )
 from model_select import UserOpencodeProfile, is_valid_model
 from provider import get_object_store, get_secrets
+from provider.base import _error_code
 
 BOT_POOL_LOCK_PREFIX = "bot-pool-locks"
 BOT_POOL_LOCK_TTL_HOURS = 4
@@ -63,7 +63,7 @@ def get_telegram_user_id(sender_login: str) -> str | None:
             decrypt=False,
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("ParameterNotFound", "404"):
+        if _error_code(e) in ("ParameterNotFound", "404"):
             return None
         raise
 
@@ -107,7 +107,7 @@ def get_local_llm_config(sender_login: str) -> dict | None:
             decrypt=True,
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("ParameterNotFound", "404"):
+        if _error_code(e) in ("ParameterNotFound", "404"):
             return None
         raise
 
@@ -310,7 +310,7 @@ def _get_lock(sender_login: str, bot_name: str, bucket: str) -> dict | None:
             _lock_key(sender_login, bot_name),
         )
     except ClientError as e:
-        if e.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound"):
+        if _error_code(e) in ("NoSuchKey", "404", "NotFound"):
             return None
         raise
     data = json.loads(body.decode())
@@ -328,7 +328,7 @@ def _get_lock(sender_login: str, bot_name: str, bucket: str) -> dict | None:
 def acquire_bot_token(
     sender_login: str, instance_id: str, repo: str, issue_number: int
 ) -> tuple[str, str] | None:
-    bucket = os.environ.get("S3_LOGS_BUCKET", "<your-agent-logs-bucket>")
+    bucket = _logs_bucket()
     pool = list_bot_pool(sender_login)
     if not pool:
         logger.error("No bot pool configured for user %s", sender_login)
@@ -380,7 +380,7 @@ def acquire_bot_token(
 def _update_lock_instance_id(
     sender_login: str, bot_name: str, instance_id: str, repo: str, issue_number: int
 ) -> None:
-    bucket = os.environ.get("S3_LOGS_BUCKET", "<your-agent-logs-bucket>")
+    bucket = _logs_bucket()
     lock_payload = json.dumps(
         {
             "instance_id": instance_id,

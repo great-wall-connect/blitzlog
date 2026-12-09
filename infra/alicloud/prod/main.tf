@@ -10,10 +10,26 @@ terraform {
     }
   }
 
+  # The OSS backend. The bucket / key / region are supplied via
+  # `-backend-config` (see prod-backend.hcl.example); the credential
+  # comes from the ALICLOUD_ACCESS_KEY / ALICLOUD_SECRET_KEY env
+  # vars, or from the `profile` below, which reads
+  # `~/.aliyun/config.json`.
+  #
+  # The default region here matches the account's bucket region
+  # (cn-hongkong). The backend's region MUST match the bucket's
+  # region — an OSS bucket name is globally unique, but its region
+  # is not, so a mismatch fails with "Authorization header is
+  # invalid" rather than a clear "wrong region" error.
   backend "oss" {
     bucket = ""
     key    = ""
-    region = "cn-hangzhou"
+    prefix = ""
+    region = "cn-hongkong"
+    # The profile name in ~/.aliyun/config.json (written by
+    # `aliyun configure --profile <name>`). Empty by default so the
+    # env-var path is used unless the operator opts in.
+    profile = ""
   }
 }
 
@@ -31,6 +47,10 @@ module "core" {
   vswitch_ids       = var.vswitch_ids
   ssh_allowed_cidrs = var.ssh_allowed_cidrs
 
+  # The CMK that encrypts the OOS parameters. Owned by the bootstrap
+  # stack; see the variable's description.
+  kms_key_id = var.kms_key_id
+
   github_app_id              = var.github_app_id
   github_app_private_key     = var.github_app_private_key
   github_app_installation_id = var.github_app_installation_id
@@ -40,6 +60,9 @@ module "core" {
   opencode_model           = var.opencode_model
   opencode_agent_max_steps = var.opencode_agent_max_steps
   opencode_api_key         = var.opencode_api_key
+
+  agent_max_run_seconds = var.agent_max_run_seconds
+  agent_idle_seconds    = var.agent_idle_seconds
 
   agent_logs_bucket_name = var.agent_logs_bucket_name
 

@@ -1,0 +1,58 @@
+name: alicloud-bake-cleanup
+
+# Reclaims the Alicloud bake resources a dead CI runner leaves behind.
+#
+# The bake allocates its own elastic IP and releases it when it finishes
+# (scripts/alicloud/bake-eip.sh). If the runner is killed mid-bake, the
+# cleanup never runs: the EIP keeps billing its hourly public IP
+# retention fee and the build instance keeps running. This workflow is
+# the backstop — once a day it reclaims bake resources that are older
+# than a day.
+#
+# It only ever touches resources named `blitzlog-packer-*`, which are
+# reserved for the bake (the runtime agent instances are named
+# `blitzlog-agent` and are never matched).
+
+on:
+  schedule:
+    # Off the hour on purpose: the top of the hour is when every other
+    # scheduled job in the fleet fires, and GitHub queues those.
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+    inputs:
+      older-than-hours:
+        description: "Only reclaim bake resources older than this many hours."
+        required: false
+        default: "24"
+
+permissions:
+  contents: read
+  # Required for OIDC into the Alicloud RAM role.
+  id-token: write
+
+jobs:
+  sweep:
+    name: Release orphaned Alicloud bake resources
+    # The Alicloud account is optional — without it there is nothing to
+    # sweep, and the job would fail every night for no reason.
+    if: ${{ vars.ALICLOUD_ACCOUNT_ID != '' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Alicloud credentials
+        uses: ./.github/actions/alicloud-credentials
+        with:
+          account-id: ${{ vars.ALICLOUD_ACCOUNT_ID }}
+          role-name: blitzlog-packer-build-role
+          region: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+
+      - name: Sweep orphaned bake resources
+        env:
+          OLDER_THAN_HOURS: ${{ inputs.older-than-hours || '24' }}
+        run: |
+          set -euo pipefail
+          scripts/alicloud/sweep-bake-resources.sh --older-than-hours "$OLDER_THAN_HOURS"

@@ -1,19 +1,22 @@
 variable "alicloud_region" {
-  description = "Alicloud region for all resources"
+  description = "Alicloud region for all resources. Defaults to cn-hongkong — the region the blitzlog Alicloud account's OSS buckets live in (the state bucket `gwc-infra-tf-state` and the shared agent-logs / STT-models buckets). AWS analogue: aws_region."
   type        = string
-  default     = "cn-hangzhou"
+  default     = "cn-hongkong"
 }
 
 variable "vpc_id" {
-  description = "VPC ID for ECS instances and security group. Reuse the prod VPC or pick a separate one."
+  description = "ID of the shared agent VPC. REQUIRED — Alicloud has no default VPC per region. Copy it from the bootstrap stack's output: 'cd infra/alicloud/bootstrap && terraform output vpc_id'. dev and prod share this VPC; their security groups keep them separate."
   type        = string
-  default     = ""
 }
 
 variable "vswitch_ids" {
-  description = "VSwitch IDs for ECS spot instances. One per AZ."
+  description = "IDs of the agent VSwitches. REQUIRED — an ECS launch requires a VSwitch. Copy them from the bootstrap stack's output: 'terraform output vswitch_ids'. One per AZ; the spot launcher picks one by AZ."
   type        = list(string)
-  default     = []
+
+  validation {
+    condition     = length(var.vswitch_ids) > 0
+    error_message = "vswitch_ids must contain at least one VSwitch id — an ECS launch requires a VSwitch. Copy the list from the bootstrap stack: 'terraform output vswitch_ids'."
+  }
 }
 
 variable "ssh_allowed_cidrs" {
@@ -53,13 +56,32 @@ variable "alert_email" {
 variable "opencode_model" {
   description = "OpenCode model ID for prod agents."
   type        = string
-  default     = "minimax-coding-plan/MiniMax-M3"
+  # Must exist in opencode's model registry (models.dev). A model that
+  # has been retired from the registry does NOT fail with a clear
+  # message: opencode's HTTP boundary turns the real
+  # `ProviderModelNotFoundError` into a generic
+  # `UnknownError: Unexpected server error. Check server logs for
+  # details.` with a `ref` that means nothing outside opencode's own
+  # log — so the run just dies with an opaque 500 and no PR.
+  default = "minimax-coding-plan/MiniMax-M3.1-Flash"
 }
 
 variable "opencode_agent_max_steps" {
   description = "Max agentic iterations per opencode session for prod agents."
   type        = number
   default     = 500
+}
+
+variable "agent_max_run_seconds" {
+  description = "Hard cap on a prod agent run, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 7200
+}
+
+variable "agent_idle_seconds" {
+  description = "Cap on prod agent inactivity, in seconds. Enforced by the host watchdog."
+  type        = number
+  default     = 3600
 }
 
 variable "opencode_api_key" {
@@ -103,6 +125,11 @@ variable "stt_models_bucket_name" {
   description = "Name of the OSS bucket hosting whisper.cpp model files. Defaults to blitzlog-prod-stt-models. Must be globally unique across OSS."
   type        = string
   default     = ""
+}
+
+variable "kms_key_id" {
+  description = "ID of the customer master key that encrypts the OOS parameters. The key is owned by the bootstrap stack (infra/alicloud/bootstrap) — the CI reads the id from the `blitzlog/shared/kms-key-id` OOS parameter; a local apply copies it from `cd infra/alicloud/bootstrap && terraform output kms_key_id`."
+  type        = string
 }
 
 variable "spot_instance_types" {

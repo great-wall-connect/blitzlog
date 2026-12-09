@@ -79,6 +79,43 @@ install_mise() {
     export PATH="$(dirname "$MISE_BIN"):$PATH"
 }
 
+# --- Where the project's toolchain and the package caches live ------
+#
+# NOT under $HOME.
+#
+# $HOME is a tmpfs (see packages/images/agent/container-hardening.env),
+# and Docker sizes an unsized tmpfs at HALF THE INSTANCE'S RAM — 2 GiB
+# on a 4 GiB agent instance. The toolchain is not agent state: the rust
+# toolchain alone is ~1.3 GB, the npm cache ~200 MB, and the cargo
+# registry grows with every build. On the first Alicloud run all three
+# filled the tmpfs and the Telegram bot's npm install died with
+#
+#   TAR_ENTRY_ERROR ENOSPC: no space left on device
+#
+# — the bot never started, the agent idled forever, and nothing in the
+# log said why. The tmpfs is for the agent's STATE (its config, its
+# session, its caches); the toolchain and the package caches are
+# bootstrap artifacts and belong on the container's writable layer
+# (the host's disk), which is where they land now.
+#
+# The agent's HOME therefore stays small, and the toolchain survives
+# neither the container nor the instance — which is the point: it is
+# rebuilt for every run, on the disk, not in RAM.
+TOOLCHAIN_DIR="${BLITZLOG_TOOLCHAIN_DIR:-/blitzlog-toolchain}"
+
+setup_toolchain_paths() {
+    mkdir -p \
+        "$TOOLCHAIN_DIR/mise" \
+        "$TOOLCHAIN_DIR/rustup" \
+        "$TOOLCHAIN_DIR/cargo" \
+        "$TOOLCHAIN_DIR/npm-cache"
+    export MISE_DATA_DIR="$TOOLCHAIN_DIR/mise"
+    export RUSTUP_HOME="$TOOLCHAIN_DIR/rustup"
+    export CARGO_HOME="$TOOLCHAIN_DIR/cargo"
+    export npm_config_cache="$TOOLCHAIN_DIR/npm-cache"
+    log "Toolchain and package caches live on disk under $TOOLCHAIN_DIR (not the HOME tmpfs)"
+}
+
 shutdown() {
     log "Caught signal; graceful shutdown"
     if [ -n "${SHIM_PID:-}" ]; then
@@ -668,6 +705,10 @@ if [ "$MODE" = "assisted" ]; then
     log "whisper-stt-shim ready (after ${i}s)"
 fi
 
+# The project's toolchain and the package caches go on the disk, not
+# on the RAM-backed HOME tmpfs — see setup_toolchain_paths.
+setup_toolchain_paths
+
 if [ "$MODE" = "autonomous" ]; then
     # --- Autonomous: clone, install toolchain, run agent ---
     log "Autonomous mode: cloning ${REPO:-<unknown-repo>}"
@@ -982,8 +1023,45 @@ Connect to this bot to start working on the task." \
     # entrypoint shell's controlling terminal). The bot inherits the
     # parent shell's env (TELEGRAM_BOT_TOKEN, STT_*, etc. from
     # --env-file) and reads everything else from $bot_env_dir/.env.
-    setsid npx -y @grinev/opencode-telegram-bot@latest start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    #
+    # The IMAGE's binary, not `npx @latest`: the Dockerfile installs
+    # the bot globally at a pinned version (OPENCODE_TELEGRAM_BOT_VERSION),
+    # so running the image's binary is what that pin is FOR — and it
+    # costs no download. The old `npx -y @grinev/opencode-telegram-bot@latest`
+    # re-downloaded the package into the npx cache on every start:
+    # slow, and a RAM hog (the npx cache lives under $HOME, i.e. the
+    # HOME tmpfs). The npx path stays as the fallback for an image
+    # whose global install is missing.
+    if command -v opencode-telegram >/dev/null 2>&1; then
+        log "Starting telegram bot (image binary: $(command -v opencode-telegram))"
+        setsid opencode-telegram start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    else
+        log "Starting telegram bot via npx (no image binary on PATH)"
+        setsid npx -y @grinev/opencode-telegram-bot@latest start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    fi
     BOT_PID=$!
+
+    # A dead bot is an idle agent: the run waits for a Telegram message
+    # that nobody can send. The first Alicloud run failed exactly that
+    # way — the bot's install died with ENOSPC, the entrypoint moved on,
+    # and the log said "All services running". So watch the bot for a
+    # moment and say so loudly if it is gone.
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if ! kill -0 "$BOT_PID" 2>/dev/null; then
+            log "ERROR: the telegram bot exited immediately — the agent is idle and unreachable."
+            log "ERROR: last lines of /var/log/blitzlog/telegram-bot.log:"
+            tail -20 /var/log/blitzlog/telegram-bot.log 2>/dev/null | while IFS= read -r line; do
+                log "  $line"
+            done
+            break
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    if [ "$i" -ge 15 ]; then
+        log "Telegram bot alive after ${i}s"
+    fi
 
     log "All services running; idle until SIGTERM"
     wait "$SHIM_PID" "$SERVE_PID" "$BOT_PID"

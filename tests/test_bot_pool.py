@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import provider
+from _env import _logs_bucket
 from bot_pool import (
     acquire_bot_token,
     get_local_llm_config,
@@ -39,6 +40,62 @@ def _boto3_dispatch(ssm=None, s3=None):
         return table[service]
 
     return _dispatch
+
+
+class TestLogsBucketResolution(unittest.TestCase):
+    """Issue #125: the logs bucket is named by a PROVIDER-SPECIFIC env
+    var — `S3_LOGS_BUCKET` on AWS, `OSS_LOGS_BUCKET` on Alicloud.
+
+    The bot-pool lock is written to and released from this bucket, and
+    the user-data script is uploaded to it. Before this, the call sites
+    read only `S3_LOGS_BUCKET`, so on the Alicloud path they resolved
+    to the placeholder `<your-agent-logs-bucket>`: the lock went to a
+    bucket that does not exist, and the user-data downloader fetched
+    from it — so the ECS instance booted without a bootstrap script.
+    """
+
+    def setUp(self):
+        self._saved = {
+            k: os.environ.get(k) for k in ("S3_LOGS_BUCKET", "OSS_LOGS_BUCKET")
+        }
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_prefers_the_oss_name_on_the_alicloud_path(self):
+        os.environ.pop("S3_LOGS_BUCKET", None)
+        os.environ["OSS_LOGS_BUCKET"] = "my-oss-logs"
+        self.assertEqual(_logs_bucket(), "my-oss-logs")
+
+    def test_falls_back_to_the_s3_name_on_the_aws_path(self):
+        os.environ.pop("OSS_LOGS_BUCKET", None)
+        os.environ["S3_LOGS_BUCKET"] = "my-s3-logs"
+        self.assertEqual(_logs_bucket(), "my-s3-logs")
+
+    def test_oss_name_wins_when_both_are_set(self):
+        """A half-applied Terraform that leaves both vars behind must
+        not silently pick the wrong bucket."""
+        os.environ["OSS_LOGS_BUCKET"] = "my-oss-logs"
+        os.environ["S3_LOGS_BUCKET"] = "my-s3-logs"
+        self.assertEqual(_logs_bucket(), "my-oss-logs")
+
+    def test_ignores_an_empty_value(self):
+        os.environ["OSS_LOGS_BUCKET"] = "  "
+        os.environ["S3_LOGS_BUCKET"] = "my-s3-logs"
+        self.assertEqual(
+            _logs_bucket(),
+            "my-s3-logs",
+            "a whitespace-only value must not shadow a real one",
+        )
+
+    def test_placeholder_when_neither_is_set(self):
+        os.environ.pop("OSS_LOGS_BUCKET", None)
+        os.environ.pop("S3_LOGS_BUCKET", None)
+        self.assertEqual(_logs_bucket(), "<your-agent-logs-bucket>")
 
 
 class TestAcquireBotToken(unittest.TestCase):
@@ -303,6 +360,34 @@ class TestAcquireBotToken(unittest.TestCase):
         result = acquire_bot_token("lonely-user", "i-test", "org/repo", 42)
         self.assertIsNone(result)
 
+    @patch("bot_pool.get_object_store")
+    @patch("bot_pool.get_secrets")
+    @patch.dict(os.environ, {"OSS_LOGS_BUCKET": "test-bucket"})
+    def test_a_missing_lock_means_no_lock_on_alicloud(
+        self, mock_secrets, mock_object_store
+    ):
+        """A missing lock object means "no lock held" — on both
+        clouds.
+
+        On Alicloud the object store raises a `TeaException` with
+        the code `NoSuchKey` (the provider translates oss2's own
+        exception into the store contract), and `ClientError` IS
+        `TeaException` in that bundle. Reading botocore's
+        `response["Error"]["Code"]` there raised AttributeError, and
+        the whole webhook answered a bare 502 — the run never
+        reached the launch.
+        """
+        from Tea.exceptions import TeaException
+
+        mock_secrets.return_value.get_by_path.return_value = {"escobar": "token1"}
+        mock_object_store.return_value.get.side_effect = TeaException(
+            {"code": "NoSuchKey", "message": "no such key"}
+        )
+        with patch("bot_pool.ClientError", TeaException):
+            result = acquire_bot_token(self.SENDER, "i-test", "org/repo", 42)
+        self.assertEqual(result, ("escobar", "token1"))
+        mock_object_store.return_value.put.assert_called_once()
+
 
 class TestGetTelegramUserId(unittest.TestCase):
     @patch("provider.aws._boto3_client")
@@ -323,6 +408,27 @@ class TestGetTelegramUserId(unittest.TestCase):
             {"Error": {"Code": "ParameterNotFound"}}, "GetParameter"
         )
         self.assertIsNone(get_telegram_user_id("nobody"))
+
+    @patch.dict(os.environ, {"BLITZLOG_PROVIDER": "alicloud"})
+    @patch("provider.alicloud._oos_client")
+    def test_returns_none_when_missing_on_alicloud(self, mock_oos_client):
+        """The error code has to be read the provider-neutral way.
+
+        On Alicloud `ClientError` IS `TeaException` (lambda/_errors.py),
+        and a TeaException carries `.code` — not botocore's
+        `response["Error"]["Code"]`. Reading the botocore shape on
+        the Alicloud path raised AttributeError, and the webhook
+        answered a bare 502 instead of "no user id".
+        """
+        from Tea.exceptions import TeaException
+
+        provider.reset_provider_singletons()
+        self.addCleanup(provider.reset_provider_singletons)
+        mock_oos_client.return_value.get_secret_parameter_with_options.side_effect = (
+            TeaException({"code": "ParameterNotFound", "message": "no such parameter"})
+        )
+        with patch("bot_pool.ClientError", TeaException):
+            self.assertIsNone(get_telegram_user_id("nobody"))
 
 
 class TestParseTelegramDecision(unittest.TestCase):
