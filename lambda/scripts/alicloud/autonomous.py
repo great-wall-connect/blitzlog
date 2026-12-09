@@ -64,7 +64,7 @@ def build_autonomous_user_data(
 
     oss_bucket = os.environ.get("OSS_LOGS_BUCKET", "<your-agent-logs-bucket>")
     base_opencode_model = os.environ.get(
-        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3"
+        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
     )
     opencode_model = local_llm["model"] if local_llm else base_opencode_model
     env = _blitzlog_env()

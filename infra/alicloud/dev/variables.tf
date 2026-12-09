@@ -56,7 +56,14 @@ variable "alert_email" {
 variable "opencode_model" {
   description = "OpenCode model ID for dev agents. Often set to the same provider/model as prod."
   type        = string
-  default     = "minimax-coding-plan/MiniMax-M3"
+  # Must exist in opencode's model registry (models.dev). A model that
+  # has been retired from the registry does NOT fail with a clear
+  # message: opencode's HTTP boundary turns the real
+  # `ProviderModelNotFoundError` into a generic
+  # `UnknownError: Unexpected server error. Check server logs for
+  # details.` with a `ref` that means nothing outside opencode's own
+  # log — so the run just dies with an opaque 500 and no PR.
+  default = "minimax-coding-plan/MiniMax-M3.1-Flash"
 }
 
 variable "opencode_agent_max_steps" {
