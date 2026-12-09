@@ -109,7 +109,14 @@ except ValueError:
     sys.exit(0)
 param = doc.get("Parameter") or {}
 sys.stdout.write(param.get("KeyId") or "")
-')
+' || true)
+# The `|| true` is load-bearing: a missing parameter makes `aliyun` exit
+# non-zero, and under `set -o pipefail` + `set -e` that aborts the whole
+# post-processor — so the FIRST bake for an environment could never
+# publish its image id. Dev never hit it because its parameter already
+# existed; prod's did not, and the bake failed with "Post-processor
+# failed: Script exited with non-zero exit status: 2" after the image
+# had been built successfully.
 if [ -n "$existing_key" ] && [ "$existing_key" != "$KMS_KEY_ID" ]; then
     echo "Re-creating $PARAM under the current CMK (it was created under another key)"
     aliyun oos DeleteSecretParameter \

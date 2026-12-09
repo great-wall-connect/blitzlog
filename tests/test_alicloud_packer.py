@@ -1307,5 +1307,125 @@ class TestAlicloudImageIdContractIsConsistent(unittest.TestCase):
         self.assertIn("agent-ami-id-ecs-ubuntu", alicloud_provider)
 
 
+class TestThePublishScriptSurvivesAMissingParameter(unittest.TestCase):
+    """The FIRST bake for an environment must be able to publish.
+
+    `05-publish-ami-id.sh` asks "does this parameter already exist, and
+    under which key?" before it creates one. For an environment whose
+    parameter does not exist yet, `aliyun` answers on stderr and exits
+    non-zero — and under `set -o pipefail` + `set -e` that aborted the
+    whole post-processor. Packer then reported
+
+        Post-processor failed: Script exited with non-zero exit status: 2
+        Builds finished but no artifacts were created
+
+    after the image had been built successfully: the bake paid for the
+    instance and threw the image away. Dev never hit it because its
+    parameter already existed; prod's first bake did.
+
+    These tests run the REAL script against a fake `aliyun` on PATH —
+    the CLI is the only thing that talks to Alicloud.
+    """
+
+    FAKE_ALIYUN = """#!/bin/bash
+# Args: oos <Verb> [--Name X] ...
+verb="${2:-}"
+case "$verb" in
+    GetParameter)
+        # blitzlog/shared/kms-key-id — the account CMK.
+        echo '{"Parameter":{"Value":"fake-key-id"}}'
+        ;;
+    GetSecretParameter)
+        # The image-id parameter does not exist yet: the real CLI
+        # writes the error to stderr and exits non-zero.
+        if [ "${FAKE_PARAM_EXISTS:-0}" = "1" ]; then
+            echo '{"Parameter":{"KeyId":"fake-key-id","Value":"m-old"}}'
+            exit 0
+        fi
+        echo 'the specified parameter does not exist' >&2
+        exit 1
+        ;;
+    CreateSecretParameter)
+        echo '{"Parameter":{"Name":"created"}}'
+        ;;
+    UpdateSecretParameter)
+        echo '{"Parameter":{"Name":"updated"}}'
+        ;;
+    DeleteSecretParameter)
+        echo '{}'
+        ;;
+    *)
+        echo '{}'
+        ;;
+esac
+"""
+
+    def _run(self, param_exists: bool):
+        import json
+        import shutil
+        import stat
+        import subprocess
+        import tempfile
+
+        tmp = tempfile.mkdtemp(prefix="blitzlog-publish-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        manifest = os.path.join(tmp, "manifest.json")
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump({"builds": [{"artifact_id": "cn-hongkong:m-fake-image"}]}, fh)
+
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        fake = os.path.join(bindir, "aliyun")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(self.FAKE_ALIYUN)
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
+        env["BLITZLOG_ENV"] = "prod"
+        env["ALICLOUD_REGION"] = "cn-hongkong"
+        env["PACKER_MANIFEST"] = manifest
+        env["FAKE_PARAM_EXISTS"] = "1" if param_exists else "0"
+
+        return subprocess.run(
+            ["bash", ALICLOUD_05_PUBLISH],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
+    @unittest.skipUnless(
+        __import__("shutil").which("jq"),
+        "the publish script reads the manifest with jq",
+    )
+    def test_publishes_when_the_parameter_does_not_exist_yet(self):
+        result = self._run(param_exists=False)
+        self.assertEqual(
+            result.returncode,
+            0,
+            "the first bake for an environment must publish — a missing "
+            "parameter makes `aliyun` exit non-zero, and under pipefail + "
+            f"set -e that must not abort the post-processor. "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
+        self.assertIn("Published m-fake-image", result.stdout)
+
+    @unittest.skipUnless(
+        __import__("shutil").which("jq"),
+        "the publish script reads the manifest with jq",
+    )
+    def test_publishes_when_the_parameter_already_exists(self):
+        result = self._run(param_exists=True)
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
+        self.assertIn("Published m-fake-image", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
