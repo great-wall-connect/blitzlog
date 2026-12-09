@@ -498,6 +498,14 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
         Effect = "Allow"
         Action = [
           "oos:GetSecretParameter",
+          # The watchdog DELETES the per-run installation token at
+          # teardown (infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh).
+          # Without this verb the delete is denied, the failure is
+          # swallowed, and every run leaves a LIVE GitHub App
+          # installation token sitting in the OOS Parameter Store — a
+          # credential nobody ever rotates. The AWS-side analogue is the
+          # `ssm:DeleteParameter` grant on the EC2 agent role.
+          "oos:DeleteSecretParameter",
         ]
         Resource = [
           "${local.oos_secretparameter_arn}${local.oos_opencode_api_key_name}",

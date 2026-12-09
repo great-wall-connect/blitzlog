@@ -602,9 +602,18 @@ sudo docker rm -f blitzlog-agent || true
 log "Tearing down instance-owned Alicloud state"
 if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
     log "Deleting OOS token parameter at ${GITHUB_TOKEN_SSM_PARAM#/}"
-    aliyun oos DeleteSecretParameter \
-        --Name "${GITHUB_TOKEN_SSM_PARAM#/}" \
-        --region "$REGION" 2>/dev/null || true
+    # The failure is LOGGED, not swallowed: this parameter holds a LIVE
+    # GitHub App installation token, so a denied delete leaves a
+    # credential sitting in the OOS Parameter Store that nobody ever
+    # rotates. It must not abort the teardown (the instance still has to
+    # be released), so the error is reported and the script continues.
+    if ! del_out=$(aliyun oos DeleteSecretParameter \
+            --Name "${GITHUB_TOKEN_SSM_PARAM#/}" \
+            --region "$REGION" 2>&1); then
+        log "ERROR: failed to delete the OOS token parameter ${GITHUB_TOKEN_SSM_PARAM#/}: ${del_out}"
+        log "ERROR: that parameter holds a live GitHub App installation token — delete it by hand:"
+        log "ERROR:   aliyun oos DeleteSecretParameter --Name ${GITHUB_TOKEN_SSM_PARAM#/} --region ${REGION}"
+    fi
 fi
 
 # Release the ECS instance.

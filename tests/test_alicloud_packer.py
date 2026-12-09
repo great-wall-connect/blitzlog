@@ -412,6 +412,50 @@ class TestAlicloudWatchdogReleasesTheInstance(unittest.TestCase):
         )
 
 
+class TestAlicloudWatchdogDeletesTheRunToken(unittest.TestCase):
+    """The per-run installation token must not outlive the run.
+
+    The watchdog deletes it from the OOS Parameter Store at teardown.
+    The parameter holds a LIVE GitHub App installation token, so a
+    denied delete leaves a credential sitting in the store that nobody
+    ever rotates — and the failure was invisible, because the call was
+    wrapped in `2>/dev/null || true`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+        cls.ram = _read(os.path.join(REPO_ROOT, "infra/alicloud/modules/core/ram.tf"))
+
+    def test_the_agent_role_may_delete_the_token(self):
+        """The ECS agent role needs `oos:DeleteSecretParameter` — the
+        delete runs ON THE INSTANCE, with the instance RAM role. The
+        AWS-side analogue is the `ssm:DeleteParameter` grant on the EC2
+        agent role."""
+        self.assertIn(
+            '"oos:DeleteSecretParameter"',
+            self.ram,
+            "the ECS agent role must be granted oos:DeleteSecretParameter — "
+            "the watchdog deletes the per-run installation token from the "
+            "instance, with that role's credentials",
+        )
+
+    def test_the_delete_failure_is_logged(self):
+        self.assertRegex(
+            self.watchdog_code,
+            r"ERROR: failed to delete the OOS token parameter",
+            "a denied delete leaves a live credential in the store — the "
+            "failure must be reported, not swallowed",
+        )
+        self.assertNotIn(
+            '--region "$REGION" 2>/dev/null || true',
+            self.watchdog_code,
+            "the token delete must not be wrapped in a silent `|| true` — "
+            "it holds a live credential",
+        )
+
+
 class TestAlicloudWatchdogEnforcesHostDeadlines(unittest.TestCase):
     """The instance must not be able to outlive its budget.
 
