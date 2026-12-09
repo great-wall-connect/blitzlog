@@ -351,6 +351,40 @@ class TestTheBakePreflight(BakeTaskTestCase):
             "the source that WORKED must be named too",
         )
 
+    def test_the_token_is_read_from_the_env_file(self):
+        """The `.env` beside the template holds the token, and the bake
+        has to find it there.
+
+        This is the regression that hid for days: the extraction used
+        `\\+`, a GNU sed extension, and the local bake runs on macOS
+        where BSD sed does not have it. A pattern BSD sed cannot match
+        is a pattern that matches NOTHING — so the token was silently
+        unread and the bake fell through to another source.
+        """
+        env_file = os.path.join(self.tmp, "bake.env")
+        with open(env_file, "w", encoding="utf-8") as handle:
+            handle.write("# a comment\n" "export PKR_VAR_github_token=env-file-token\n")
+        env = self._env()
+        env["ALICLOUD_BAKE_ENV_FILE"] = env_file
+        env["FAKE_CURL_ACCEPTS"] = "env-file-token"
+        # No exported token and no gh CLI fallback, so the .env is the
+        # only source that can answer.
+        env.pop("PKR_VAR_github_token", None)
+        result = subprocess.run(
+            ["bash", SCRIPT, "--preflight-only"],
+            capture_output=True,
+            check=False,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            f"Using the GitHub token from the PAT in {env_file}",
+            result.stdout,
+            "the token in the .env file must be found and used",
+        )
+
 
 class TestTheBakeTaskIsWiredUp(unittest.TestCase):
     """Static checks on the wiring."""
@@ -424,6 +458,27 @@ class TestTheBakeTaskIsWiredUp(unittest.TestCase):
             "the release must go through the shared helper, so the EIP "
             "lifecycle lives in one place",
         )
+
+    def test_no_gnu_only_sed_extensions(self):
+        """The local bake runs on macOS, where BSD sed does not have
+        `\\+` or `\\?`. A pattern BSD sed cannot match matches NOTHING
+        — and that is silent: the token simply is not there.
+
+        CI runs GNU sed, so only a static check catches this.
+        """
+        code = "\n".join(
+            line
+            for line in self.source.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        for extension in (r"\+", r"\?"):
+            self.assertNotIn(
+                extension,
+                code,
+                f"the script uses {extension}, a GNU sed extension that "
+                "BSD sed (macOS) does not have — use the POSIX interval "
+                "form (\\{1,\\} / \\{0,1\\}) instead",
+            )
 
     def test_the_deploy_doc_points_at_the_task(self):
         """The doc used to carry the whole procedure by hand, including

@@ -70,6 +70,8 @@ ZONE_ID="${ALICLOUD_BAKE_ZONE_ID:-cn-hongkong-b}"
 STT_BUCKET="${ALICLOUD_BAKE_STT_BUCKET:-gwc-blitzlog-stt-models}"
 GITHUB_USER="${ALICLOUD_BAKE_GITHUB_USER:-daniel-sarosi-gwc}"
 REGION="${ALICLOUD_REGION:-${ALIBABA_CLOUD_REGION:-cn-hongkong}}"
+# Where the GitHub token may live, alongside the template.
+ENV_FILE="${ALICLOUD_BAKE_ENV_FILE:-$PACKER_DIR/.env}"
 
 IMAGE_REPO="great-wall-connect/blitzlog-agent"
 IMAGE_REF="ghcr.io/${IMAGE_REPO}:${IMAGE_TAG}"
@@ -168,11 +170,16 @@ fi
 # environment, and a plain assignment in a sourced file never gets
 # there.
 token_from_env_file() {
-    local env_file="$PACKER_DIR/.env"
+    local env_file="$ENV_FILE"
     [ -r "$env_file" ] || return 1
     # Tolerate `export KEY=...`, surrounding quotes and a trailing
     # comment — the file is hand-edited.
-    sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\{0,1\}PKR_VAR_github_token=//p' \
+    #
+    # `\{1,\}` and NOT `\+`: the latter is a GNU sed extension, and the
+    # local bake runs on macOS, where BSD sed does not have it. A
+    # pattern BSD sed cannot match is a pattern that silently matches
+    # NOTHING — which is how the token in this file went unread.
+    sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}PKR_VAR_github_token=//p' \
         "$env_file" |
         sed 's/[[:space:]]*#.*$//' |
         tr -d '"'"'" |
@@ -208,7 +215,7 @@ for source in env-var env-file gh-cli; do
             ;;
         env-file)
             pat="$(token_from_env_file || true)"
-            label="the PAT in infra/alicloud/packer/.env"
+            label="the PAT in $ENV_FILE"
             ;;
         gh-cli)
             command -v gh >/dev/null 2>&1 || continue
