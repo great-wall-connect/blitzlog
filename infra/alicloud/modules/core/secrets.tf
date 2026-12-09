@@ -59,44 +59,202 @@ data "alicloud_oos_secret_parameters" "deploy" {
   with_decryption       = true
 }
 
+locals {
+  # The bootstrap creates every deploy-time parameter with this
+  # placeholder and expects the operator to fill it in out-of-band
+  # (infra/alicloud/bootstrap/secrets.tf). It must never reach a
+  # runtime parameter: a placeholder GitHub App id cannot mint a
+  # token, a placeholder API key cannot call a model, and a
+  # placeholder webhook secret is an HMAC key anyone can forge.
+  oos_deploy_placeholder = "unset"
+
+  # The live value of each deploy-time parameter, or null when it does
+  # not exist yet (a fresh account, before the bootstrap has run).
+  deploy_values = {
+    for leaf in keys(local.deploy_secret_parameters) :
+    leaf => try(data.alicloud_oos_secret_parameters.deploy[leaf].parameters[0].value, null)
+  }
+
+  # What the runtime parameter is set to: the deploy-time value when it
+  # exists — the source of truth, so an out-of-band rotation reaches
+  # the agents on the next apply — else the per-env variable.
+  runtime_secret_values = {
+    "github-app-id" = (
+      local.deploy_values["github-app-id"] != null
+      ? local.deploy_values["github-app-id"]
+      : var.github_app_id
+    )
+    "github-app-private-key" = (
+      local.deploy_values["github-app-private-key"] != null
+      ? local.deploy_values["github-app-private-key"]
+      : var.github_app_private_key
+    )
+    "github-app-installation-id" = (
+      local.deploy_values["github-app-installation-id"] != null
+      ? local.deploy_values["github-app-installation-id"]
+      : var.github_app_installation_id
+    )
+    "github-webhook-secret" = (
+      local.deploy_values["github-webhook-secret"] != null
+      ? local.deploy_values["github-webhook-secret"]
+      : var.github_webhook_secret
+    )
+    "opencode-api-key" = (
+      local.deploy_values["opencode-api-key"] != null
+      ? local.deploy_values["opencode-api-key"]
+      : var.opencode_api_key
+    )
+  }
+}
+
 resource "alicloud_oos_secret_parameter" "github_app_id" {
   secret_parameter_name = local.oos_github_app_id_name
-  value                 = try(data.alicloud_oos_secret_parameters.deploy["github-app-id"].parameters[0].value, var.github_app_id)
+  value                 = local.runtime_secret_values["github-app-id"]
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "GitHub App ID (env: ${var.environment})"
+
+  lifecycle {
+    precondition {
+      condition = !contains(
+        ["", local.oos_deploy_placeholder],
+        local.runtime_secret_values["github-app-id"],
+      )
+      error_message = <<-EOT
+        The deploy-time parameter blitzlog/${var.environment}/github-app-id is empty or still
+        holds the bootstrap placeholder "${local.oos_deploy_placeholder}", so the
+        runtime parameter would carry a secret that is not a secret: a run cannot mint
+        a GitHub token, call a model, or verify a webhook signature with it.
+
+        Fill it in out-of-band, then re-apply:
+
+          aliyun oos UpdateSecretParameter \\
+            --Name blitzlog/${var.environment}/github-app-id \\
+            --Value <value> \\
+            --region ${var.alicloud_region}
+      EOT
+    }
+  }
 }
 
 resource "alicloud_oos_secret_parameter" "github_app_private_key" {
   secret_parameter_name = local.oos_github_app_private_key_name
-  value                 = try(data.alicloud_oos_secret_parameters.deploy["github-app-private-key"].parameters[0].value, var.github_app_private_key)
+  value                 = local.runtime_secret_values["github-app-private-key"]
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "GitHub App private key (base64 encoded, env: ${var.environment})"
+
+  lifecycle {
+    precondition {
+      condition = !contains(
+        ["", local.oos_deploy_placeholder],
+        local.runtime_secret_values["github-app-private-key"],
+      )
+      error_message = <<-EOT
+        The deploy-time parameter blitzlog/${var.environment}/github-app-private-key is empty or still
+        holds the bootstrap placeholder "${local.oos_deploy_placeholder}", so the
+        runtime parameter would carry a secret that is not a secret: a run cannot mint
+        a GitHub token, call a model, or verify a webhook signature with it.
+
+        Fill it in out-of-band, then re-apply:
+
+          aliyun oos UpdateSecretParameter \\
+            --Name blitzlog/${var.environment}/github-app-private-key \\
+            --Value <value> \\
+            --region ${var.alicloud_region}
+      EOT
+    }
+  }
 }
 
 resource "alicloud_oos_secret_parameter" "github_app_installation_id" {
   secret_parameter_name = local.oos_github_app_installation_name
-  value                 = try(data.alicloud_oos_secret_parameters.deploy["github-app-installation-id"].parameters[0].value, var.github_app_installation_id)
+  value                 = local.runtime_secret_values["github-app-installation-id"]
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "GitHub App installation ID (install on a throwaway sandbox repo only, env: ${var.environment})"
+
+  lifecycle {
+    precondition {
+      condition = !contains(
+        ["", local.oos_deploy_placeholder],
+        local.runtime_secret_values["github-app-installation-id"],
+      )
+      error_message = <<-EOT
+        The deploy-time parameter blitzlog/${var.environment}/github-app-installation-id is empty or still
+        holds the bootstrap placeholder "${local.oos_deploy_placeholder}", so the
+        runtime parameter would carry a secret that is not a secret: a run cannot mint
+        a GitHub token, call a model, or verify a webhook signature with it.
+
+        Fill it in out-of-band, then re-apply:
+
+          aliyun oos UpdateSecretParameter \\
+            --Name blitzlog/${var.environment}/github-app-installation-id \\
+            --Value <value> \\
+            --region ${var.alicloud_region}
+      EOT
+    }
+  }
 }
 
 resource "alicloud_oos_secret_parameter" "github_webhook_secret" {
   secret_parameter_name = local.oos_github_webhook_secret_name
-  value                 = try(data.alicloud_oos_secret_parameters.deploy["github-webhook-secret"].parameters[0].value, var.github_webhook_secret)
+  value                 = local.runtime_secret_values["github-webhook-secret"]
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "GitHub webhook HMAC secret (env: ${var.environment})"
+
+  lifecycle {
+    precondition {
+      condition = !contains(
+        ["", local.oos_deploy_placeholder],
+        local.runtime_secret_values["github-webhook-secret"],
+      )
+      error_message = <<-EOT
+        The deploy-time parameter blitzlog/${var.environment}/github-webhook-secret is empty or still
+        holds the bootstrap placeholder "${local.oos_deploy_placeholder}", so the
+        runtime parameter would carry a secret that is not a secret: a run cannot mint
+        a GitHub token, call a model, or verify a webhook signature with it.
+
+        Fill it in out-of-band, then re-apply:
+
+          aliyun oos UpdateSecretParameter \\
+            --Name blitzlog/${var.environment}/github-webhook-secret \\
+            --Value <value> \\
+            --region ${var.alicloud_region}
+      EOT
+    }
+  }
 }
 
 resource "alicloud_oos_secret_parameter" "opencode_api_key" {
   secret_parameter_name = local.oos_opencode_api_key_name
-  value                 = try(data.alicloud_oos_secret_parameters.deploy["opencode-api-key"].parameters[0].value, var.opencode_api_key)
+  value                 = local.runtime_secret_values["opencode-api-key"]
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "OpenCode inference provider API key (env: ${var.environment})"
+
+  lifecycle {
+    precondition {
+      condition = !contains(
+        ["", local.oos_deploy_placeholder],
+        local.runtime_secret_values["opencode-api-key"],
+      )
+      error_message = <<-EOT
+        The deploy-time parameter blitzlog/${var.environment}/opencode-api-key is empty or still
+        holds the bootstrap placeholder "${local.oos_deploy_placeholder}", so the
+        runtime parameter would carry a secret that is not a secret: a run cannot mint
+        a GitHub token, call a model, or verify a webhook signature with it.
+
+        Fill it in out-of-band, then re-apply:
+
+          aliyun oos UpdateSecretParameter \\
+            --Name blitzlog/${var.environment}/opencode-api-key \\
+            --Value <value> \\
+            --region ${var.alicloud_region}
+      EOT
+    }
+  }
 }
 
 resource "alicloud_oos_secret_parameter" "stt_api_url" {

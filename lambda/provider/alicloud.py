@@ -519,6 +519,38 @@ class AlicloudCompute(ComputeProvider):
     # SSM parameter that the OOS-backed store cannot read.
     agent_image_param_suffix = "agent-ami-id-ecs-ubuntu"
 
+    # No upstream fallback. The cloud-published Ubuntu image carries no
+    # agent and no watchdog, so an instance booted from it runs nothing
+    # and releases nothing — it bills until someone notices. A prod
+    # deploy reached exactly that state: no bake had ever published
+    # `blitzlog/prod/agent-ami-id-ecs-ubuntu`, the launch fell back to
+    # the stock image, and nothing would ever have released the box.
+    #
+    # The launch now fails instead, with the bake command in the
+    # message. A run that cannot boot the agent image has nothing to do
+    # anyway.
+    allow_upstream_image_fallback = False
+
+    def agent_image_unavailable_error(self, param_name: str, reason: str) -> Exception:
+        """A `TeaException`, because that is what the webhook handler's
+        `except ClientError` catches on this path (see
+        `lambda/_errors.py`) — it answers 500 carrying the reason."""
+        from Tea.exceptions import TeaException
+
+        return TeaException(
+            {
+                "code": "InvalidAgentImage",
+                "message": (
+                    f"No usable agent image: {reason}. Publish one with "
+                    "`ALICLOUD_BAKE_ENVIRONMENT=<env> mise run alicloud-bake` "
+                    f"— it writes {param_name} — then retry. Booting the "
+                    "cloud-published Ubuntu image instead is refused: it "
+                    "carries no agent and no watchdog, so the instance would "
+                    "never be released."
+                ),
+            }
+        )
+
     # "The parameter does not exist". OOS encodes this as
     # `EntityNotExists.Parameter` (see `_is_not_found` below); the
     # AWS-side code is `ParameterNotFound` / `404`.

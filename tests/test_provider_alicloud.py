@@ -1284,38 +1284,88 @@ class TestAlicloudAgentImageIdResolution(unittest.TestCase):
         )
         self.assertIn("/blitzlog/", name, "the secret name must be env-scoped")
 
-    def test_falls_back_when_the_secret_is_missing(self):
-        """KMS reports a missing secret as
-        `Forbidden.ResourceNotExists`."""
+    def test_refuses_the_upstream_image_when_the_secret_is_missing(self):
+        """OOS reports a missing parameter as
+        `Forbidden.ResourceNotExists` / `EntityNotExists.Parameter`.
+
+        There is no fallback on this path: the cloud-published Ubuntu
+        image carries no agent and no watchdog, so an instance booted
+        from it runs nothing and releases nothing — it bills until
+        someone notices. A prod deploy reached exactly that state
+        because no bake had ever published the image id.
+        """
         error = _FakeAliError("Forbidden.ResourceNotExists")
         store = self._secret_store(error=error)
 
-        with patch.object(
-            self.compute, "get_latest_image", return_value="public-image"
-        ) as latest:
-            result = self.compute.get_agent_image_id(store)
-        self.assertEqual(result, "public-image")
-        latest.assert_called_once_with("26.04")
+        with (
+            patch.object(self.compute, "get_latest_image") as latest,
+            self.assertRaises(Exception) as raised,
+        ):
+            self.compute.get_agent_image_id(store)
+        latest.assert_not_called()
+        message = str(raised.exception)
+        self.assertIn(
+            "No usable agent image",
+            message,
+            "the launch must fail loudly, naming the problem",
+        )
+        self.assertIn(
+            "alicloud-bake",
+            message,
+            "the message must say how to fix it — the operator cannot "
+            "guess that a bake publishes the image id",
+        )
 
-    def test_falls_back_and_clears_the_secret_when_the_image_is_retired(self):
-        """ECS reports a retired image as `InvalidImageId.NotFound`."""
+    def test_refuses_the_upstream_image_when_the_image_is_retired(self):
+        """ECS reports a retired image as `InvalidImageId.NotFound`.
+
+        The stale id is KEPT: with no fallback, the launch fails either
+        way, and the id is the only record of which image stopped being
+        launchable.
+        """
         error = _FakeAliError("InvalidImageId.NotFound")
         store = self._secret_store(value="img-retired")
 
         with (
             patch.object(self.compute, "describe_image", side_effect=error),
-            patch.object(
-                self.compute, "get_latest_image", return_value="public-image"
-            ) as latest,
+            patch.object(self.compute, "get_latest_image") as latest,
+            self.assertRaises(Exception) as raised,
         ):
-            result = self.compute.get_agent_image_id(store)
-        self.assertEqual(result, "public-image")
-        latest.assert_called_once_with("26.04")
-        store.delete.assert_called_once()
-        self.assertTrue(
-            store.delete.call_args[0][0].endswith("/agent-ami-id-ecs-ubuntu"),
-            "the stale secret must be cleared so the next launch does not "
-            "reuse the retired image id",
+            self.compute.get_agent_image_id(store)
+        latest.assert_not_called()
+        store.delete.assert_not_called()
+        self.assertIn("img-retired", str(raised.exception))
+
+    def test_refuses_a_placeholder_image_id(self):
+        """A parameter that exists but holds a placeholder is the same
+        failure as a missing one — and it is the one a deploy can create
+        silently, because the parameter is created with the placeholder."""
+        for placeholder in ("unset", "", "  ", "TODO", "changeme"):
+            with self.subTest(placeholder=placeholder):
+                store = self._secret_store(value=placeholder)
+                with (
+                    patch.object(self.compute, "describe_image") as describe,
+                    patch.object(self.compute, "get_latest_image") as latest,
+                    self.assertRaises(Exception) as raised,
+                ):
+                    self.compute.get_agent_image_id(store)
+                describe.assert_not_called()
+                latest.assert_not_called()
+                self.assertIn("No usable agent image", str(raised.exception))
+
+    def test_the_refusal_is_a_tea_exception(self):
+        """The webhook handler answers 500 from its `except ClientError`
+        clause, and on the Alicloud bundle that alias IS `TeaException`
+        (`lambda/_errors.py`) — so the refusal has to be one, or it
+        escapes the handler as an unhandled error."""
+        store = self._secret_store(error=_FakeAliError("EntityNotExists.Parameter"))
+        with self.assertRaises(Exception) as raised:
+            self.compute.get_agent_image_id(store)
+        self.assertEqual(
+            type(raised.exception).__name__,
+            "TeaException",
+            "the refusal must be a TeaException so the handler's "
+            "`except ClientError` turns it into a 500 with the reason",
         )
 
     def test_reraises_unexpected_errors(self):

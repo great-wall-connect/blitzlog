@@ -1587,11 +1587,22 @@ class TestAlicloudOosParameterStore(unittest.TestCase):
             re.DOTALL,
         )
         self.assertEqual(len(parameters), 10)
+        self.assertIn(
+            "data.alicloud_oos_secret_parameters.deploy[leaf].parameters[0].value",
+            self.secrets,
+            "the resolved values must be built from the deploy-time set read "
+            "with decryption — the provider's own read cannot decrypt",
+        )
         for name, body in parameters:
-            self.assertIn(
-                "data.alicloud_oos_secret_parameters.deploy[",
-                body,
-                f"the {name} parameter must take its value from the " "deploy-time set",
+            from_deploy_set = (
+                "data.alicloud_oos_secret_parameters.deploy[" in body
+                or "local.runtime_secret_values[" in body
+            )
+            self.assertTrue(
+                from_deploy_set,
+                f"the {name} parameter must take its value from the "
+                "deploy-time set, directly or through the local that "
+                "resolves it",
             )
             self.assertNotIn(
                 "ignore_changes = [value]",

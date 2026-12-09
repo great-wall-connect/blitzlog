@@ -19,6 +19,7 @@ decryption), so a rotation reaches the runtime on the next apply.
 import re
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BOOTSTRAP_SECRETS = REPO_ROOT / "infra/alicloud/bootstrap/secrets.tf"
@@ -174,6 +175,98 @@ class TestTheDeployTimeParameterSet(unittest.TestCase):
                 f"the deploy legs must not read the per-env parameter "
                 f"{path} — that is the runtime's copy",
             )
+
+
+class TestTheRuntimeParametersRefuseAPlaceholder(unittest.TestCase):
+    """A deploy-time parameter nobody filled in must never reach the
+    runtime.
+
+    The bootstrap creates every deploy-time parameter with the
+    placeholder `unset` and expects the operator to fill it in
+    out-of-band. The per-env stack mirrors that value into the
+    parameter the agents read, so a placeholder that is never filled in
+    becomes a runtime secret that is not a secret: a run cannot mint a
+    GitHub token, cannot call a model, and the webhook HMAC key is a
+    string anyone can forge a signature with.
+
+    That is not hypothetical — a prod deploy landed with all five
+    still `unset`, and nothing failed until a run was attempted.
+    """
+
+    # resource name -> the deploy-time leaf its value comes from
+    GUARDED: ClassVar[dict[str, str]] = {
+        "github_app_id": "github-app-id",
+        "github_app_private_key": "github-app-private-key",
+        "github_app_installation_id": "github-app-installation-id",
+        "github_webhook_secret": "github-webhook-secret",
+        "opencode_api_key": "opencode-api-key",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.core = CORE_SECRETS.read_text()
+        cls.bootstrap = BOOTSTRAP_SECRETS.read_text()
+
+    def test_the_placeholder_matches_the_bootstraps(self):
+        self.assertIn('placeholder = "unset"', self.bootstrap)
+        self.assertIn(
+            'oos_deploy_placeholder = "unset"',
+            self.core,
+            "the per-env stack must name the same placeholder the "
+            "bootstrap seeds, or the guard cannot recognise it",
+        )
+
+    def test_every_required_secret_is_guarded(self):
+        for resource, leaf in self.GUARDED.items():
+            with self.subTest(resource=resource):
+                block = re.search(
+                    rf'resource "alicloud_oos_secret_parameter" "{resource}" \{{(.*?)\n\}}',
+                    self.core,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(block, f"no {resource} resource")
+                body = block.group(1)
+                self.assertIn(
+                    f'local.runtime_secret_values["{leaf}"]',
+                    body,
+                    f"{resource} must take its value from the resolved "
+                    "deploy-time parameter",
+                )
+                self.assertIn(
+                    "precondition",
+                    body,
+                    f"{resource} must refuse to ship the bootstrap "
+                    "placeholder — a run cannot work with it",
+                )
+                self.assertIn(
+                    "local.oos_deploy_placeholder",
+                    body,
+                    f"{resource}'s guard must test for the placeholder "
+                    "itself, not just for an empty value",
+                )
+
+    def test_the_guard_names_the_parameter_to_fix(self):
+        """The error has to say what to set and how — the fix is
+        out-of-band, so the operator cannot discover it from the
+        plan."""
+        for resource, leaf in self.GUARDED.items():
+            with self.subTest(resource=resource):
+                block = re.search(
+                    rf'resource "alicloud_oos_secret_parameter" "{resource}" \{{(.*?)\n\}}',
+                    self.core,
+                    re.DOTALL,
+                )
+                self.assertIn(
+                    f"blitzlog/${{var.environment}}/{leaf}",
+                    block.group(1),
+                    f"{resource}'s guard must name the deploy-time "
+                    "parameter the operator has to fill in",
+                )
+                self.assertIn(
+                    "UpdateSecretParameter",
+                    block.group(1),
+                    f"{resource}'s guard must give the command that fixes it",
+                )
 
 
 if __name__ == "__main__":
