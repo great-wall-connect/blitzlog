@@ -164,6 +164,27 @@ if ! aliyun ecs DescribeRegions --RegionId "$REGION" >/dev/null 2>&1; then
     die "the Alicloud credentials are not usable (run 'aliyun configure --profile default' to re-login, then 'source scripts/aliyun-env.sh')"
 fi
 
+# The PACKER PLUGIN does not read that profile. It wants the
+# credentials in the environment, and it fails its prevalidation with
+#
+#   (ALICLOUD_ACCESS_KEY and ALICLOUD_SECRET_KEY) or ram_role_name
+#   option must be set in template file or environment variables
+#
+# if they are not there — after the build instance has been created,
+# which is a twenty-minute bake that dies at the last step.
+#
+# `scripts/aliyun-env.sh` exports them from the profile (and warns
+# when the session is about to lapse). It has to be SOURCED: a script
+# cannot export into its parent shell.
+# shellcheck source=/dev/null
+source "$REPO_ROOT/scripts/aliyun-env.sh"
+# The plugin reads the STS token from SECURITY_TOKEN — not from
+# ALICLOUD_SECURITY_TOKEN, which is the name the exporter uses.
+export SECURITY_TOKEN="${ALICLOUD_SECURITY_TOKEN:-}"
+
+[ -n "${ALICLOUD_ACCESS_KEY:-}" ] || die "ALICLOUD_ACCESS_KEY is not set — the Packer plugin needs the credentials in the environment (source scripts/aliyun-env.sh)"
+[ -n "${ALICLOUD_SECRET_KEY:-}" ] || die "ALICLOUD_SECRET_KEY is not set — the Packer plugin needs the credentials in the environment (source scripts/aliyun-env.sh)"
+
 # The GitHub token. Resolved from the environment or from the `.env`
 # beside the template, and then EXPORTED — the export is the whole
 # point: Packer reads PKR_VAR_<name> from its own process's

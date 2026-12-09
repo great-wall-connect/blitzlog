@@ -22,6 +22,7 @@ to Alicloud, so faking it exercises the script's own control flow —
 including the trap — without touching the account.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -121,6 +122,11 @@ esac
 # The fake Packer. `console` answers the variable probe; `build` does
 # what FAKE_PACKER_BUILD says — "fail" (exit 1), "hang" (sleep, so
 # the test can signal the script), or "succeed".
+#
+# `build` also enforces the Alicloud plugin's own precondition: the
+# credentials have to be in the ENVIRONMENT, because the plugin does
+# not read the CloudSSO profile. A bake that misses them fails at the
+# last step, after the build instance has been created.
 FAKE_PACKER = """#!/bin/bash
 set -euo pipefail
 case "${1:-}" in
@@ -136,6 +142,10 @@ case "${1:-}" in
         echo "packer init done"
         ;;
     build)
+        if [ -z "${ALICLOUD_ACCESS_KEY:-}" ] || [ -z "${ALICLOUD_SECRET_KEY:-}" ]; then
+            echo "fake packer: (ALICLOUD_ACCESS_KEY and ALICLOUD_SECRET_KEY) or ram_role_name option must be set in template file or environment variables." >&2
+            exit 1
+        fi
         case "${FAKE_PACKER_BUILD:-fail}" in
             fail) echo "fake packer: build failed" >&2; exit 1 ;;
             hang) touch "${FAKE_PACKER_MARKER:?}"; sleep 120 ;;
@@ -148,6 +158,22 @@ case "${1:-}" in
         ;;
 esac
 """
+
+# A CloudSSO profile for scripts/aliyun-env.sh to export. The Packer
+# plugin reads the credentials from the environment, and the exporter
+# is what puts them there.
+FAKE_ALICLOUD_PROFILE = {
+    "current": "default",
+    "profiles": [
+        {
+            "name": "default",
+            "access_key_id": "fake-access-key-id",
+            "access_key_secret": "fake-access-key-secret",
+            "sts_token": "fake-sts-token",
+            "region_id": "cn-hongkong",
+        }
+    ],
+}
 
 
 # The fake `gh` CLI — the third token source.
@@ -185,12 +211,20 @@ class BakeTaskTestCase(unittest.TestCase):
 
         self.marker = os.path.join(self.tmp, "packer-running")
 
+        # The CloudSSO profile scripts/aliyun-env.sh exports the
+        # Alicloud credentials from. The Packer plugin needs them in
+        # the ENVIRONMENT — it does not read the profile itself.
+        self.config_file = os.path.join(self.tmp, "aliyun-config.json")
+        with open(self.config_file, "w", encoding="utf-8") as handle:
+            json.dump(FAKE_ALICLOUD_PROFILE, handle)
+
     def _env(self, packer_build="fail"):
         env = dict(os.environ)
         env["PATH"] = f"{self.bin}:{env['PATH']}"
         env["FAKE_STATE_FILE"] = self.state_file
         env["FAKE_PACKER_BUILD"] = packer_build
         env["FAKE_PACKER_MARKER"] = self.marker
+        env["ALICLOUD_CONFIG_FILE"] = self.config_file
         # The first token candidate: the script prefers an explicitly
         # exported token, and this one the fake registry accepts.
         env["PKR_VAR_github_token"] = "fake-pat"
