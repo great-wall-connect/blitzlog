@@ -1687,6 +1687,24 @@ class TestAlicloudPackerJob(unittest.TestCase):
             "the Alicloud bake must build agent-ecs-ubuntu.pkr.hcl",
         )
 
+    def test_the_build_step_runs_in_the_packer_directory(self):
+        """The template path and the manifest are both relative to the
+        working directory: the template is `agent-ecs-ubuntu.pkr.hcl`
+        and the `manifest` post-processor writes manifest.json into
+        the CWD, where the shell-local post-processor reads it back."""
+        build_step = next(
+            s
+            for s in self.job["steps"]
+            if s.get("name") == "Packer build (bake ECS image, publish id to OOS)"
+        )
+        self.assertEqual(
+            build_step.get("working-directory"),
+            "infra/alicloud/packer",
+            "the Alicloud bake must run in the Alicloud Packer tree — the "
+            "template path and the manifest it writes are relative to the "
+            "working directory",
+        )
+
     def test_job_publishes_to_the_oos_parameter_path(self):
         """The image id must land where the Alicloud compute provider
         reads it: blitzlog/<env>/agent-ami-id-ecs-ubuntu in the OOS
@@ -1748,6 +1766,20 @@ class TestAlicloudPackerJob(unittest.TestCase):
             "the job must have a step that assumes the Alicloud Packer role",
         )
         self.assertIn("blitzlog-packer-build-role", str(creds.get("with", {})))
+
+
+class TestAlicloudBakeInstallsTheCli(unittest.TestCase):
+    """The bake job calls the aliyun CLI to resolve the network and
+    the source image — the runner does not have it by default."""
+
+    def test_the_bake_job_installs_the_cli(self):
+        text = RELEASE_YML.read_text()
+        self.assertIn(
+            "aliyun-cli-linux-3.5.4-amd64.tgz",
+            text,
+            "the Alicloud bake must install the aliyun CLI — the "
+            "resolve step calls it and the runner does not have it",
+        )
 
 
 if __name__ == "__main__":

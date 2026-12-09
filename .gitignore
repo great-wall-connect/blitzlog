@@ -35,5 +35,6 @@ typescript
 
 # Packer local-build artifacts
 infra/aws/packer/.env
+infra/alicloud/packer/.env
 infra/aws/packer/manifest.json
 typescript.*

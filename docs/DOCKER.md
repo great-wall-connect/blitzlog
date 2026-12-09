@@ -88,6 +88,43 @@ This replaces the previous JS-based `_SPOT_WATCHDOG_PLUGIN_JS` plugin that
 polled IMDS from inside the opencode process. The plugin still exists in
 `lambda/handler.py` as a deprecated no-op stub for back-compat.
 
+## Run deadlines
+
+A run has to end, whatever the agent does. The host watchdog owns two
+deadlines:
+
+| Knob | Default | What it stops |
+|---|---|---|
+| `BLITZLOG_MAX_RUN_SECONDS` | 7200 (2 h) | A run that has been going on too long. |
+| `BLITZLOG_IDLE_SECONDS` | 3600 (1 h) | A run whose agent has produced no activity for this long. |
+
+Both are enforced on the **host**, not in the container. The
+container-side idle watchdog is an opencode **plugin**, so it lives and
+dies with the opencode process: when opencode is OOM-killed the plugin
+dies with it, the entrypoint's `wait` blocks on the telegram bot,
+`docker run` never returns, and nothing is left to stop the run. A
+deadline the agent can take down with it is not a deadline.
+
+The idle deadline reads `/workspace/.activity` — a heartbeat the
+`idle_watchdog` plugin refreshes while a session is **active**. It is a
+separate file from `/workspace/.idle` on purpose: `.idle` is created
+before the container starts, so its mtime cannot distinguish "the agent
+is busy" from "the plugin has never run", and a stale `.idle` would fire
+the deadline during the container's bootstrap. `.activity` only exists
+once the plugin has written it, so "no file" means "no idle deadline
+yet" — the run-length deadline still applies.
+
+A deadline-triggered shutdown takes the same path as an agent-initiated
+one: the host runs `assisted-shutdown.sh` **inside** the container, which
+archives the session, writes `metadata.json`, notifies the user on
+Telegram and touches `/workspace/.shutdown` — the one sentinel the
+host's watcher polls. A container too wedged to `exec` into is escalated
+to SIGKILL after a minute.
+
+On the Alicloud path both deadlines are in force. The AWS path has
+neither yet — see
+[#200](https://github.com/great-wall-connect/blitzlog/issues/200).
+
 ## Host user-data (collapsed)
 
 The current user-data is ~400 lines of install glue. With the Docker
@@ -301,9 +338,9 @@ Writable:
 | Path | Mode | Mechanism | What the agent writes there |
 |---|---|---|---|
 | `/tmp` | rw | tmpfs | Scratch space — pip/npm/node temporaries, and the tailscaled state + control socket when the Tailnet path is enabled. |
-| `/home/blitzlog` | rw | tmpfs | The agent's `HOME`: the global git config, mise's toolchain, the npm/npx cache, opencode's config + state, and the telegram bot's config. |
+| `/home/blitzlog` | rw | tmpfs | The agent's `HOME`: the global git config, opencode's config + state, and the telegram bot's config. The project's toolchain and the package caches are deliberately NOT here — the tmpfs is RAM (half the instance's RAM), and the rust toolchain plus the npm cache filled it and killed the bot's install with ENOSPC. The entrypoint points mise, rustup, cargo and npm at the container's writable layer instead. |
 | `/var/log/blitzlog` | rw | bind mount | The entrypoint's and the services' logs. The watchdog uploads them to S3 after the run. |
-| `/workspace` | rw | bind mount | The cloned repository, plus the `.blitzlog/` session artifacts and the `.idle` / `.shutdown` signal files. |
+| `/workspace` | rw | bind mount | The cloned repository, plus the `.blitzlog/` session artifacts and the `.idle` / `.activity` / `.shutdown` signal files. |
 | `/home/blitzlog/.config/gh` | rw | bind mount | The `gh` CLI's config. The host owns it and rewrites `hosts.yml` in place on every token rotation, so the agent always sees a current token. Writable because gh migrates its own config on first use — see below. |
 <!-- writable-paths:end -->
 

@@ -35,7 +35,7 @@ github_webhook_secret      = "REPLACE_ME_dev_webhook_secret"
 alert_email = ""
 
 # OpenCode: same model as prod is fine, but use a separate API key.
-opencode_model            = "minimax-coding-plan/MiniMax-M3"
+opencode_model            = "minimax-coding-plan/MiniMax-M3.1-Flash"
 opencode_agent_max_steps  = 500
 opencode_api_key          = "REPLACE_ME_dev_opencode_api_key"
 

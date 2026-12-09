@@ -26,6 +26,28 @@ locals {
   oos_stt_language_name            = "${local.oos_root}/stt/language"
   oos_stt_models_bucket_name       = "${local.oos_root}/stt/models-bucket"
 
+  # The deploy-time parameters, keyed by the leaf the deploy legs
+  # read, with the parameter's name as the value.
+  #
+  # These are the SOURCE OF TRUTH for the secrets: the bootstrap
+  # stack owns them (infra/alicloud/bootstrap/secrets.tf), the deploy
+  # legs read them to render the TF variables, and the runtime's copy
+  # (the parameters in secrets.tf) follows them — so a rotation
+  # reaches the agents on the next apply, and a parameter can be
+  # moved onto another key without losing its value.
+  deploy_secret_parameters = {
+    "github-app-id"              = "${local.oos_root}/github-app-id"
+    "github-app-private-key"     = "${local.oos_root}/github-app-private-key"
+    "github-app-installation-id" = "${local.oos_root}/github-app-installation-id"
+    "github-webhook-secret"      = "${local.oos_root}/github-webhook-secret"
+    "opencode-api-key"           = "${local.oos_root}/opencode-api-key"
+    "stt-api-url"                = "${local.oos_root}/stt-api-url"
+    "stt-api-key"                = "${local.oos_root}/stt-api-key"
+    "stt-model"                  = "${local.oos_root}/stt-model"
+    "stt-language"               = "${local.oos_root}/stt-language"
+    "stt-models-bucket-name"     = "${local.oos_root}/stt-models-bucket-name"
+  }
+
   # The per-issue ephemeral GitHub token the Lambda writes at launch
   # time. Env-scoped, no leading slash for the same ARN reason as
   # `oos_root` above.
@@ -67,11 +89,41 @@ locals {
   # OSS key under the shared agent-logs bucket where the terraform
   # deployer uploads the per-env function-code zip. The function
   # cold-starts from here (see alicloud_oss_bucket_object.fc_code
-  # and alicloud_fcv3_function.handler in function_compute.tf). The
-  # fc execution role has oss:GetObject on this exact key only —
-  # see ram.tf's `oos:CreateSecretParameter` Sid's neighbour for the
-  # grant.
-  fc_code_object_key = "fc-code/${var.environment}/function.zip"
+  # and alicloud_fcv3_function.handler in function_compute.tf).
+  #
+  # The key carries the CODE VERSION, because FC pulls the zip from
+  # OSS when the function's code REFERENCE changes — and a fixed key
+  # means the reference never changes. The zip is then re-uploaded
+  # in place and the function keeps running the code it was created
+  # with: the fix is in the repository and in OSS, but not in the
+  # running function. (That is exactly what happened to the base64
+  # padding fix — the apply re-uploaded the zip, the function's
+  # codeChecksum did not move, and the webhook kept answering
+  # "GitHub App auth failed: Incorrect padding".)
+  #
+  # A content-addressed key makes a code change a reference change:
+  # the object is replaced under a new key, the function's reference
+  # changes with it, and FC pulls the new zip.
+  #
+  # The FC execution role has oss:GetObject on this env's `fc-code/`
+  # prefix — see ram.tf.
+  fc_code_object_key = "fc-code/${var.environment}/${local.lambda_code_version}/function.zip"
+
+  # A version string for the lambda bundle: a hash of the files the
+  # bundle is built from.
+  #
+  # `null_resource.lambda_build.triggers` holds the MD5 of every
+  # file that goes into the zip, so hashing the map gives a string
+  # that changes exactly when the bundle's content changes. The
+  # requirements are pinned with hashes (lambda/requirements-*.txt),
+  # so the dependency install is deterministic too.
+  #
+  # The zip's own MD5 would be the obvious alternative, but
+  # `archive_file` stamps the entries with the build directory's
+  # file mtimes, so the same sources produce a different zip on
+  # every apply — the key would change (and FC would re-pull a
+  # 23 MB object) for no reason.
+  lambda_code_version = md5(join(",", [for k, v in null_resource.lambda_build.triggers : "${k}=${v}"]))
 
   # MNS queue ARN format: acs:mns:<region>:<account-id>:/queues/<queue-name>
   # The data source returns queue names but not ARNs, so we build them.

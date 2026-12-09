@@ -359,6 +359,34 @@ class TestAcquireBotToken(unittest.TestCase):
         result = acquire_bot_token("lonely-user", "i-test", "org/repo", 42)
         self.assertIsNone(result)
 
+    @patch("bot_pool.get_object_store")
+    @patch("bot_pool.get_secrets")
+    @patch.dict(os.environ, {"OSS_LOGS_BUCKET": "test-bucket"})
+    def test_a_missing_lock_means_no_lock_on_alicloud(
+        self, mock_secrets, mock_object_store
+    ):
+        """A missing lock object means "no lock held" — on both
+        clouds.
+
+        On Alicloud the object store raises a `TeaException` with
+        the code `NoSuchKey` (the provider translates oss2's own
+        exception into the store contract), and `ClientError` IS
+        `TeaException` in that bundle. Reading botocore's
+        `response["Error"]["Code"]` there raised AttributeError, and
+        the whole webhook answered a bare 502 — the run never
+        reached the launch.
+        """
+        from Tea.exceptions import TeaException
+
+        mock_secrets.return_value.get_by_path.return_value = {"escobar": "token1"}
+        mock_object_store.return_value.get.side_effect = TeaException(
+            {"code": "NoSuchKey", "message": "no such key"}
+        )
+        with patch("bot_pool.ClientError", TeaException):
+            result = acquire_bot_token(self.SENDER, "i-test", "org/repo", 42)
+        self.assertEqual(result, ("escobar", "token1"))
+        mock_object_store.return_value.put.assert_called_once()
+
 
 class TestGetTelegramUserId(unittest.TestCase):
     @patch("provider.aws._boto3_client")
@@ -379,6 +407,27 @@ class TestGetTelegramUserId(unittest.TestCase):
             {"Error": {"Code": "ParameterNotFound"}}, "GetParameter"
         )
         self.assertIsNone(get_telegram_user_id("nobody"))
+
+    @patch.dict(os.environ, {"BLITZLOG_PROVIDER": "alicloud"})
+    @patch("provider.alicloud._oos_client")
+    def test_returns_none_when_missing_on_alicloud(self, mock_oos_client):
+        """The error code has to be read the provider-neutral way.
+
+        On Alicloud `ClientError` IS `TeaException` (lambda/_errors.py),
+        and a TeaException carries `.code` — not botocore's
+        `response["Error"]["Code"]`. Reading the botocore shape on
+        the Alicloud path raised AttributeError, and the webhook
+        answered a bare 502 instead of "no user id".
+        """
+        from Tea.exceptions import TeaException
+
+        provider.reset_provider_singletons()
+        self.addCleanup(provider.reset_provider_singletons)
+        mock_oos_client.return_value.get_secret_parameter_with_options.side_effect = (
+            TeaException({"code": "ParameterNotFound", "message": "no such parameter"})
+        )
+        with patch("bot_pool.ClientError", TeaException):
+            self.assertIsNone(get_telegram_user_id("nobody"))
 
 
 class TestParseTelegramDecision(unittest.TestCase):

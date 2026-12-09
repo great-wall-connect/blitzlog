@@ -40,7 +40,7 @@ variable "aws_region" {
 
 variable "github_token" {
   type        = string
-  description = "GitHub Personal Access Token with read:packages scope. Used by scripts-docker-ubuntu/03-bake-images.sh to authenticate `docker pull` from ghcr.io. Pass via -var 'github_token=ghp_...' on the packer build command line (or via the GH_TOKEN env var read by Packer)."
+  description = "GitHub Personal Access Token with read:packages scope. Used by scripts-docker-ubuntu/03-bake-images.sh to authenticate `docker pull` from ghcr.io. Pass it with -var 'github_token=ghp_...' on the packer build command line, or through the environment variable PKR_VAR_github_token — PKR_VAR_ is the prefix Packer reads a variable's value from (there is no PACKER_VAR_)."
   default     = ""
   sensitive   = true
 }

@@ -41,15 +41,15 @@ variable "alicloud_region" {
 
 variable "github_token" {
   type        = string
-  description = "GitHub Personal Access Token with read:packages scope. Used by scripts-ecs-ubuntu/03-bake-images.sh to authenticate `docker pull` from ghcr.io. Pass via -var 'github_token=ghp_...' on the packer build command line (or via the GH_TOKEN env var read by Packer)."
+  description = "GitHub Personal Access Token with read:packages scope. Used by scripts-ecs-ubuntu/03-bake-images.sh to authenticate `docker pull` from ghcr.io. Pass it with -var 'github_token=ghp_...' on the packer build command line, or through the environment variable PKR_VAR_github_token — PKR_VAR_ is the prefix Packer reads a variable's value from (there is no PACKER_VAR_)."
   default     = ""
   sensitive   = true
 }
 
 variable "source_image_id" {
   type        = string
-  description = "The Alicloud-published Ubuntu image to build from, as an image ID (e.g. `ubuntu_26_04_arm64_20G_alibase_20261016.vhd`). The plugin's key is `source_image`; there is no `image_id`."
-  default     = "ubuntu_26_04_arm64_20G_alibase_20261016.vhd"
+  description = "The Alicloud-published Ubuntu image to build from, as an image ID (e.g. `ubuntu_26_04_arm64_20G_alibase_20261123.vhd`). The plugin's key is `source_image`; there is no `image_id`. The default is a fallback only: Alicloud retires public images from the marketplace, and a retired one fails the plugin's prevalidation (\"No alicloud image was found matching filters\") before the build starts — so resolve the newest ARM64 Ubuntu image at bake time and pass it in."
+  default     = "ubuntu_26_04_arm64_20G_alibase_20261123.vhd"
 }
 
 variable "instance_type" {
@@ -60,13 +60,13 @@ variable "instance_type" {
 
 variable "vpc_id" {
   type        = string
-  description = "VPC for the build instance. Empty means 'let the plugin create one' — which it cannot do without vpc:CreateVpc, so pass the bootstrap stack's VPC."
+  description = "VPC for the build instance. LEAVE IT EMPTY: the plugin's 'use an existing VPC' path looks the VPC up with DescribeVpcs and comes up empty, and the build then aborts with 'The specified vpc {...} doesn't exist'. With no VPC the plugin creates a throwaway one (the packer role has vpc:CreateVpc) and deletes it with the build."
   default     = ""
 }
 
 variable "vswitch_id" {
   type        = string
-  description = "VSwitch for the build instance, inside `vpc_id`. Must be in a zone where the ARM64 instance type is offered."
+  description = "VSwitch for the build instance, inside `vpc_id`. Leave it empty too — the plugin makes its own VSwitch in `zone_id`. Only `zone_id` has to be passed: the ARM64 instance type must be offered there."
   default     = ""
 }
 
@@ -78,7 +78,7 @@ variable "zone_id" {
 
 variable "eip_id" {
   type        = string
-  description = "ID of the elastic IP the build instance gets its public address from (e.g. `eip-j6c...`). Required: the builder only reaches a VPC instance over an EIP, and it cannot allocate one itself — see the `eip_id` note on the source block. The bootstrap stack owns it: `cd infra/alicloud/bootstrap && terraform output packer_eip_id`."
+  description = "ID of the elastic IP the build instance gets its public address from (e.g. `eip-j6c...`). Required: the builder only reaches a VPC instance over an EIP, and it cannot allocate one itself — see the `eip_id` note on the source block. The bake job allocates it per build and releases it when the build ends (scripts/alicloud/bake-eip.sh)."
 }
 
 variable "ecs_ram_role_name" {
@@ -113,10 +113,17 @@ source "alicloud-ecs" "ubuntu" {
   # ("EIP_CAN_NOT_ASSOCIATE_WITH_PUBLIC_IP: instance already bind
   # natpublicip, cannot bind eip").
   #
-  # So the EIP is created by the bootstrap stack and passed in here.
-  # The builder associates it with the build instance and drops the
-  # association when the build ends; the EIP itself survives for the
-  # next bake.
+  # So the EIP is allocated by the bake job and passed in here. The
+  # builder associates it with the build instance and drops the
+  # association when the build ends; the bake job then releases it.
+  #
+  # It is allocated per build rather than owned by the bootstrap stack
+  # because a pay-as-you-go EIP bills an hourly public IP retention fee
+  # from the moment it exists, and Alicloud only waives that fee while
+  # the EIP is directly bound to a VPC ECS instance — which it is for
+  # the ~20 minutes the build runs, not for the rest of the month.
+  # (Under PayByTraffic billing the peak bandwidth is only a cap, so a
+  # wide one costs nothing unless it is used.)
   eip_id = var.eip_id
 
   # The build instance downloads the whisper model from OSS with

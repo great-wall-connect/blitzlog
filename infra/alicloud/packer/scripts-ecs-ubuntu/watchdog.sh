@@ -62,6 +62,31 @@ export HOME=/root
 LOG_FILE="/var/log/backend-bootstrap.log"
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"; }
 
+# --- Host-side deadlines ------------------------------------------------
+#
+# The run-length cap and the idle cap are enforced on the HOST, not
+# inside the container. The container-side idle watchdog is an opencode
+# plugin, so it lives and dies with the opencode process: when opencode
+# is OOM-killed (issue #143) the plugin dies with it, the entrypoint's
+# `wait` blocks on the telegram bot, `docker run` never returns, and
+# nothing is left to stop the run. A deadline that lives in the host
+# survives that.
+#
+# The idle cap reads /workspace/.activity — a heartbeat the opencode
+# idle-watchdog plugin refreshes while a session is ACTIVE. It is a
+# separate file from /workspace/.idle on purpose: .idle is created
+# before the container starts, so its mtime cannot distinguish "the
+# agent is busy" from "the plugin has never run", and a stale .idle
+# would fire the cap during the container's bootstrap. .activity only
+# exists once the plugin has written it, so "the file is missing" means
+# "no idle deadline yet" — the run-length cap still applies.
+#
+# The run-length default is the value the pre-Docker AWS flow used (a
+# `timeout 7200` around the agent command), so a run cannot outlive
+# its budget on this path either.
+MAX_RUN_SECONDS="${BLITZLOG_MAX_RUN_SECONDS:-7200}"
+IDLE_SECONDS="${BLITZLOG_IDLE_SECONDS:-3600}"
+
 # Issue #164: expand the hardening contract into bash arrays we can
 # splat into `docker run`. `read -r -a` is a bashism, which is fine —
 # the watchdog is #!/bin/bash. (The contract FILE stays POSIX so the
@@ -148,6 +173,12 @@ GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-}"
 STT_MODEL="${STT_MODEL:-base.en}"
 STT_LANGUAGE="${STT_LANGUAGE:-en}"
 ALIBABA_CLOUD_REGION="${REGION}"
+# The host-side deadlines, re-emitted with the values this run
+# actually uses. The bootstrap may have set them; the defaults above
+# apply when it did not. The rewrite of /etc/blitzlog.env (which
+# overwrites the bootstrap's write) must not lose them.
+BLITZLOG_MAX_RUN_SECONDS="${MAX_RUN_SECONDS}"
+BLITZLOG_IDLE_SECONDS="${IDLE_SECONDS}"
 ENVEOF
 
 # Pull the GitHub token from the OOS Parameter Store (autonomous mode
@@ -239,6 +270,15 @@ COMMON_ARGS=(
     # inspect` and every same-uid process could read it).
     -e "GIT_AUTHOR_NAME=$GIT_AUTHOR_NAME"
     -e "GIT_AUTHOR_EMAIL=$GIT_AUTHOR_EMAIL"
+    # The HOST owns the shutdown deadline, so the plugin's own
+    # idle-shutdown timer is switched off (0 = disabled) — two timers
+    # racing would send the user two Telegram notices for one
+    # shutdown. The plugin is told the host's deadline so its idle ping
+    # can say how long is actually left instead of promising a time
+    # that has moved. The AWS watchdog has no deadline yet (#200), so
+    # there the plugin's own timer is still what stops an idle run.
+    -e "BLITZLOG_IDLE_SHUTDOWN_MINUTES=0"
+    -e "BLITZLOG_IDLE_DEADLINE_MINUTES=$((IDLE_SECONDS / 60))"
     # Issue #165 / #175: the container has NO Alicloud credentials BY
     # DESIGN. This makes the Aliyun SDKs refuse the instance metadata
     # service (and therefore the instance RAM role) even if the
@@ -293,6 +333,49 @@ if [ -n "${TAILSCALE_AUTH_KEY:-}" ]; then
     TUNNEL_FLAGS=("${TAILSCALE_ARGS[@]}")
 fi
 
+# The graceful shutdown path. Every trigger — the agent's shutdown
+# tool, the idle watchdog, the spot watchdog, and the deadlines below
+# — ends up here.
+#
+# assisted-shutdown.sh (inside the container) exports the session,
+# writes metadata.json, notifies the user on Telegram and touches
+# /workspace/.shutdown, which is what the .shutdown watcher above
+# watches. Running it through `docker exec` therefore produces the
+# SAME convergence point as an agent-initiated shutdown: one sentinel,
+# one SIGTERM, one cleanup path. The reason is passed through so the
+# run's metadata.json says which deadline fired.
+#
+# `docker exec` needs a container that still answers. A container too
+# wedged to exec into is stopped the hard way instead — the session
+# archive is lost, but the instance is not.
+bl_graceful_shutdown() {
+    local reason="$1"
+    log "Requesting the agent's shutdown (reason: ${reason})"
+    timeout 60 sudo docker exec \
+        -e _SHUTDOWN_REASON="$reason" \
+        blitzlog-agent /usr/local/bin/assisted-shutdown.sh || true
+    # The .shutdown watcher SIGTERMs the container when the helper
+    # touches the sentinel. If the helper could not run — or ran but
+    # did not touch it — stop the container directly.
+    sudo docker kill --signal TERM blitzlog-agent 2>/dev/null || true
+
+    # A container that ignores SIGTERM would keep `docker run` blocked
+    # and the instance billing, which is the exact failure the deadline
+    # exists to prevent. Give the entrypoint's TERM trap a minute to
+    # archive the session and exit, then escalate.
+    local waited=0
+    while [ "$waited" -lt 60 ]; do
+        if ! sudo docker inspect -f '{{.State.Running}}' blitzlog-agent 2>/dev/null \
+            | grep -q true; then
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    log "ERROR: the container ignored SIGTERM — sending SIGKILL"
+    sudo docker kill --signal KILL blitzlog-agent 2>/dev/null || true
+}
+
 # Host-side .shutdown watcher. Mirrors the local mise.toml
 # image-telegram-live-assisted watcher. Polls for the agent's shutdown
 # signal (touched by assisted-shutdown.sh, both for the user-invoked
@@ -308,11 +391,58 @@ fi
 ) &
 WATCHER_PID=$!
 
+# Deadline watcher. Runs alongside the .shutdown watcher and stops the
+# run when it has gone on too long, or when the agent has stopped
+# doing anything.
+(
+    started=$SECONDS
+    # The last activity timestamp we managed to read. Empty until the
+    # plugin has written a readable one: the file only appears once
+    # the agent has done something, and a torn read must not look like
+    # an agent that has been silent since the beginning of time.
+    last_active=""
+    while :; do
+        sleep 10
+        now=$SECONDS
+
+        if [ $((now - started)) -ge "$MAX_RUN_SECONDS" ]; then
+            log "run-length cap reached (${MAX_RUN_SECONDS}s) — stopping the agent"
+            bl_graceful_shutdown "run_length_cap"
+            break
+        fi
+
+        # The heartbeat carries the epoch milliseconds of the last
+        # agent activity, so the deadline does not depend on the mtime
+        # surviving the bind mount.
+        if [ -f /workspace/.activity ]; then
+            raw=$(cat /workspace/.activity 2>/dev/null || echo "")
+            case "$raw" in
+                ''|*[!0-9]*) : ;;
+                *) last_active=$raw ;;
+            esac
+            if [ -n "$last_active" ]; then
+                idle_for=$(( now - last_active / 1000 ))
+                if [ "$idle_for" -ge "$IDLE_SECONDS" ]; then
+                    log "idle cap reached (${IDLE_SECONDS}s without agent activity) — stopping the agent"
+                    bl_graceful_shutdown "idle_timeout"
+                    break
+                fi
+            fi
+        fi
+    done
+) &
+DEADLINE_PID=$!
+
 # Defense in depth: clear any stale .shutdown left over from a crashed
 # previous run. watchdog.sh no longer pre-creates it, so on a fresh
 # instance .shutdown only ever appears because the agent's shutdown
 # tool or the spot_watchdog plugin just ran assisted-shutdown.sh.
 rm -f /workspace/.shutdown
+
+# Same for the activity heartbeat: a leftover one from an earlier run
+# would make the idle deadline look already-expired the moment the
+# container starts.
+rm -f /workspace/.activity
 
 # Issue #164: the credential files are owned by the HOST and mounted
 # READ-ONLY (see the comment on the chown above). The container's uid
@@ -392,6 +522,12 @@ fi
 kill "$WATCHER_PID" 2>/dev/null || true
 wait "$WATCHER_PID" 2>/dev/null || true
 
+# The deadline watcher is still counting down. It must not fire after
+# the container has already exited — it would try to shut down a
+# container that is gone.
+kill "$DEADLINE_PID" 2>/dev/null || true
+wait "$DEADLINE_PID" 2>/dev/null || true
+
 log "Container exited with code $CONTAINER_EXIT"
 
 # Decode known LLM-provider API errors into actionable log lines.
@@ -466,15 +602,62 @@ sudo docker rm -f blitzlog-agent || true
 log "Tearing down instance-owned Alicloud state"
 if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
     log "Deleting OOS token parameter at ${GITHUB_TOKEN_SSM_PARAM#/}"
-    aliyun oos DeleteSecretParameter \
-        --Name "${GITHUB_TOKEN_SSM_PARAM#/}" \
-        --region "$REGION" 2>/dev/null || true
+    # The failure is LOGGED, not swallowed: this parameter holds a LIVE
+    # GitHub App installation token, so a denied delete leaves a
+    # credential sitting in the OOS Parameter Store that nobody ever
+    # rotates. It must not abort the teardown (the instance still has to
+    # be released), so the error is reported and the script continues.
+    if ! del_out=$(aliyun oos DeleteSecretParameter \
+            --Name "${GITHUB_TOKEN_SSM_PARAM#/}" \
+            --region "$REGION" 2>&1); then
+        log "ERROR: failed to delete the OOS token parameter ${GITHUB_TOKEN_SSM_PARAM#/}: ${del_out}"
+        log "ERROR: that parameter holds a live GitHub App installation token — delete it by hand:"
+        log "ERROR:   aliyun oos DeleteSecretParameter --Name ${GITHUB_TOKEN_SSM_PARAM#/} --region ${REGION}"
+    fi
 fi
 
-# Terminate the ECS instance
-log "Terminating instance ${INSTANCE_ID}"
-aliyun ecs DeleteInstances \
-    --RegionId "$REGION" \
-    --InstanceId "$INSTANCE_ID" 2>/dev/null || true
+# Re-upload the host log so the TEARDOWN's own outcome reaches the
+# artifacts. The upload above runs BEFORE the token delete and the
+# instance release, so a failure in either left no trace anywhere: the
+# only record was on the instance, which the release then destroyed.
+# That is how a denied token delete went unnoticed for several runs —
+# the artifacts looked clean because they were taken too early.
+log "Uploading backend-bootstrap-teardown.log to OSS"
+blitzlog_oss_put "${OSS_LOGS_BUCKET}" \
+    "${OSS_LOG_PREFIX}/${RUN_TAG}_backend-bootstrap-teardown.log" \
+    /var/log/backend-bootstrap.log || true
+
+# Release the ECS instance.
+#
+# `--InstanceId.1`, NOT `--InstanceId`: the API takes the instance ids
+# as a REPEATED parameter, and the aliyun CLI only sends `--InstanceId.1`
+# — with the bare `--InstanceId` the request goes out without the
+# parameter at all and the API answers
+#
+#   MissingParameter: The input parameter "InstanceId" that is
+#   mandatory for processing this request is not supplied.
+#
+# `--Force true` is REQUIRED, not an optimisation: DeleteInstances
+# releases an instance only when it is already Stopped, and the default
+# (Force=false) is a no-op for a Running instance. The instance is
+# Running at this point — the watchdog is releasing the box it is
+# running on. The repo's own bake-cleanup sweep uses the same shape
+# (scripts/alicloud/sweep-bake-resources.sh) and so does the provider
+# (lambda/provider/alicloud.py — `force=True`).
+#
+# The failure is LOGGED rather than swallowed. `2>/dev/null || true`
+# made this call invisible: the run would end, the artifacts would
+# upload, the bot lock would be released — and the instance would stay
+# up, billing, with nothing in the log to say why.
+if ! term_out=$(aliyun ecs DeleteInstances \
+        --RegionId "$REGION" \
+        --InstanceId.1 "$INSTANCE_ID" \
+        --Force true 2>&1); then
+    log "ERROR: failed to release ECS instance ${INSTANCE_ID}: ${term_out}"
+    log "ERROR: the instance is still running and still billing — release it by hand:"
+    log "ERROR:   aliyun ecs DeleteInstances --RegionId ${REGION} --InstanceId.1 ${INSTANCE_ID} --Force true"
+else
+    log "Released ECS instance ${INSTANCE_ID}"
+fi
 
 exit "$CONTAINER_EXIT"

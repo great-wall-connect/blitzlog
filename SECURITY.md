@@ -51,8 +51,15 @@ Blitzlog is designed around a few hardening principles — review these before p
 - **IMDSv2 only** for EC2 instance metadata; no IMDSv1 fallback.
 - **SSM `SecureString`** for all credentials, fetched at runtime.
 - **Repo-scoped tokens** written to file (not env var), deleted after `git clone`.
-- **Tag-conditioned `ec2:TerminateInstances`** — only instances tagged `Purpose=blitzlog` can be terminated by the agent role.
-- **Watchdog timeout** (`timeout 7200`) caps any runaway agent.
+- **Tag-conditioned instance release** — only instances tagged
+  `Purpose=autonomous-agent` (and carrying the matching `Environment`
+  tag) can be released by the agent role.
+- **Host-side run-length cap** — the watchdog stops a run that exceeds
+  `BLITZLOG_MAX_RUN_SECONDS` (2 h by default) and releases the instance.
+  The cap lives on the host, so an agent that hangs — or an opencode
+  process that was killed — cannot outlive it. In force on the Alicloud
+  path; the AWS path is tracked in
+  [#200](https://github.com/great-wall-connect/blitzlog/issues/200).
 - **No SSH ingress** by default; opt in via `ssh_allowed_cidrs`.
 - **No AWS credentials in the agent container** — the container has no
   IAM role, no AWS keys and no `aws` CLI. The host does all SSM/S3 work

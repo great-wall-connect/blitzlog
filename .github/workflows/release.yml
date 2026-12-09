@@ -120,6 +120,7 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+
       # Decide the mode (pr-test vs release) from the BUILD_REF +
       # the ref's open-PR status. The primary gate is the ref itself
       # (issue #131): only `main` and `release/*` are eligible for the
@@ -408,7 +409,13 @@ jobs:
           # GITHUB_TOKEN is consumed by 03-bake-images.sh to `docker login
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
-          GH_TOKEN_FOR_PACKER: ${{ secrets.GITHUB_TOKEN }}
+          # The workflow's own token by default — it is short-lived and
+          # scoped to this repo, and the workflow has `packages: write`.
+          # A repository secret overrides it when the automatic token
+          # cannot reach the package (the image lives in another repo,
+          # or the package linkage is not in place): a classic PAT with
+          # `read:packages` (and `write:packages` for the push).
+          GH_TOKEN_FOR_PACKER: ${{ secrets.PACKER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # -force skips the "Do you want to proceed?" prompt that Packer
@@ -817,87 +824,26 @@ jobs:
         with:
           version: 1.16.1
 
-      # The Alicloud credentials. The `aliyun` CLI picks up the
-      # credentials the role assumption step exports (OIDC → STS →
-      # ALIBABA_CLOUD_ACCESS_KEY_ID / ALIBABA_CLOUD_ACCESS_KEY_SECRET /
-      # ALIBABA_CLOUD_SECURITY_TOKEN), so the Packer build and its
-      # post-processor share one session.
+      # The Alicloud credentials AND the `aliyun` CLI itself, in one
+      # step: the CLI is NOT on the GitHub runner image (the
+      # ubuntu-24.04/26.04 x64 and arm64 image readmes list no aliyun
+      # tool), and it authenticates only from a profile file — not from
+      # the ALIBABA_CLOUD_* environment variables.
       #
       # The role is provisioned by infra/alicloud/bootstrap/packer-role.tf.
       # The account id comes from a repo variable — the same shape the
       # AWS leg uses for vars.AWS_ACCOUNT_ID.
       #
-      # The action's inputs are `oidc-provider-arn` + `role-to-assume`
-      # + `audience` (NOT `role_arn` + `region` — those were the
-      # names of a different action). The `audience` must match the
-      # OIDC provider's client id, which the RAM console sets to
-      # sts.aliyuncs.com.
-      - name: Configure Alicloud credentials (OIDC) for Packer
-        id: aliyun-credentials
-        uses: aliyun/configure-aliyun-credentials-action@v1
+      # The composite action lives in .github/actions/alicloud-credentials
+      # because the nightly cleanup workflow (alicloud-bake-cleanup.yml)
+      # needs the exact same setup, and a second copy of the OIDC +
+      # profile dance would drift.
+      - name: Set up Alicloud credentials
+        uses: ./.github/actions/alicloud-credentials
         with:
-          oidc-provider-arn: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:oidc-provider/great-wall-connect/blitzlog
-          role-to-assume: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:role/blitzlog-packer-build-role
-          audience: sts.aliyuncs.com
-
-      - name: Export Alicloud credentials for the aliyun CLI
-        env:
-          ALIYUN_ACCESS_KEY_ID: ${{ steps.aliyun-credentials.outputs.aliyun-access-key-id }}
-          ALIYUN_ACCESS_KEY_SECRET: ${{ steps.aliyun-credentials.outputs.aliyun-access-key-secret }}
-          ALIYUN_SECURITY_TOKEN: ${{ steps.aliyun-credentials.outputs.aliyun-security-token }}
-        run: |
-          set -euo pipefail
-          if [ -z "${ALIYUN_ACCESS_KEY_ID:-}" ]; then
-            echo "FATAL: the Alicloud OIDC step produced no credentials." >&2
-            echo "  Check that vars.ALICLOUD_ACCOUNT_ID is set and that the" >&2
-            echo "  Alicloud OIDC provider + blitzlog-packer-build-role exist." >&2
-            exit 1
-          fi
-          {
-            echo "ALIBABA_CLOUD_ACCESS_KEY_ID=${ALIYUN_ACCESS_KEY_ID}"
-            echo "ALIBABA_CLOUD_ACCESS_KEY_SECRET=${ALIYUN_ACCESS_KEY_SECRET}"
-            echo "ALIBABA_CLOUD_SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
-            # The Packer alicloud plugin reads the access key from
-            # ALICLOUD_ACCESS_KEY / ALICLOUD_SECRET_KEY, and the STS
-            # token from SECURITY_TOKEN (not ALICLOUD_SECURITY_TOKEN).
-            echo "ALICLOUD_ACCESS_KEY=${ALIYUN_ACCESS_KEY_ID}"
-            echo "ALICLOUD_SECRET_KEY=${ALIYUN_ACCESS_KEY_SECRET}"
-            echo "SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
-            echo "ALIBABA_CLOUD_REGION=${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}"
-            echo "ALICLOUD_REGION=${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}"
-          } >> "$GITHUB_ENV"
-
-          # The aliyun CLI does NOT read the ALIBABA_CLOUD_*
-          # environment variables for authentication — it needs a
-          # profile file, and for STS credentials that profile must be
-          # in "StsToken" mode (an "AK" profile drops the token and the
-          # API rejects the request with MissingSecurityToken). The
-          # 05-publish-ami-id.sh post-processor runs `aliyun oos
-          # CreateSecretParameter`, so without this profile the bake
-          # would publish nothing.
-          mkdir -p "$HOME/.aliyun"
-          ALIYUN_ACCESS_KEY_ID="$ALIYUN_ACCESS_KEY_ID" \
-          ALIYUN_ACCESS_KEY_SECRET="$ALIYUN_ACCESS_KEY_SECRET" \
-          ALIYUN_SECURITY_TOKEN="$ALIYUN_SECURITY_TOKEN" \
-          ALICLOUD_REGION="${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}" \
-          python3 - <<'PY'
-          import json
-          import os
-          profile = {
-              "name": "default",
-              "mode": "StsToken",
-              "access_key_id": os.environ["ALIYUN_ACCESS_KEY_ID"],
-              "access_key_secret": os.environ["ALIYUN_ACCESS_KEY_SECRET"],
-              "sts_token": os.environ["ALIYUN_SECURITY_TOKEN"],
-              "region_id": os.environ["ALICLOUD_REGION"],
-              "output_format": "json",
-              "language": "en",
-          }
-          path = os.path.expanduser("~/.aliyun/config.json")
-          with open(path, "w", encoding="utf-8") as fh:
-              json.dump({"current": "default", "profiles": [profile], "meta_path": ""}, fh)
-          os.chmod(path, 0o600)
-          PY
+          account-id: ${{ vars.ALICLOUD_ACCOUNT_ID }}
+          role-name: blitzlog-packer-build-role
+          region: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
 
       - name: Resolve Packer vars from mode
         id: packer-vars
@@ -956,43 +902,43 @@ jobs:
       # variables so the bake lands in the same network the agent
       # instances run in — the Packer builder would otherwise create
       # a throwaway VPC it cannot create without vpc:CreateVpc.
-      - name: Resolve Alicloud bake network + source image
+      - name: Resolve Alicloud bake zone + source image
         id: bake-network
         env:
           ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+          # `vars.*` is NOT an environment variable in Actions — each
+          # one the script reads has to be mapped in here, or the
+          # script sees an empty value and reports the variable as
+          # "not set" even though it is.
+          ALICLOUD_VSWITCH_ID: ${{ vars.ALICLOUD_VSWITCH_ID }}
         run: |
           set -euo pipefail
-          if [ -z "${ALICLOUD_VPC_ID:-}" ]; then
-            echo "FATAL: vars.ALICLOUD_VPC_ID is not set." >&2
-            echo "  Set it to the VPC the agent instances run in:" >&2
-            echo "    cd infra/alicloud/bootstrap && terraform output vpc_id" >&2
-            exit 1
-          fi
           if [ -z "${ALICLOUD_VSWITCH_ID:-}" ]; then
             echo "FATAL: vars.ALICLOUD_VSWITCH_ID is not set." >&2
             echo "  It must be a VSwitch in a zone where the ARM64" >&2
             echo "  instance type is offered (cn-hongkong-b / -d)." >&2
             exit 1
           fi
-          if [ -z "${ALICLOUD_EIP_ID:-}" ]; then
-            echo "FATAL: vars.ALICLOUD_EIP_ID is not set." >&2
-            echo "  The build instance is in a VPC, and the Packer" >&2
-            echo "  builder only reaches it over an elastic IP:" >&2
-            echo "    cd infra/alicloud/bootstrap && terraform output packer_eip_id" >&2
-            exit 1
-          fi
-          VSWITCH_ID="$ALICLOUD_VSWITCH_ID"
 
-          # The zone the VSwitch sits in — the builder needs both.
-          # No `--output json`: aliyun CLI 3.x's `--output` is the
-          # TABLE formatter (`--output cols=Field1,Field2`) and rejects
-          # `json`; the CLI's default output is already JSON.
-          ZONE_ID=$(aliyun ecs DescribeVSwitches \
+          # The zone the VSwitch sits in — the builder needs the ZONE,
+          # and only the zone: the build instance gets its own VPC
+          # (the plugin's "use an existing VPC" path looks the VPC up
+          # and comes up empty, so the bake lets the plugin make one
+          # and delete it with the build).
+          #
+          # The VSwitch lookup is in the VPC product, not ECS:
+          # `aliyun ecs DescribeVSwitches` is not an API the ECS
+          # product exposes — the CLI rejects it outright ("not a
+          # valid api"). No `--output json`: aliyun CLI 3.x's
+          # `--output` is the TABLE formatter (`--output
+          # cols=Field1,Field2`) and rejects `json`; the CLI's
+          # default output is already JSON.
+          ZONE_ID=$(aliyun vpc DescribeVSwitches \
             --RegionId "$ALICLOUD_REGION" \
-            --VSwitchId "$VSWITCH_ID" \
+            --VSwitchId "$ALICLOUD_VSWITCH_ID" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["VSwitches"]["VSwitch"][0]["ZoneId"])')
           if [ -z "$ZONE_ID" ]; then
-            echo "FATAL: could not resolve the zone of VSwitch $VSWITCH_ID" >&2
+            echo "FATAL: could not resolve the zone of VSwitch $ALICLOUD_VSWITCH_ID" >&2
             exit 1
           fi
 
@@ -1011,11 +957,47 @@ jobs:
             exit 1
           fi
 
-          echo "vpc_id=$ALICLOUD_VPC_ID"   >> "$GITHUB_OUTPUT"
-          echo "vswitch_id=$VSWITCH_ID"     >> "$GITHUB_OUTPUT"
           echo "zone_id=$ZONE_ID"           >> "$GITHUB_OUTPUT"
           echo "source_image_id=$SOURCE_IMAGE" >> "$GITHUB_OUTPUT"
-          echo "Bake placement: vpc=$ALICLOUD_VPC_ID vswitch=$VSWITCH_ID zone=$ZONE_ID image=$SOURCE_IMAGE eip=$ALICLOUD_EIP_ID"
+          echo "Bake placement: zone=$ZONE_ID image=$SOURCE_IMAGE (the builder makes its own VPC)"
+
+      # The build instance's public address.
+      #
+      # The `alicloud-ecs` builder only reaches a VPC instance over an
+      # elastic IP, and it cannot allocate one itself: it sends the
+      # same `internet_max_bandwidth_out` to both the RunInstances call
+      # and the AllocateEipAddress call, and the two API constraints
+      # contradict each other (AllocateEipAddress rejects a bandwidth
+      # below 1, while any non-zero bandwidth makes ECS hand the
+      # instance an ECS-managed public IP that cannot be replaced with
+      # an EIP). So the EIP comes from here.
+      #
+      # It is allocated per bake and released when the bake ends (see
+      # the release step below) rather than living in the bootstrap
+      # stack: a pay-as-you-go EIP bills an hourly public IP retention
+      # fee from the moment it exists, and Alicloud only waives that
+      # fee while the EIP is directly bound to a VPC ECS instance —
+      # which it is for the ~20 minutes the bake runs, not for the rest
+      # of the month.
+      #
+      # The name carries the run id so that a leaked EIP is
+      # identifiable — and reclaimable by the nightly cleanup workflow.
+      - name: Allocate the bake EIP
+        id: allocate-eip
+        env:
+          ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+        run: |
+          set -euo pipefail
+          EIP_JSON=$(scripts/alicloud/bake-eip.sh allocate \
+            --name "blitzlog-packer-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          echo "$EIP_JSON"
+          EIP_ID=$(printf '%s' "$EIP_JSON" \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin).get("allocation_id", ""))')
+          if [ -z "$EIP_ID" ]; then
+            echo "FATAL: the EIP allocation returned no allocation id." >&2
+            exit 1
+          fi
+          echo "eip_id=$EIP_ID" >> "$GITHUB_OUTPUT"
 
       - name: Packer init
         working-directory: infra/alicloud/packer
@@ -1023,20 +1005,29 @@ jobs:
 
       - name: Packer build (bake ECS image, publish id to OOS)
         id: packer
+        # The template is relative to the working directory, and so is
+        # the manifest: the `manifest` post-processor writes
+        # manifest.json into the CWD and the shell-local
+        # post-processor (05-publish-ami-id.sh) reads it from there.
+        working-directory: infra/alicloud/packer
         env:
           BLITZLOG_ENV: ${{ steps.packer-vars.outputs.blitzlog_env }}
           STT_BUCKET: ${{ steps.packer-vars.outputs.stt_bucket }}
           AGENT_IMAGE_TAG: ${{ steps.packer-vars.outputs.agent_image_tag }}
           ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
-          VPC_ID: ${{ steps.bake-network.outputs.vpc_id }}
-          VSWITCH_ID: ${{ steps.bake-network.outputs.vswitch_id }}
           ZONE_ID: ${{ steps.bake-network.outputs.zone_id }}
           SOURCE_IMAGE_ID: ${{ steps.bake-network.outputs.source_image_id }}
-          EIP_ID: ${{ vars.ALICLOUD_EIP_ID }}
+          EIP_ID: ${{ steps.allocate-eip.outputs.eip_id }}
           # GITHUB_TOKEN is consumed by 03-bake-images.sh to `docker login
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
-          GH_TOKEN_FOR_PACKER: ${{ secrets.GITHUB_TOKEN }}
+          # The workflow's own token by default — it is short-lived and
+          # scoped to this repo, and the workflow has `packages: write`.
+          # A repository secret overrides it when the automatic token
+          # cannot reach the package (the image lives in another repo,
+          # or the package linkage is not in place): a classic PAT with
+          # `read:packages` (and `write:packages` for the push).
+          GH_TOKEN_FOR_PACKER: ${{ secrets.PACKER_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # -force skips the "Do you want to proceed?" prompt that Packer
@@ -1047,8 +1038,6 @@ jobs:
               -var "stt_models_bucket=${STT_BUCKET}" \
               -var "github_token=${GH_TOKEN_FOR_PACKER}" \
               -var "alicloud_region=${ALICLOUD_REGION}" \
-              -var "vpc_id=${VPC_ID}" \
-              -var "vswitch_id=${VSWITCH_ID}" \
               -var "zone_id=${ZONE_ID}" \
               -var "source_image_id=${SOURCE_IMAGE_ID}" \
               -var "eip_id=${EIP_ID}" \
@@ -1070,6 +1059,31 @@ jobs:
           echo "Baked ECS image: $IMAGE_ID"
           echo "Published to /blitzlog/${BLITZLOG_ENV}/agent-ami-id-ecs-ubuntu via the Packer post-processor (05-publish-ami-id.sh)."
           echo "image_id=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+
+      # Release the EIP, whatever the bake's outcome.
+      #
+      # The Packer plugin unassociates the EIP when the build ends
+      # cleanly but never releases it — a caller-supplied EIP is not the
+      # plugin's to release — and a build that died mid-flight leaves it
+      # bound to an instance that no longer exists. The release step
+      # unbinds first, then releases.
+      #
+      # `if: always()` is the whole point: a failed bake must not leave
+      # a billable EIP behind. The nightly cleanup workflow
+      # (alicloud-bake-cleanup.yml) is the backstop for the case where
+      # the runner itself dies and this step never runs at all.
+      - name: Release the bake EIP
+        if: always()
+        env:
+          ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+          EIP_ID: ${{ steps.allocate-eip.outputs.eip_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EIP_ID:-}" ]; then
+            echo "No EIP was allocated; nothing to release."
+            exit 0
+          fi
+          scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 
   deploy:
     name: Apply terraform (${{ needs.release.outputs.mode == 'release' && 'prod' || 'dev' }})
@@ -1304,7 +1318,7 @@ jobs:
         id: aliyun-credentials
         uses: aliyun/configure-aliyun-credentials-action@v1
         with:
-          oidc-provider-arn: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:oidc-provider/great-wall-connect/blitzlog
+          oidc-provider-arn: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:oidc-provider/blitzlog
           role-to-assume: acs:ram::${{ vars.ALICLOUD_ACCOUNT_ID }}:role/blitzlog-deploy-role
           audience: sts.aliyuncs.com
 
@@ -1330,6 +1344,38 @@ jobs:
             echo "ALICLOUD_SECRET_KEY=${ALIYUN_ACCESS_KEY_SECRET}"
             echo "ALICLOUD_SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
           } >> "$GITHUB_ENV"
+
+          # The aliyun CLI does NOT read the ALIBABA_CLOUD_*
+          # environment variables for authentication — it needs a
+          # profile file, and for STS credentials that profile must be
+          # in "StsToken" mode (an "AK" profile drops the token and the
+          # API rejects the request with MissingSecurityToken). The
+          # step below reads the OOS parameters with the CLI, so
+          # without this profile every read fails and the step reports
+          # the parameter as "missing or empty" — which it is not.
+          mkdir -p "$HOME/.aliyun"
+          ALIYUN_ACCESS_KEY_ID="$ALIYUN_ACCESS_KEY_ID" \
+          ALIYUN_ACCESS_KEY_SECRET="$ALIYUN_ACCESS_KEY_SECRET" \
+          ALIYUN_SECURITY_TOKEN="$ALIYUN_SECURITY_TOKEN" \
+          ALICLOUD_REGION="${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}" \
+          python3 - <<'PY'
+          import json
+          import os
+          profile = {
+              "name": "default",
+              "mode": "StsToken",
+              "access_key_id": os.environ["ALIYUN_ACCESS_KEY_ID"],
+              "access_key_secret": os.environ["ALIYUN_ACCESS_KEY_SECRET"],
+              "sts_token": os.environ["ALIYUN_SECURITY_TOKEN"],
+              "region_id": os.environ["ALICLOUD_REGION"],
+              "output_format": "json",
+              "language": "en",
+          }
+          path = os.path.expanduser("~/.aliyun/config.json")
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump({"current": "default", "profiles": [profile], "meta_path": ""}, fh)
+          os.chmod(path, 0o600)
+          PY
 
       # Fetch per-env deploy config + secrets from SSM Parameter
       # Store. The deploy role (infra/aws/bootstrap/deploy-role.tf)
@@ -1419,6 +1465,15 @@ jobs:
             "TF_VAR_" + ($leaf | gsub("-";"_")) + "<<EOF\n" + .Value + "\nEOF"
           ' /tmp/ssm-params.json >> "$GITHUB_ENV"
 
+          # Mask the values: Actions prints every step's environment —
+          # including the values a step inherited from $GITHUB_ENV —
+          # so a secret written there lands in the log of every later
+          # step, in the clear.
+          jq -r '.Parameters[].Value' /tmp/ssm-params.json |
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::add-mask::$line"
+            done
+
       # Issue #125: the Alicloud analogue of the SSM fetch above.
       #
       # The Alicloud `SecretStore` implementation is the Aliyun OOS
@@ -1448,83 +1503,95 @@ jobs:
 
           # No leading slash: OOS parameter names are
           # `blitzlog/<env>/...` (see
-          # infra/alicloud/modules/core/locals.tf).
+          # infra/alicloud/bootstrap/secrets.tf).
           OOS_ROOT="blitzlog/${BLITZLOG_ENV}"
 
           # The `aliyun` CLI is not installed on the runner by
           # default. Install the same pinned build the baked host
           # image uses (infra/alicloud/packer/scripts-ecs-ubuntu/
           # 01-system.sh) so the two paths cannot drift.
+          # The install runs in a subshell: a `cd` here would change the
+          # step's working directory, and the repo script the step runs
+          # below is addressed by an absolute path.
           if ! command -v aliyun >/dev/null 2>&1; then
-            cd /tmp
-            curl -fsSL -o aliyun-cli.tgz \
-              https://aliyuncli.alicdn.com/aliyun-cli-linux-3.0.6-amd64.tgz
-            tar -xzf aliyun-cli.tgz
-            sudo mv aliyun /usr/local/bin/aliyun
-            sudo chmod +x /usr/local/bin/aliyun
-            rm -f aliyun-cli.tgz
+            (
+              cd /tmp
+              curl -fsSL -o aliyun-cli.tgz \
+                https://aliyuncli.alicdn.com/aliyun-cli-linux-3.5.4-amd64.tgz
+              tar -xzf aliyun-cli.tgz
+              sudo mv aliyun /usr/local/bin/aliyun
+              sudo chmod +x /usr/local/bin/aliyun
+              rm -f aliyun-cli.tgz
+            )
           fi
 
-          # The secret names the core module provisions, mapped to
-          # the TF variable each one feeds. The AWS-side list is the
-          # same set of TF variables; see the SSM step above.
-          #   github-app/id               -> github_app_id
-          #   github-app/private-key      -> github_app_private_key
-          #   github-app/installation-id  -> github_app_installation_id
-          #   github-webhook/secret       -> github_webhook_secret
-          #   opencode/api-key            -> opencode_api_key
-          #   stt/api-key                 -> stt_api_key
-          #   stt/model                   -> stt_model
-          #   stt/language                -> stt_language
-          #   stt/models-bucket           -> stt_models_bucket_name
-          declare -a OOS_PARAMS=(
-            "github-app/id"
-            "github-app/private-key"
-            "github-app/installation-id"
-            "github-webhook/secret"
-            "opencode/api-key"
-            "stt/api-key"
-            "stt/model"
-            "stt/language"
-            "stt/models-bucket"
+          # The deploy-time parameters, created by the bootstrap stack
+          # (infra/alicloud/bootstrap/secrets.tf). The leaf names map
+          # 1:1 onto the per-env stacks' TF variables — hyphens
+          # become underscores — so no mapping table is needed here.
+          declare -a OOS_LEAVES=(
+            "github-app-id"
+            "github-app-private-key"
+            "github-app-installation-id"
+            "github-webhook-secret"
+            "opencode-api-key"
+            "stt-api-url"
+            "stt-api-key"
+            "stt-model"
+            "stt-language"
+            "stt-models-bucket-name"
           )
 
-          for secret in "${OOS_PARAMS[@]}"; do
-            name="${OOS_ROOT}/${secret}"
-            value=$(aliyun oos GetSecretParameter \
+          for leaf in "${OOS_LEAVES[@]}"; do
+            name="${OOS_ROOT}/${leaf}"
+            # The CLI answers an API error with a JSON document on
+            # stdout and a ZERO exit code, so its output cannot be
+            # trusted to be a successful response — a caller that
+            # only looks for `Parameter.Value` reads "the parameter
+            # is missing" when the truth is "you may not read it".
+            # scripts/oos_read_parameter.py parses the response, says
+            # what failed, and logs the CMK the parameter is
+            # encrypted with (the only place it is visible).
+            if ! value=$(aliyun oos GetSecretParameter \
               --Name "$name" \
               --WithDecryption true \
-              --region "$ALICLOUD_REGION" 2>/dev/null \
-              | python3 -c 'import sys,json; print(json.load(sys.stdin)["Parameter"]["Value"], end="")' 2>/dev/null || true)
-            if [ -z "$value" ]; then
-              echo "FATAL: the OOS parameter ${name} is missing or empty." >&2
-              echo "  Run 'cd infra/alicloud/dev && terraform apply' first to" >&2
-              echo "  create the parameter, then set its real value with:" >&2
+              --region "$ALICLOUD_REGION" \
+              | python3 "$GITHUB_WORKSPACE/scripts/oos_read_parameter.py"); then
+              echo "FATAL: the OOS parameter ${name} could not be read." >&2
+              echo "  The error above is OOS's own. A permission" >&2
+              echo "  failure (Kms.SecretFailed) means this role" >&2
+              echo "  cannot read the parameter — not that it is" >&2
+              echo "  missing." >&2
+              exit 1
+            fi
+            if [ "$value" = "unset" ]; then
+              echo "FATAL: the OOS parameter ${name} still holds the placeholder." >&2
+              echo "  The bootstrap stack creates the deploy-time" >&2
+              echo "  parameters; the real value goes in afterwards:" >&2
               echo "    aliyun oos UpdateSecretParameter --Name ${name} --Value <real> --region $ALICLOUD_REGION" >&2
               exit 1
             fi
-            # The leaf name maps to the TF variable: the last
-            # path segment with hyphens replaced by underscores,
-            # EXCEPT for the two whose TF variable name differs from
-            # the leaf (`github-app/id` -> github_app_id,
-            # `github-app/private-key` -> github_app_private_key,
-            # `github-app/installation-id` -> github_app_installation_id,
-            # `github-webhook/secret` -> github_webhook_secret,
-            # `opencode/api-key` -> opencode_api_key,
-            # `stt/api-key` -> stt_api_key,
-            # `stt/models-bucket` -> stt_models_bucket_name).
-            case "$secret" in
-              github-app/id)              var=github_app_id ;;
-              github-app/private-key)     var=github_app_private_key ;;
-              github-app/installation-id) var=github_app_installation_id ;;
-              github-webhook/secret)      var=github_webhook_secret ;;
-              opencode/api-key)           var=opencode_api_key ;;
-              stt/api-key)                var=stt_api_key ;;
-              stt/model)                  var=stt_model ;;
-              stt/language)               var=stt_language ;;
-              stt/models-bucket)          var=stt_models_bucket_name ;;
-              *) echo "FATAL: unhandled OOS parameter ${secret}" >&2; exit 1 ;;
-            esac
+            if [ -z "$value" ]; then
+              echo "FATAL: the OOS parameter ${name} is missing or empty." >&2
+              echo "  The deploy-time parameters are created by the" >&2
+              echo "  bootstrap stack:" >&2
+              echo "    cd infra/alicloud/bootstrap && terraform apply" >&2
+              echo "  then set the real value with:" >&2
+              echo "    aliyun oos UpdateSecretParameter --Name ${name} --Value <real> --region $ALICLOUD_REGION" >&2
+              echo "  or copy the whole set across with:" >&2
+              echo "    scripts/sync_oos_parameters.sh --to-deploy ${BLITZLOG_ENV}" >&2
+              exit 1
+            fi
+            # The leaf name IS the TF variable name, with hyphens
+            # replaced by underscores.
+            var="${leaf//-/_}"
+            # Mask the value: Actions prints every step's
+            # environment — including the values a step inherited from
+            # $GITHUB_ENV — so a secret written there lands in the
+            # log of every later step, in the clear.
+            while IFS= read -r line; do
+              [ -n "$line" ] && echo "::add-mask::$line"
+            done <<< "$value"
             # Heredoc form so multi-line PEM private keys survive.
             {
               echo "TF_VAR_${var}<<EOF"
@@ -1532,6 +1599,27 @@ jobs:
               echo "EOF"
             } >> "$GITHUB_ENV"
           done
+
+          # The CMK that encrypts the OOS parameters is owned by the
+          # bootstrap stack, which publishes its id as a PLAIN OOS
+          # parameter. Reading it here (rather than hard-coding the
+          # id) is what keeps the grant honest: a key that is
+          # recreated would otherwise leave every reader pointing at
+          # a key that no longer exists.
+          if ! kms_key_id=$(aliyun oos GetParameter \
+            --Name "blitzlog/shared/kms-key-id" \
+            --region "$ALICLOUD_REGION" \
+            | python3 "$GITHUB_WORKSPACE/scripts/oos_read_parameter.py"); then
+            echo "FATAL: the OOS parameter blitzlog/shared/kms-key-id could not be read." >&2
+            exit 1
+          fi
+          if [ -z "$kms_key_id" ]; then
+            echo "FATAL: blitzlog/shared/kms-key-id is empty." >&2
+            echo "  Run 'cd infra/alicloud/bootstrap && terraform apply' first —" >&2
+            echo "  the bootstrap stack owns the CMK and publishes its id." >&2
+            exit 1
+          fi
+          echo "TF_VAR_kms_key_id=${kms_key_id}" >> "$GITHUB_ENV"
 
           # The OSS bucket names are not secrets — they are plain
           # TF variables the operator configures. They come from the
@@ -1596,6 +1684,37 @@ jobs:
       # resolve to `env:/blitzlog/dev.tfstate` — an object that does
       # not exist. `prefix=` (empty) pins the object path to the key
       # itself, which is the same layout the S3 backend uses.
+      - name: Apply the bootstrap stack
+        if: env.BLITZLOG_PROVIDER == 'alicloud'
+        working-directory: infra/alicloud/bootstrap
+        env:
+          ALICLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+          TF_BACKEND_BUCKET_OSS: ${{ vars.TF_BACKEND_BUCKET_OSS || 'gwc-infra-tf-state' }}
+        run: |
+          set -euo pipefail
+          # The bootstrap stack owns the CI's OWN RAM policies — so the
+          # CI applies it. Without that, every change to the grants
+          # the CI needs is a round-trip through the operator: the CI
+          # would fail on a permission that only the stack granting it
+          # can fix, and only the operator could apply that stack.
+          #
+          # The stack holds the shared VPC, the shared buckets and
+          # the CMK; an apply does not change them (the plan is empty
+          # for them), so this is the policies and the key's own
+          # metadata.
+          terraform init -input=false \
+            -backend-config="bucket=${TF_BACKEND_BUCKET_OSS}" \
+            -backend-config="key=blitzlog/bootstrap.tfstate" \
+            -backend-config="region=${ALICLOUD_REGION}"
+          # -refresh=false: the bootstrap stack's resources (the
+          # shared VPC, the buckets, the key) are not what the CI
+          # changes, and refreshing them would need a read verb for
+          # every tag API they carry. The plan is built on the state,
+          # which the operator's apply keeps current.
+          terraform plan -no-color -input=false -refresh=false -out=tfplan 2>&1 | tee plan.log
+          "$GITHUB_WORKSPACE/scripts/guard_kms_key_destruction.sh" tfplan
+          terraform apply -no-color -input=false tfplan
+
       - name: terraform init
         working-directory: infra/${{ env.BLITZLOG_PROVIDER }}/${{ env.BLITZLOG_ENV }}
         env:
@@ -1660,7 +1779,14 @@ jobs:
           # supplied every variable. (A local `terraform.tfvars` is
           # auto-loaded by Terraform from the stack directory, so no
           # -var-file flag is needed on either path.)
-          terraform plan -no-color -input=false -out=tfplan
+          terraform plan -no-color -input=false -out=tfplan 2>&1 | tee plan.log
+
+      - name: Fail if the plan would destroy a KMS key
+        if: env.BLITZLOG_PROVIDER == 'alicloud'
+        working-directory: infra/${{ env.BLITZLOG_PROVIDER }}/${{ env.BLITZLOG_ENV }}
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/scripts/guard_kms_key_destruction.sh" tfplan
 
       - name: Upload plan artifact
         uses: actions/upload-artifact@v7

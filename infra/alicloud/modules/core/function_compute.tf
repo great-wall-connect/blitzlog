@@ -46,6 +46,13 @@ data "archive_file" "function_zip" {
 
 resource "null_resource" "lambda_build" {
   triggers = {
+    # The build RECIPE is part of the resource's identity. Changing
+    # how the bundle is built — a new Python version, a different
+    # target platform, a different dependency set — must rebuild it:
+    # otherwise the next apply keeps shipping the bundle the OLD
+    # recipe produced, and a fix to the recipe lands in the source
+    # without ever reaching the function.
+    build_recipe = filemd5("${path.module}/function_compute.tf")
     # Package entrypoint + modules
     handler_py        = filemd5("${path.module}/../../../../lambda/handler.py")
     init_py           = filemd5("${path.module}/../../../../lambda/__init__.py")
@@ -74,6 +81,12 @@ resource "null_resource" "lambda_build" {
     # this zip without contaminating the AWS Lambda bundle (see
     # infra/aws/modules/core/variables.tf:lambda_requirements).
     requirements = filemd5("${path.module}/../../../../lambda/${var.lambda_requirements}")
+
+    # The whisper shim is copied INTO the bundle by the local-exec
+    # below (`lambda/_env.py::_load_shim_source()` reads it out of
+    # the zip), so it has to be a trigger: without it a change to
+    # the shim would not rebuild the bundle and would never ship.
+    whisper_shim_py = filemd5("${path.module}/../../../../packages/whisper-stt-shim/server.py")
   }
 
   provisioner "local-exec" {
@@ -84,17 +97,6 @@ resource "null_resource" "lambda_build" {
       # (e.g., cryptography's `_cffi_backend.cpython-312-*.so`) link against
       # the wrong Python ABI and fail to import at function runtime.
       #
-      # Python-resolution ladder: the project pins python = "3.12" in
-      # mise.toml, so the canonical interpreter is whatever mise
-      # installed at ~/.local/share/mise/installs/python/3.12.*. Prefer
-      # it over `command -v python3.12` because PATH is fragile — a bare
-      # `uv python install 3.12` (which produces a python without
-      # `ensurepip._bundled` AND whose venvs resolve their stdlib to
-      # `/install`) will shadow the mise interpreter and break the
-      # build. Order:
-      #   1. mise-managed python 3.12 (project canonical pin).
-      #   2. system python3.12 (apt install python3.12 — last resort).
-      #   3. fail loudly.
       PYTHON_BIN=""
       if [ -d "$HOME/.local/share/mise/installs/python" ]; then
         PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
@@ -118,16 +120,70 @@ resource "null_resource" "lambda_build" {
       mkdir -p ${path.module}/build/lambda/packages/whisper-stt-shim
       cp ${path.module}/../../../../packages/whisper-stt-shim/server.py \
          ${path.module}/build/lambda/packages/whisper-stt-shim/
-      # `--without-pip` skips ensurepip (which fails on bare pythons
-      # that don't ship the bundled wheel — the Debian/Ubuntu
-      # python3.12 packages do not), then get-pip.py bootstraps pip
-      # from PyPI regardless of the interpreter's ensurepip state.
-      # Mirrors the AWS-side local-exec in
-      # infra/aws/modules/core/lambda.tf.
-      "$PYTHON_BIN" -m venv --without-pip ${path.module}/.build-venv
-      curl -sS https://bootstrap.pypa.io/get-pip.py | ${path.module}/.build-venv/bin/python3
-      ${path.module}/.build-venv/bin/pip install --no-cache-dir -r ${path.module}/../../../../lambda/${var.lambda_requirements} -t ${path.module}/build/
-      rm -rf ${path.module}/.build-venv
+      # THE WHEELS MUST MATCH THE RUNTIME, NOT THE HOST. The function
+      # runs on linux/x86_64 (the Lambda default architecture), and
+      # `pip install` picks the wheel for the PLATFORM IT RUNS ON — so a
+      # bundle built on a macOS laptop carries macOS wheels, and the
+      # Linux runtime then dies at import with
+      #
+      #   ImportError: /code/cryptography/hazmat/bindings/_rust.abi3.so:
+      #   invalid ELF header
+      #
+      # (the wheel is a Mach-O dylib). The requirement file's hash list
+      # covers every platform's wheel, so the install SUCCEEDS and the
+      # breakage only shows up as a function that 502s on every request.
+      #
+      # On Linux — every CI deploy — the host IS the target platform and
+      # the plain install below is right. Anywhere else the wheels are
+      # built in a container, so they are Linux ones whatever the host is.
+      if [ "$(uname -s)" != "Linux" ]; then
+        echo "Building the bundle's wheels for linux/amd64 in a container (host: $(uname -s)/$(uname -m))"
+        command -v docker >/dev/null 2>&1 || {
+          echo "FATAL: docker is required to build the bundle on a non-Linux host — the function runs on linux/x86_64, and a host-native build would package macOS wheels. Install Docker, or apply from a Linux machine / from CI." >&2
+          exit 1
+        }
+        # `--user` keeps the output owned by the operator: the next apply
+        # has to be able to delete it.
+        docker run --rm \
+          --platform linux/amd64 \
+          --user "$(id -u):$(id -g)" \
+          -e HOME=/tmp \
+          -v ${path.module}/../../../../lambda:/src:ro \
+          -v ${path.module}/build:/out \
+          python:3.12-slim \
+          pip install --no-cache-dir -r /src/${var.lambda_requirements} -t /out
+        rm -rf ${path.module}/.build-venv
+      else
+        # Python-resolution ladder: the project pins python = "3.12" in
+        # mise.toml, so the canonical interpreter is whatever mise
+        # installed at ~/.local/share/mise/installs/python/3.12.*. Prefer
+        # it over `command -v python3.12` because PATH is fragile — a bare
+        # `uv python install 3.12` (which produces a python without
+        # `ensurepip._bundled` AND whose venvs resolve their stdlib to
+        # `/install`) will shadow the mise interpreter and break the
+        # `python -m venv`. Order:
+        #   1. mise-managed python 3.12 (project canonical pin).
+        #   2. system python3.12 (apt install python3.12 — last resort).
+        #   3. fail loudly.
+        PYTHON_BIN=""
+        if [ -d "$HOME/.local/share/mise/installs/python" ]; then
+          PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
+        fi
+        if [ -z "$PYTHON_BIN" ]; then
+          PYTHON_BIN="$(command -v python3.12 || true)"
+        fi
+        if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+          echo "FATAL: Python 3.12 not found. Install via 'mise install' or 'apt install python3.12'." >&2
+          exit 1
+        fi
+        # `--without-pip` skips ensurepip (which fails on bare pythons
+        # that don't ship the bundled wheel), then get-pip.py bootstraps pip
+        # from PyPI regardless of the interpreter's ensurepip state.
+        "$PYTHON_BIN" -m venv --without-pip ${path.module}/.build-venv
+        curl -sS https://bootstrap.pypa.io/get-pip.py | ${path.module}/.build-venv/bin/python3
+        ${path.module}/.build-venv/bin/pip install --no-cache-dir -r ${path.module}/../../../../lambda/${var.lambda_requirements} -t ${path.module}/build/
+        rm -rf ${path.module}/.build-venv
+      fi
     EOT
   }
 }
@@ -200,7 +256,13 @@ resource "alicloud_fcv3_function" "handler" {
     RAM_INSTANCE_PROFILE_NAME = alicloud_ram_role.ecs_agent_role.role_name
     OPENCODE_MODEL            = var.opencode_model
     OPENCODE_AGENT_MAX_STEPS  = tostring(var.opencode_agent_max_steps)
-    OSS_LOGS_BUCKET           = local.agent_logs_bucket_name_resolved
+    # The host-side deadlines. The watchdog enforces them on the
+    # instance, so they survive an opencode process that died (issue
+    # #143). The run-length default is the value the pre-Docker AWS
+    # flow used (a `timeout 7200` around the agent command).
+    BLITZLOG_MAX_RUN_SECONDS = tostring(var.agent_max_run_seconds)
+    BLITZLOG_IDLE_SECONDS    = tostring(var.agent_idle_seconds)
+    OSS_LOGS_BUCKET          = local.agent_logs_bucket_name_resolved
     # JSON-encoded so a single env var can carry the ordered list; the
     # function parses it once at cold start (see lambda/ec2.py).
     SPOT_INSTANCE_TYPES_JSON = jsonencode(var.spot_instance_types)
@@ -225,7 +287,7 @@ resource "alicloud_fcv3_function" "handler" {
     # one parameter itself — the per-issue ephemeral GitHub token —
     # so it needs the key id at runtime (lambda/_env.py's
     # `_aliyun_kms_key_id()`).
-    ALIYUN_KMS_KEY_ID = alicloud_kms_key.secrets.id
+    ALIYUN_KMS_KEY_ID = var.kms_key_id
   }
 
   depends_on = [

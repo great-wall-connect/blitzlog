@@ -312,6 +312,312 @@ class TestAlicloudWatchdogUsesOssNotS3(unittest.TestCase):
         )
 
 
+class TestAlicloudWatchdogReleasesTheInstance(unittest.TestCase):
+    """The instance must actually go away when the run ends.
+
+    Two things have to line up for that, and both were wrong.
+
+    `DeleteInstances` releases an instance only when it is already
+    Stopped. The default (`Force=false`) is a no-op for a Running
+    instance — and the instance IS Running: the watchdog is releasing
+    the box it is running on. The repo's own bake-cleanup sweep passes
+    `--Force true` (scripts/alicloud/sweep-bake-resources.sh) and so
+    does the provider (lambda/provider/alicloud.py — `force=True`), so
+    the watchdog was the one caller that did not release anything.
+
+    And the failure has to be VISIBLE. The call was wrapped in
+    `2>/dev/null || true`, so a denied release looked exactly like a
+    successful one: the run ended, the artifacts uploaded, the bot
+    lock was released, and the instance sat there billing with nothing
+    in the log to say why.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+
+    def _terminate_command(self):
+        """The `aliyun ecs DeleteInstances` invocation, with the shell
+        line continuations joined into one logical command.
+
+        Read from the comment-stripped source: the watchdog's header
+        documents the AWS→Alicloud substitution in prose, and that
+        prose names the very command this test is looking for.
+        """
+        lines = []
+        buffer = ""
+        for raw in self.watchdog_code.splitlines():
+            stripped = raw.strip()
+            buffer = f"{buffer} {stripped}".strip() if buffer else stripped
+            if buffer.endswith("\\"):
+                buffer = buffer[:-1].rstrip()
+                continue
+            lines.append(buffer)
+            buffer = ""
+        for line in lines:
+            if "aliyun ecs DeleteInstances" in line:
+                return line
+        self.fail(
+            "the watchdog no longer releases the instance with `aliyun ecs "
+            "DeleteInstances` — update this test"
+        )
+
+    def test_terminate_forces_the_release(self):
+        self.assertIn(
+            "--Force true",
+            self._terminate_command(),
+            "DeleteInstances releases an instance only when it is already "
+            "Stopped; without --Force true the call is a no-op for the "
+            "Running instance the watchdog is running on",
+        )
+
+    def test_terminate_passes_the_instance_id_as_a_repeated_parameter(self):
+        """`--InstanceId.1`, NOT `--InstanceId`.
+
+        The API takes the instance ids as a REPEATED parameter, and the
+        aliyun CLI only sends the indexed form — with the bare name the
+        request goes out without the parameter and the API answers
+        "MissingParameter: The input parameter \"InstanceId\" that is
+        mandatory for processing this request is not supplied".
+        """
+        self.assertIn(
+            "--InstanceId.1",
+            self._terminate_command(),
+            "the instance id must be passed as the indexed parameter "
+            "--InstanceId.1 — the API takes it as a repeated parameter "
+            "and the CLI drops the unindexed form",
+        )
+        self.assertNotIn(
+            "--InstanceId ",
+            self._terminate_command(),
+            "the unindexed --InstanceId is silently dropped by the CLI",
+        )
+
+    def test_terminate_failure_is_not_swallowed(self):
+        self.assertNotIn(
+            "2>/dev/null",
+            self._terminate_command(),
+            "the release failure must reach the bootstrap log — a silent "
+            "`2>/dev/null || true` made a denied release look like a "
+            "successful one",
+        )
+
+    def test_terminate_failure_is_logged(self):
+        self.assertRegex(
+            self.watchdog_code,
+            r"ERROR: failed to release ECS instance",
+            "a failed release must be logged, and the operator needs the "
+            "exact command to run by hand",
+        )
+
+
+class TestAlicloudWatchdogDeletesTheRunToken(unittest.TestCase):
+    """The per-run installation token must not outlive the run.
+
+    The watchdog deletes it from the OOS Parameter Store at teardown.
+    The parameter holds a LIVE GitHub App installation token, so a
+    denied delete leaves a credential sitting in the store that nobody
+    ever rotates — and the failure was invisible, because the call was
+    wrapped in `2>/dev/null || true`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+        cls.ram = _read(os.path.join(REPO_ROOT, "infra/alicloud/modules/core/ram.tf"))
+
+    def test_the_agent_role_may_delete_the_token(self):
+        """The ECS agent role needs `oos:DeleteSecretParameter` — the
+        delete runs ON THE INSTANCE, with the instance RAM role. The
+        AWS-side analogue is the `ssm:DeleteParameter` grant on the EC2
+        agent role."""
+        self.assertIn(
+            '"oos:DeleteSecretParameter"',
+            self.ram,
+            "the ECS agent role must be granted oos:DeleteSecretParameter — "
+            "the watchdog deletes the per-run installation token from the "
+            "instance, with that role's credentials",
+        )
+
+    def test_the_delete_failure_is_logged(self):
+        self.assertRegex(
+            self.watchdog_code,
+            r"ERROR: failed to delete the OOS token parameter",
+            "a denied delete leaves a live credential in the store — the "
+            "failure must be reported, not swallowed",
+        )
+        self.assertNotIn(
+            '--region "$REGION" 2>/dev/null || true',
+            self.watchdog_code,
+            "the token delete must not be wrapped in a silent `|| true` — "
+            "it holds a live credential",
+        )
+
+    def test_the_teardown_outcome_is_uploaded(self):
+        """The host log must be uploaded AGAIN after the teardown steps.
+
+        The first upload runs before the token delete and the instance
+        release, so a failure in either left no record anywhere: the only
+        copy was on the instance, which the release then destroyed. That
+        is how a denied token delete stayed invisible for several runs.
+        """
+        self.assertIn(
+            "backend-bootstrap-teardown.log",
+            self.watchdog_code,
+            "the watchdog must re-upload its log after the teardown steps, "
+            "under a distinct key — otherwise the delete/release outcome "
+            "dies with the instance",
+        )
+        delete_at = self.watchdog_code.index("DeleteSecretParameter")
+        upload_at = self.watchdog_code.index("backend-bootstrap-teardown.log")
+        release_at = self.watchdog_code.index("DeleteInstances")
+        self.assertLess(
+            delete_at,
+            upload_at,
+            "the teardown log must be uploaded AFTER the token delete, or it "
+            "cannot record whether the delete worked",
+        )
+        self.assertLess(
+            upload_at,
+            release_at,
+            "the teardown log must be uploaded BEFORE the instance is "
+            "released, or the upload never happens",
+        )
+
+
+class TestAlicloudWatchdogEnforcesHostDeadlines(unittest.TestCase):
+    """The instance must not be able to outlive its budget.
+
+    The container-side idle watchdog is an opencode plugin, so it lives
+    and dies with the opencode process: when opencode is OOM-killed
+    (issue #143) the plugin dies with it, the entrypoint's `wait` blocks
+    on the telegram bot, `docker run` never returns, and nothing is
+    left to stop the run. The deadlines therefore live on the HOST.
+
+    The run-length default is the value the pre-Docker AWS flow used — a
+    `timeout 7200` around the agent command — so a run cannot outlive
+    its budget on this path either. The AWS side has no equivalent yet;
+    that is issue #200, and this test deliberately does not pin the
+    absence.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.watchdog = _read(ALICLOUD_WATCHDOG)
+        cls.watchdog_code = _strip_comments(cls.watchdog)
+
+    def test_the_run_length_cap_defaults_to_two_hours(self):
+        self.assertIn(
+            'MAX_RUN_SECONDS="${BLITZLOG_MAX_RUN_SECONDS:-7200}"',
+            self.watchdog_code,
+            "the run-length cap must default to 7200 s — the value the "
+            "pre-Docker AWS flow used (`timeout 7200`)",
+        )
+
+    def test_the_idle_cap_has_a_default(self):
+        self.assertIn(
+            'IDLE_SECONDS="${BLITZLOG_IDLE_SECONDS:-3600}"',
+            self.watchdog_code,
+            "the idle cap must have a default — an unset variable would "
+            "abort the watchdog under `set -u`",
+        )
+
+    def test_the_idle_cap_reads_the_activity_heartbeat(self):
+        self.assertIn(
+            "/workspace/.activity",
+            self.watchdog_code,
+            "the idle cap must read the heartbeat the opencode plugin "
+            "writes while the agent is working",
+        )
+
+    def test_a_stale_heartbeat_cannot_be_mistaken_for_a_fresh_one(self):
+        """The heartbeat carries epoch milliseconds, so the deadline does
+        not depend on the mtime surviving the bind mount — and a
+        leftover file from an earlier run cannot make the deadline look
+        expired the moment the container starts."""
+        self.assertIn(
+            "rm -f /workspace/.activity",
+            self.watchdog_code,
+            "a leftover heartbeat from an earlier run must be cleared "
+            "before the container starts",
+        )
+
+    def test_an_unreadable_heartbeat_does_not_fire_the_deadline(self):
+        """The plugin writes the heartbeat atomically, but the host must
+        not depend on that: a heartbeat it cannot read is not evidence
+        that the agent has been silent since the beginning of time. It
+        keeps the last value it read and moves on."""
+        self.assertIn(
+            "last_active=",
+            self.watchdog_code,
+            "the deadline watcher must remember the last heartbeat it " "read",
+        )
+        self.assertIn(
+            "''|*[!0-9]*)",
+            self.watchdog_code,
+            "an empty or non-numeric heartbeat must be ignored, not read "
+            "as activity that never happened",
+        )
+
+    def test_each_deadline_names_its_reason(self):
+        for reason in ("run_length_cap", "idle_timeout"):
+            self.assertIn(
+                f'"{reason}"',
+                self.watchdog_code,
+                f"{reason} must reach the run's metadata.json so the "
+                "operator can tell which deadline fired",
+            )
+
+    def test_the_deadline_archives_the_session_before_the_sigterm(self):
+        """The graceful path runs assisted-shutdown.sh INSIDE the
+        container — it is what exports the session, writes metadata.json
+        and notifies the user on Telegram. A bare `docker kill` would
+        lose the archive."""
+        exec_at = self.watchdog_code.index("assisted-shutdown.sh")
+        kill_at = self.watchdog_code.index("docker kill --signal TERM blitzlog-agent")
+        self.assertLess(
+            exec_at,
+            kill_at,
+            "the session must be archived BEFORE the container is "
+            "stopped — otherwise a deadline-triggered shutdown loses it",
+        )
+
+    def test_a_container_that_ignores_sigterm_is_escalated(self):
+        self.assertIn(
+            "--signal KILL",
+            self.watchdog_code,
+            "a container that ignores SIGTERM would keep `docker run` "
+            "blocked and the instance billing — the exact failure the "
+            "deadline exists to prevent",
+        )
+
+    def test_the_deadline_watcher_is_stopped_with_the_container(self):
+        self.assertIn(
+            'kill "$DEADLINE_PID"',
+            self.watchdog_code,
+            "the deadline watcher must be killed when the container "
+            "exits — otherwise it fires against a container that is gone",
+        )
+
+    def test_the_plugin_owns_no_deadline(self):
+        """The host owns the deadline, so the plugin's own shutdown timer
+        is switched off. Two timers racing would send the user two
+        Telegram notices for one shutdown."""
+        self.assertIn(
+            '-e "BLITZLOG_IDLE_SHUTDOWN_MINUTES=0"',
+            self.watchdog_code,
+            "the container must be told that the HOST owns the deadline",
+        )
+        self.assertIn(
+            '-e "BLITZLOG_IDLE_DEADLINE_MINUTES=$((IDLE_SECONDS / 60))"',
+            self.watchdog_code,
+            "the plugin needs the host's deadline so its idle ping can "
+            "say how long is actually left",
+        )
+
+
 class TestAlicloudMetadataBlockIsFailClosed(unittest.TestCase):
     """Issue #175: the container must not be able to reach the
     instance metadata service and assume the instance role.
@@ -573,6 +879,25 @@ class TestAlicloudBakeAndPublishScripts(unittest.TestCase):
             "the OOS parameter name must not carry a leading slash",
         )
 
+    def test_publish_encrypts_with_the_shared_cmk(self):
+        """The published image id must sit under the account's CMK.
+
+        Without a key it lands on OOS's default service key, and the
+        readers would need a grant on that key instead of the CMK
+        they already have — a grant that only exists for the keys the
+        deployment knows about.
+        """
+        self.assertIn(
+            "blitzlog/shared/kms-key-id",
+            self.publish,
+            "the publish script must read the CMK id the bootstrap " "stack publishes",
+        )
+        self.assertIn(
+            '--KeyId "$KMS_KEY_ID"',
+            self.publish,
+            "the published parameter must be encrypted with the shared " "CMK",
+        )
+
     def test_publish_does_not_write_to_ssm(self):
         self.assertNotIn(
             "aws ssm put-parameter",
@@ -647,7 +972,8 @@ class TestAlicloudTemplateMatchesTheBuilderSchema(unittest.TestCase):
         bandwidth below 1 (`IllegalParam.Bandwidth`), while a
         non-zero bandwidth makes ECS hand the instance an ECS-managed
         public IP that cannot be replaced by an EIP. So the EIP comes
-        in from outside."""
+        in from outside — the bake job allocates one per build and
+        releases it when the build ends."""
         self.assertIn(
             "eip_id",
             self.template,
@@ -742,10 +1068,10 @@ class TestAlicloudSystemInstallIsArchAware(unittest.TestCase):
     "exec format error" — and the bake's own steps fail that way,
     so the bake never completes.
 
-    Aliyun publishes no versioned arm64 aliyun CLI tarball (only the
-    floating `latest-arm64`), and the ossutil 2.x binaries are
-    published as per-arch zips whose version is read from an
-    upstream version file.
+    The ossutil 2.x binaries are published as per-arch zips whose
+    version is read from an upstream version file; the aliyun CLI
+    tarballs are published per arch too, and both are pinned so the
+    two paths cannot drift.
     """
 
     @classmethod
@@ -759,12 +1085,12 @@ class TestAlicloudSystemInstallIsArchAware(unittest.TestCase):
             "the aliyun CLI install must select the tarball by " "architecture",
         )
         self.assertIn(
-            "aliyun-cli-linux-latest-arm64.tgz",
+            "aliyun-cli-linux-3.5.4-arm64.tgz",
             self.system,
             "the arm64 aliyun CLI tarball must be selected on arm64 hosts",
         )
         self.assertIn(
-            "aliyun-cli-linux-3.0.6-amd64.tgz",
+            "aliyun-cli-linux-3.5.4-amd64.tgz",
             self.system,
             "the amd64 aliyun CLI tarball must be selected on x86 hosts",
         )
@@ -979,6 +1305,126 @@ class TestAlicloudImageIdContractIsConsistent(unittest.TestCase):
         )
         self.assertIn("agent-ami-id-docker-ubuntu", aws_provider)
         self.assertIn("agent-ami-id-ecs-ubuntu", alicloud_provider)
+
+
+class TestThePublishScriptSurvivesAMissingParameter(unittest.TestCase):
+    """The FIRST bake for an environment must be able to publish.
+
+    `05-publish-ami-id.sh` asks "does this parameter already exist, and
+    under which key?" before it creates one. For an environment whose
+    parameter does not exist yet, `aliyun` answers on stderr and exits
+    non-zero — and under `set -o pipefail` + `set -e` that aborted the
+    whole post-processor. Packer then reported
+
+        Post-processor failed: Script exited with non-zero exit status: 2
+        Builds finished but no artifacts were created
+
+    after the image had been built successfully: the bake paid for the
+    instance and threw the image away. Dev never hit it because its
+    parameter already existed; prod's first bake did.
+
+    These tests run the REAL script against a fake `aliyun` on PATH —
+    the CLI is the only thing that talks to Alicloud.
+    """
+
+    FAKE_ALIYUN = """#!/bin/bash
+# Args: oos <Verb> [--Name X] ...
+verb="${2:-}"
+case "$verb" in
+    GetParameter)
+        # blitzlog/shared/kms-key-id — the account CMK.
+        echo '{"Parameter":{"Value":"fake-key-id"}}'
+        ;;
+    GetSecretParameter)
+        # The image-id parameter does not exist yet: the real CLI
+        # writes the error to stderr and exits non-zero.
+        if [ "${FAKE_PARAM_EXISTS:-0}" = "1" ]; then
+            echo '{"Parameter":{"KeyId":"fake-key-id","Value":"m-old"}}'
+            exit 0
+        fi
+        echo 'the specified parameter does not exist' >&2
+        exit 1
+        ;;
+    CreateSecretParameter)
+        echo '{"Parameter":{"Name":"created"}}'
+        ;;
+    UpdateSecretParameter)
+        echo '{"Parameter":{"Name":"updated"}}'
+        ;;
+    DeleteSecretParameter)
+        echo '{}'
+        ;;
+    *)
+        echo '{}'
+        ;;
+esac
+"""
+
+    def _run(self, param_exists: bool):
+        import json
+        import shutil
+        import stat
+        import subprocess
+        import tempfile
+
+        tmp = tempfile.mkdtemp(prefix="blitzlog-publish-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        manifest = os.path.join(tmp, "manifest.json")
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump({"builds": [{"artifact_id": "cn-hongkong:m-fake-image"}]}, fh)
+
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        fake = os.path.join(bindir, "aliyun")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(self.FAKE_ALIYUN)
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
+        env["BLITZLOG_ENV"] = "prod"
+        env["ALICLOUD_REGION"] = "cn-hongkong"
+        env["PACKER_MANIFEST"] = manifest
+        env["FAKE_PARAM_EXISTS"] = "1" if param_exists else "0"
+
+        return subprocess.run(
+            ["bash", ALICLOUD_05_PUBLISH],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
+    @unittest.skipUnless(
+        __import__("shutil").which("jq"),
+        "the publish script reads the manifest with jq",
+    )
+    def test_publishes_when_the_parameter_does_not_exist_yet(self):
+        result = self._run(param_exists=False)
+        self.assertEqual(
+            result.returncode,
+            0,
+            "the first bake for an environment must publish — a missing "
+            "parameter makes `aliyun` exit non-zero, and under pipefail + "
+            f"set -e that must not abort the post-processor. "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
+        self.assertIn("Published m-fake-image", result.stdout)
+
+    @unittest.skipUnless(
+        __import__("shutil").which("jq"),
+        "the publish script reads the manifest with jq",
+    )
+    def test_publishes_when_the_parameter_already_exists(self):
+        result = self._run(param_exists=True)
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout={result.stdout!r} stderr={result.stderr!r}",
+        )
+        self.assertIn("Published m-fake-image", result.stdout)
 
 
 if __name__ == "__main__":
