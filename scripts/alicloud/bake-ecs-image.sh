@@ -397,11 +397,15 @@ packer build -force \
 # script — including the one where packer just failed.
 
 say "Published image id"
-aliyun oos GetParameter \
+# GetSecretParameter, not GetParameter: the image id is published as
+# an ENCRYPTED parameter (the account's CMK), and GetParameter only
+# sees the plain kind — it answers "does not exist" for a Secret.
+aliyun oos GetSecretParameter \
     --Name "blitzlog/${ENVIRONMENT}/agent-ami-id-ecs-ubuntu" \
+    --WithDecryption true \
     --region "$REGION" 2>/dev/null |
-    python3 -c 'import sys,json; print("  " + (json.load(sys.stdin)["Parameter"]["Value"] or ""))' ||
-    true
+    python3 -c 'import sys,json; print("  " + (json.load(sys.stdin).get("Parameter", {}).get("Value") or "(none)"))' ||
+    echo "  (could not read the parameter back)"
 
 cat <<EOF
 

@@ -56,6 +56,12 @@ case "${1:-} ${2:-}" in
     "oos GetParameter")
         echo '{"Parameter":{"Value":"fake-key-id"}}'
         ;;
+    "oos GetSecretParameter")
+        # The image id is published as an ENCRYPTED parameter, so it
+        # has to be read with GetSecretParameter --WithDecryption.
+        # GetParameter answers "does not exist" for a Secret.
+        echo '{"Parameter":{"Name":"blitzlog/dev/agent-ami-id-ecs-ubuntu","Value":"m-fake-image-id","Type":"Secret"}}'
+        ;;
     "ram GetRole")
         echo '{"Role":{"RoleName":"blitzlog-packer-build-role"}}'
         ;;
@@ -280,6 +286,23 @@ class TestTheBakeAlwaysReleasesTheEip(BakeTaskTestCase):
             "released",
             "the EIP must be released on the success path too — it is the "
             "same script, the same trap",
+        )
+
+    def test_a_successful_bake_reports_the_published_image_id(self):
+        """The image id is published as an ENCRYPTED parameter, so it
+        has to be read with GetSecretParameter --WithDecryption.
+        GetParameter answers "does not exist" for a Secret."""
+        result = self._run("--skip-image", packer_build="succeed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "m-fake-image-id",
+            result.stdout,
+            "the bake must report the image id it published",
+        )
+        self.assertNotIn(
+            "Traceback",
+            result.stdout + result.stderr,
+            "the report must not crash on the parameter read",
         )
 
     def test_an_interrupted_bake_releases_the_eip(self):
