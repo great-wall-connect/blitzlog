@@ -63,10 +63,11 @@ def build_autonomous_user_data(
     `opencode_api_key_ssm_param` are the resolved model + credential
     path of issue #165. They are ACCEPTED for signature parity but
     IGNORED here: the three-level model selection ships on the AWS
-    path only (the Alicloud tree is still under development, and it
-    has no per-user stack to read a per-user model or credential
-    from). The Alicloud run keeps using the org default model and
-    the org KMS secret.
+    path only. `infra/alicloud/user-pool/` exists (#125) but has no
+    `opencode/` namespace, the ECS agent role has no
+    `users/*/opencode/*` grant, and this bootstrap has no
+    resolved-credential-path indirection — porting it is #204. The
+    Alicloud run keeps the org default model and the org OOS secret.
     """
     prompt = (
         f"Work on GitHub issue #{issue_number}. Follow AGENTS.md for branch naming, "
