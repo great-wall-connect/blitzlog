@@ -204,15 +204,24 @@ class TestAlicloudOosReadersCanDecryptTheServiceKey(unittest.TestCase):
                     f"{action} must be scoped to {resource}",
                 )
 
-    def test_the_ci_role_cannot_manage_the_oos_secrets(self):
-        """The CI role reads parameters; it does not manage them."""
+    def test_the_ci_role_cannot_create_or_delete_the_oos_secrets(self):
+        """The CI role updates the deploy-time parameters in place (see
+        `TestTheDeployRoleCanUpdateItsOosParameters`); it must not
+        create or delete secrets.
+
+        Read from the parsed statements, not grepped: the policy's own
+        comments name the verbs it deliberately withholds."""
         text = BOOTSTRAP_DEPLOY.read_text()
-        for verb in ("kms:CreateSecret", "kms:DeleteSecret", "kms:UpdateSecret"):
+        granted = {action for actions, _ in _statements(text) for action in actions}
+        for verb in ("kms:CreateSecret", "kms:DeleteSecret"):
             self.assertNotIn(
                 verb,
-                text,
-                f"the CI deploy role must not hold {verb} — it reads the "
-                "OOS parameters, it does not manage them",
+                granted,
+                f"the CI deploy role must not hold {verb} — a new "
+                "deploy-time leaf is an operator-applied bootstrap, and "
+                "kms:CreateSecret has no resource-level authorization, so "
+                "granting it here would let CI create any secret in the "
+                "account",
             )
 
 
@@ -232,9 +241,10 @@ class TestTheFunctionCanWriteItsOosSecrets(unittest.TestCase):
     and the webhook answers "EC2 launch failed" — the read grant
     (`kms:GetSecretValue`) is not enough.
 
-    The CI deploy role never needed them: it only CREATES the
-    deploy-time parameters (the provider's `ignore_changes = [value]`
-    means it never updates one).
+    The CI deploy role holds its own, narrower grant
+    (`TestTheDeployRoleCanUpdateItsOosParameters`): it updates the
+    deploy-time parameters in place and must not create or delete
+    secrets.
     """
 
     WRITE_ACTIONS = (
@@ -405,6 +415,82 @@ class TestTheAgentCanDeleteTheRunToken(unittest.TestCase):
                     "kms:DeleteSecret supports resource-level authorization — "
                     "scope it to the ephemeral namespace instead of granting "
                     "it on every secret in the account",
+                )
+
+
+class TestTheDeployRoleCanUpdateItsOosParameters(unittest.TestCase):
+    """The CI applies the bootstrap stack, and the bootstrap's
+    `alicloud_oos_secret_parameter.deploy` updates parameters in place.
+
+    OOS writes the KMS secret behind the parameter
+    (`secret/oos/<parameter path>`), so `oos:UpdateSecretParameter` on
+    its own is not enough: every parameter whose live value differs
+    from the last applied one — the operator sets them out-of-band —
+    fails with
+
+        Kms.SecretFailed / Forbidden.NoPermission
+        This operation for acs:kms:<region>:<account>:secret/oos/
+        blitzlog/prod/github-webhook-secret is forbidden by permission
+        system
+
+    and the deploy leg aborts in "Apply the bootstrap stack", before
+    the per-env stack is ever planned.
+
+    The write cannot clobber the operator's value: `secrets.tf` sets
+    `value` from the live parameter read back with decryption.
+    """
+
+    UPDATE_ACTIONS = ("kms:PutSecretValue", "kms:UpdateSecret")
+
+    @staticmethod
+    def _update_grants(text: str):
+        return [
+            (actions, resources)
+            for actions, resources in _statements(text)
+            if any(
+                action in actions
+                for action in ("kms:PutSecretValue", "kms:UpdateSecret")
+            )
+        ]
+
+    def test_the_ci_role_can_update_the_deploy_time_parameters(self):
+        text = BOOTSTRAP_DEPLOY.read_text()
+        matching = self._update_grants(text)
+        self.assertTrue(
+            matching,
+            "the CI deploy role must be able to update the OOS secrets "
+            "behind the deploy-time parameters — the bootstrap stack "
+            "updates them in place, and `oos:UpdateSecretParameter` "
+            "alone fails with Kms.SecretFailed, aborting the deploy leg "
+            "before the per-env stack is planned",
+        )
+        for actions, resources in matching:
+            for action in self.UPDATE_ACTIONS:
+                self.assertIn(
+                    action,
+                    actions,
+                    f"the CI deploy role's update grant {actions} on "
+                    f"{resources} must include {action}",
+                )
+
+    def test_the_update_grant_is_scoped_to_the_blitzlog_secrets(self):
+        text = BOOTSTRAP_DEPLOY.read_text()
+        for actions, resources in self._update_grants(text):
+            for resource in resources:
+                self.assertIn(
+                    "secret/oos/blitzlog/",
+                    resource,
+                    f"the CI deploy role's update grant {actions} covers "
+                    f"{resource}, which is outside the blitzlog OOS "
+                    "namespace",
+                )
+                self.assertNotEqual(
+                    resource,
+                    "*",
+                    "kms:PutSecretValue / kms:UpdateSecret support "
+                    "resource-level authorization — scope the grant to the "
+                    "blitzlog OOS namespace instead of every secret in the "
+                    "account",
                 )
 
 
