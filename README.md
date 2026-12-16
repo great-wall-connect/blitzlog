@@ -1351,7 +1351,7 @@ opencode_model   = "<provider>/<model>"
 opencode_api_key = "<your-api-key>"
 ```
 
-The default model is `minimax-coding-plan/MiniMax-M3`. Override for any provider that the [OpenCode CLI](https://opencode.ai) supports.
+The default model is `minimax-coding-plan/MiniMax-M3.1-Flash`. Override for any provider that the [OpenCode CLI](https://opencode.ai) supports.
 
 ---
 

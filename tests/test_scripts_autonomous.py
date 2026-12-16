@@ -116,7 +116,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
             os.environ,
             {
                 "S3_LOGS_BUCKET": "test-bucket",
-                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
             },
         ):
             user_data = build_autonomous_user_data("owner/repo", 42)
@@ -128,7 +128,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
             os.environ,
             {
                 "S3_LOGS_BUCKET": "test-bucket",
-                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
             },
         ):
             user_data = build_autonomous_user_data("owner/repo", 42)
@@ -142,7 +142,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
     def test_default_opencode_model_is_minimax(self):
         with patch.dict(os.environ, {"S3_LOGS_BUCKET": "test-bucket"}, clear=True):
             self.assertIn(
-                "minimax-coding-plan/MiniMax-M3",
+                "minimax-coding-plan/MiniMax-M3.1-Flash",
                 build_autonomous_user_data("owner/repo", 1),
             )
 

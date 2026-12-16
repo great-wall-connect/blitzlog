@@ -35,7 +35,7 @@ agent_logs_bucket_name     = "gwc-blitzlog-agent-logs"           # MUST match in
 # ------------------------------------------------------------------------------
 # ssh_allowed_cidrs         = ["1.2.3.4/32"]                     # CIDRs allowed SSH ingress; empty = no SSH
 # alert_email               = "dev-team@example.com"             # CloudWatch alarm email; empty = no email subscription
-# opencode_model            = "minimax-coding-plan/MiniMax-M3"   # provider/model ID passed to the OpenCode CLI on EC2
+# opencode_model            = "minimax-coding-plan/MiniMax-M3.1-Flash"   # provider/model ID passed to the OpenCode CLI on EC2
 # opencode_agent_max_steps  = 500                                # Max opencode iterations per session before forcing summarization. Raise for large multi-file tasks; lower for cost-sensitive runs.
 
 # Issue #165: the three-level model selection.

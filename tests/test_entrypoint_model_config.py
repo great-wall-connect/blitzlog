@@ -47,7 +47,7 @@ class TestCloudConfigRendering(unittest.TestCase):
         """Run write_cloud_config under /bin/sh with the given
         variables and return the parsed opencode.json."""
         defaults = {
-            "opencode_model": "minimax-coding-plan/MiniMax-M3",
+            "opencode_model": "minimax-coding-plan/MiniMax-M3.1-Flash",
             "opencode_api_key": "sk-test-key",
             "opencode_base_url": "",
             "opencode_provider": "minimax-coding-plan",
@@ -95,7 +95,7 @@ export HOME
         self.assertEqual(provider["options"], {"apiKey": "sk-test-key"})
         self.assertNotIn("baseURL", provider["options"])
         self.assertNotIn("models", provider)
-        self.assertEqual(cfg["model"], "minimax-coding-plan/MiniMax-M3")
+        self.assertEqual(cfg["model"], "minimax-coding-plan/MiniMax-M3.1-Flash")
 
     def test_byo_endpoint_renders_base_url_and_models_map(self):
         cfg = self._render(

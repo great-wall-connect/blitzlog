@@ -1295,7 +1295,7 @@ class TestModelSelectionWebhook(unittest.TestCase):
             "OPENCODE_MODEL_PROFILES": json.dumps(
                 {"cheap": {"model": "minimax-coding-plan/MiniMax-M2"}}
             ),
-            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
         }
         result, mock_launch, _ = self._run(["autonomous", "model:cheap"], env=env)
         self.assertEqual(result["statusCode"], 200)
@@ -1304,7 +1304,9 @@ class TestModelSelectionWebhook(unittest.TestCase):
         builder = mock_launch.call_args[0][4]
         user_data = builder("octocat/Hello-World", 165)
         self.assertIn('OPENCODE_MODEL="minimax-coding-plan/MiniMax-M2"', user_data)
-        self.assertNotIn('OPENCODE_MODEL="minimax-coding-plan/MiniMax-M3"', user_data)
+        self.assertNotIn(
+            'OPENCODE_MODEL="minimax-coding-plan/MiniMax-M3.1-Flash"', user_data
+        )
 
     def test_org_credential_path_is_the_default(self):
         """With no per-user credential, the org path is used — the
@@ -1322,7 +1324,7 @@ class TestModelSelectionWebhook(unittest.TestCase):
         from model_select import UserOpencodeProfile
 
         user = UserOpencodeProfile(
-            model="minimax-coding-plan/MiniMax-M3",
+            model="minimax-coding-plan/MiniMax-M3.1-Flash",
             has_api_key=True,
             provider="minimax-coding-plan",
         )
@@ -1361,7 +1363,7 @@ class TestModelSelectionWebhook(unittest.TestCase):
         """A label value that is not a valid `provider/model` is
         ignored (with a warning) — the run continues on the org
         default."""
-        env = {"OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3"}
+        env = {"OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash"}
         result, mock_launch, _ = self._run(
             ["autonomous", 'model:evil/x"; rm -rf / #'], env=env
         )

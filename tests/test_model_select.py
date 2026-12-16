@@ -28,7 +28,7 @@ from model_select import (
     resolve_selection,
 )
 
-ORG_MODEL = "minimax-coding-plan/MiniMax-M3"
+ORG_MODEL = "minimax-coding-plan/MiniMax-M3.1-Flash"
 ORG_KEY_PATH = "/blitzlog/prod/opencode/api-key"
 USER_KEY_PATH = "/blitzlog/users/octocat/opencode/api-key"
 
@@ -85,7 +85,7 @@ class TestValidators(unittest.TestCase):
     def test_accepts_valid_models(self):
         for model in (
             "openai/gpt-4o",
-            "minimax-coding-plan/MiniMax-M3",
+            "minimax-coding-plan/MiniMax-M3.1-Flash",
             "qwen/qwen3.8-27b",
             "ollama/qwen2.5-coder:32b",
         ):
@@ -263,7 +263,7 @@ class TestLabelResolution(unittest.TestCase):
 
     def test_raw_label_on_approved_provider(self):
         user = UserOpencodeProfile(
-            model="minimax-coding-plan/MiniMax-M3",
+            model="minimax-coding-plan/MiniMax-M3.1-Flash",
             has_api_key=True,
             provider="minimax-coding-plan",
         )
@@ -319,7 +319,7 @@ class TestLabelResolution(unittest.TestCase):
             "beta": ModelProfile(alias="beta", model="minimax-coding-plan/MiniMax-M2")
         }
         user = UserOpencodeProfile(
-            model="minimax-coding-plan/MiniMax-M3",
+            model="minimax-coding-plan/MiniMax-M3.1-Flash",
             has_api_key=True,
             provider="minimax-coding-plan",
         )
@@ -440,7 +440,7 @@ class TestBindingRule(unittest.TestCase):
 
     def test_raw_label_with_matching_user_credential_is_allowed(self):
         user = UserOpencodeProfile(
-            model="minimax-coding-plan/MiniMax-M3",
+            model="minimax-coding-plan/MiniMax-M3.1-Flash",
             has_api_key=True,
             provider="minimax-coding-plan",
         )

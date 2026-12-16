@@ -53,7 +53,7 @@ variable "alert_email" {
 variable "opencode_model" {
   description = "OpenCode model ID for dev agents. Often set to the same provider/model as prod."
   type        = string
-  default     = "minimax-coding-plan/MiniMax-M3"
+  default     = "minimax-coding-plan/MiniMax-M3.1-Flash"
 }
 
 variable "opencode_api_key_provider" {

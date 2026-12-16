@@ -224,7 +224,7 @@ fi
 
 # --- 3. Derive model + provider config; write opencode.jsonc/json ---
 # OPENCODE_MODEL is the slash-form "provider/model_id" string (e.g.
-# "minimax-coding-plan/MiniMax-M3"). opencode parses this format
+# "minimax-coding-plan/MiniMax-M3.1-Flash"). opencode parses this format
 # directly. The provider prefix is extracted locally so we can register
 # the API key for it. Local shell variables are used (no export) to
 # avoid conflicts with opencode serve's environment.

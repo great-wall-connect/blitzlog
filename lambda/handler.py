@@ -406,7 +406,7 @@ def lambda_handler(event, context):
             selection = resolve_selection(
                 labels=labels,
                 org_model=os.environ.get(
-                    "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3"
+                    "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
                 ),
                 org_credential_provider=os.environ.get("OPENCODE_API_KEY_PROVIDER", ""),
                 org_credential_path=opencode_api_key_param(),

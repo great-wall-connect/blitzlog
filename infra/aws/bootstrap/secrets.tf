@@ -91,7 +91,7 @@ locals {
     "ec2-subnet-id"            = ""
     "ssh-allowed-cidrs"        = "[]"
     "alert-email"              = ""
-    "opencode-model"           = "minimax-coding-plan/MiniMax-M3"
+    "opencode-model"           = "minimax-coding-plan/MiniMax-M3.1-Flash"
     "opencode-agent-max-steps" = "500"
     "agent-logs-bucket-name"   = ""
     "stt-api-url"              = "http://127.0.0.1:7878/v1"

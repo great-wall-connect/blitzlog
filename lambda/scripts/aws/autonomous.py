@@ -63,7 +63,7 @@ def build_autonomous_user_data(
 
     s3_bucket = os.environ.get("S3_LOGS_BUCKET", "<your-agent-logs-bucket>")
     base_opencode_model = os.environ.get(
-        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3"
+        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
     )
     # `opencode_model` is the RESOLVED model (issue #165): the task
     # label, the per-user default, or the org default — whichever won.
