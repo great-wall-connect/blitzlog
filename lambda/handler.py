@@ -48,7 +48,6 @@ except ImportError:  # pragma: no cover - the Alicloud bundle
     boto3 = None
 
 from _env import (
-    _blitzlog_provider,
     ephemeral_token_ssm_param,
     is_valid_login,
     logger,
@@ -386,7 +385,7 @@ def lambda_handler(event, context):
     # model/credential pair would burn money to deliver the same
     # message from inside the container.
     selection = None
-    if _blitzlog_provider() == "aws" and not local_llm:
+    if not local_llm:
         user_profile = None
         if sender_login:
             try:

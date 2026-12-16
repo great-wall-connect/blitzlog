@@ -256,6 +256,14 @@ resource "alicloud_fcv3_function" "handler" {
     RAM_INSTANCE_PROFILE_NAME = alicloud_ram_role.ecs_agent_role.role_name
     OPENCODE_MODEL            = var.opencode_model
     OPENCODE_AGENT_MAX_STEPS  = tostring(var.opencode_agent_max_steps)
+    # Issue #165 / #204: the org credential's declared provider. Empty
+    # falls back to the provider prefix of OPENCODE_MODEL.
+    OPENCODE_API_KEY_PROVIDER = var.opencode_api_key_provider
+    # Issue #165 / #204: the per-task aliases and the approved-provider
+    # list for raw labels. JSON-encoded so one env var carries the map
+    # (the SPOT_INSTANCE_TYPES_JSON precedent).
+    OPENCODE_MODEL_PROFILES    = jsonencode(var.opencode_model_profiles)
+    OPENCODE_ALLOWED_PROVIDERS = jsonencode(var.opencode_allowed_providers)
     # The host-side deadlines. The watchdog enforces them on the
     # instance, so they survive an opencode process that died (issue
     # #143). The run-length default is the value the pre-Docker AWS

@@ -1780,5 +1780,109 @@ class TestAwsProviderV6(unittest.TestCase):
         )
 
 
+class TestAlicloudModelSelectionTerraform(unittest.TestCase):
+    """Issue #204: the Alicloud tree carries the same three-level
+    model-selection surface as the AWS one — the org knobs reach the
+    function, both env layers pass them, the user pool creates the
+    per-user namespace, and the ECS agent role can read the per-user
+    credential the host resolves."""
+
+    @classmethod
+    def setUpClass(cls):
+        core = REPO_ROOT / "infra" / "alicloud" / "modules" / "core"
+        pool = REPO_ROOT / "infra" / "alicloud" / "user-pool"
+        cls.core_vars = (core / "variables.tf").read_text()
+        cls.fc_tf = (core / "function_compute.tf").read_text()
+        cls.ram_tf = (core / "ram.tf").read_text()
+        cls.dev_main = (
+            REPO_ROOT / "infra" / "alicloud" / "dev" / "main.tf"
+        ).read_text()
+        cls.prod_main = (
+            REPO_ROOT / "infra" / "alicloud" / "prod" / "main.tf"
+        ).read_text()
+        cls.pool_main = (pool / "main.tf").read_text()
+        cls.pool_vars = (pool / "variables.tf").read_text()
+
+    def test_core_module_declares_the_model_selection_variables(self):
+        for name in (
+            "opencode_model_profiles",
+            "opencode_allowed_providers",
+            "opencode_api_key_provider",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.core_vars,
+                f"the Alicloud core module must declare {name} (issue #204)",
+            )
+
+    def test_the_function_wires_the_model_selection_env_vars(self):
+        for env_var, source in (
+            ("OPENCODE_MODEL_PROFILES", "jsonencode(var.opencode_model_profiles)"),
+            (
+                "OPENCODE_ALLOWED_PROVIDERS",
+                "jsonencode(var.opencode_allowed_providers)",
+            ),
+            ("OPENCODE_API_KEY_PROVIDER", "var.opencode_api_key_provider"),
+        ):
+            self.assertIn(
+                env_var,
+                self.fc_tf,
+                f"function_compute.tf must pass {env_var} to the function "
+                "(issue #204)",
+            )
+            self.assertIn(
+                source,
+                self.fc_tf,
+                f"{env_var} must be wired from {source}",
+            )
+
+    def test_both_env_layers_pass_the_model_selection_variables(self):
+        for layer, text in (("dev", self.dev_main), ("prod", self.prod_main)):
+            for name in (
+                "opencode_model_profiles",
+                "opencode_allowed_providers",
+                "opencode_api_key_provider",
+            ):
+                self.assertRegex(
+                    text,
+                    rf"{name}\s*=\s*var\.{name}",
+                    f"infra/alicloud/{layer}/main.tf must pass {name} to the "
+                    "core module",
+                )
+
+    def test_the_user_pool_creates_the_opencode_namespace(self):
+        for name in (
+            "opencode_model",
+            "opencode_api_key",
+            "opencode_api_key_provider",
+            "opencode_base_url",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.pool_vars,
+                f"the Alicloud user-pool must declare {name} (issue #204)",
+            )
+        self.assertIn(
+            'resource "alicloud_oos_secret_parameter" "opencode"',
+            self.pool_main,
+            "the Alicloud user-pool must create the per-user opencode " "namespace",
+        )
+        self.assertIn(
+            "${local.user_root}/opencode/${each.value}",
+            self.pool_main,
+            "the opencode parameters must land under "
+            "blitzlog/users/<login>/opencode/",
+        )
+
+    def test_the_agent_role_can_read_the_user_opencode_credential(self):
+        self.assertIn(
+            "blitzlog/users/*/opencode/*",
+            self.ram_tf,
+            "the ECS agent role must be able to read the per-user opencode "
+            "credential — the host resolves the buyer's own key from there "
+            "(issue #204)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1370,6 +1370,26 @@ class TestModelSelectionWebhook(unittest.TestCase):
         self.assertEqual(result["statusCode"], 200)
         mock_launch.assert_called_once()
 
+    def test_the_selection_is_not_gated_on_the_provider(self):
+        """Issue #204: the resolution runs on the Alicloud path too.
+
+        The user-data builders are dispatched at import time, so this
+        asserts the SELECTION rather than a cloud's builder: a label
+        must win even when BLITZLOG_PROVIDER is alicloud."""
+        env = {
+            "BLITZLOG_PROVIDER": "alicloud",
+            "OPENCODE_MODEL_PROFILES": json.dumps(
+                {"fast": {"model": "minimax-coding-plan/MiniMax-M2"}}
+            ),
+            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
+        }
+        result, mock_launch, _ = self._run(["autonomous", "model:fast"], env=env)
+        self.assertEqual(result["statusCode"], 200)
+        mock_launch.assert_called_once()
+        builder = mock_launch.call_args[0][4]
+        user_data = builder("octocat/Hello-World", 165)
+        self.assertIn('OPENCODE_MODEL="minimax-coding-plan/MiniMax-M2"', user_data)
+
     def test_local_llm_short_circuits_the_resolution(self):
         """The local LLM keeps its top precedence — the chain does not
         apply at all."""

@@ -563,6 +563,19 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
           # non-secret String types whose values appear on every
           # agent commit.
           "${local.oos_secretparameter_arn}blitzlog/users/*/git-author/*",
+          # Per-user OpenCode model + credential (issue #165 / #204).
+          # The instance reads the buyer's own inference credential
+          # from here when they supplied one — that is the whole point
+          # of the BYOK story.
+          #
+          # TRUST NOTE: the grant is `users/*`, not per-run, so an
+          # instance running one user's task can read ANY user's
+          # opencode credential. That is the same posture as the
+          # local-llm grant above, and it is why the container must
+          # not be able to reach the instance metadata service (the
+          # watchdog drops it from the container's network) and why
+          # issue #164 is the containment mechanism.
+          "${local.oos_secretparameter_arn}blitzlog/users/*/opencode/*",
         ]
       },
       {

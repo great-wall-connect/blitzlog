@@ -117,20 +117,20 @@ def build_assisted_user_data(
     `blitzlog_oss_*` helper calls in the session-restore block.
 
     `opencode_model`, `opencode_base_url` and
-    `opencode_api_key_ssm_param` are the resolved model + credential
-    path of issue #165. They are ACCEPTED for signature parity but
-    IGNORED here: the three-level model selection ships on the AWS
-    path only. `infra/alicloud/user-pool/` exists (#125) but has no
-    `opencode/` namespace, the ECS agent role has no
-    `users/*/opencode/*` grant, and this bootstrap has no
-    resolved-credential-path indirection — porting it is #204. The
-    Alicloud run keeps the org default model and the org OOS secret.
+    `opencode_api_key_ssm_param` are the RESOLVED model + credential
+    path of issue #165 (ported to Alicloud in #204): the task label,
+    the per-user default, or the org default — whichever won. The host
+    reads the key from `$OPENCODE_API_KEY_SSM_PARAM`, so a buyer who
+    brought their own credential runs on it. `local_llm["model"]`
+    still wins over all three.
     """
     oss_bucket = os.environ.get("OSS_LOGS_BUCKET", "<your-agent-logs-bucket>")
     base_opencode_model = os.environ.get(
         "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
     )
-    opencode_model = local_llm["model"] if local_llm else base_opencode_model
+    opencode_model = (
+        local_llm["model"] if local_llm else (opencode_model or base_opencode_model)
+    )
     env = _blitzlog_env()
     oss_archive_prefix = f"{env}/{repo}/issue/{issue_number}"
     oss_log_prefix = oss_archive_prefix
@@ -166,9 +166,11 @@ def build_assisted_user_data(
         git_identity_env=git_identity_env,
         local_llm_log_line=local_llm_log,
         opencode_prompt=None,
+        opencode_base_url=opencode_base_url,
+        opencode_api_key_ssm_param=opencode_api_key_ssm_param,
     )
 
-    return f"""{header}{_read_secrets_from_oos_script(issue_number, local_llm=bool(local_llm))}{_read_git_identity_oos_script(sender_login)}
+    return f"""{header}{_read_secrets_from_oos_script(issue_number, local_llm=bool(local_llm), api_key_ssm_param=opencode_api_key_ssm_param)}{_read_git_identity_oos_script(sender_login)}
 TELEGRAM_USER_ID="{telegram_user_id}"
 TELEGRAM_BOT_TOKEN="{bot_token}"
 export TELEGRAM_BOT_TOKEN TELEGRAM_USER_ID
@@ -225,6 +227,13 @@ SESSION_ARCHIVE_PREFIX="{oss_archive_prefix}"
 OSS_LOG_PREFIX="{oss_log_prefix}"
 OPENCODE_API_KEY="${{OPENCODE_API_KEY}}"
 OPENCODE_MODEL="{opencode_model}"
+# The resolved base URL of a BYO / self-hosted endpoint (empty for a
+# built-in provider). The container renders it as the provider's
+# options.baseURL together with a models map.
+OPENCODE_BASE_URL="${{OPENCODE_BASE_URL:-}}"
+# The server-derived secret-store path the host read the API key
+# from. Never user-supplied text.
+OPENCODE_API_KEY_SSM_PARAM="${{OPENCODE_API_KEY_SSM_PARAM:-}}"
 OPENCODE_PROMPT=""
 LOCAL_LLM_ENDPOINT="${{LOCAL_LLM_ENDPOINT:-}}"
 LOCAL_LLM_MODEL="${{LOCAL_LLM_MODEL:-}}"

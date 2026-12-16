@@ -15,6 +15,7 @@ differences from the autonomous test are:
     `blitzlog_s3_get`)
 """
 
+import os
 import unittest
 
 from scripts.alicloud.assisted import build_assisted_user_data
@@ -327,6 +328,78 @@ class TestAlicloudAssistedUserData(unittest.TestCase):
                 ud,
                 f"{helper} must not appear on the Alicloud path",
             )
+
+
+class TestAlicloudResolvedModelSelection(unittest.TestCase):
+    """Issue #204: the Alicloud user-data honours the resolved model,
+    base URL and credential path.
+
+    They used to be accepted for signature parity and ignored, so an
+    Alicloud run always used the org default model and the org key —
+    whatever a label or a per-user default said.
+    """
+
+    def _render(self, **kwargs) -> str:
+        defaults = {
+            "repo": "great-wall-connect/blitzlog",
+            "issue_number": 204,
+            "sender_login": "daniel-sarosi-gwc",
+            "sender_id": "12345",
+            "bot_name": "blitzlog-dev-bot",
+            "bot_token": "REPLACE_ME_token",
+            "telegram_user_id": "987654321",
+            "local_llm": None,
+        }
+        defaults.update(kwargs)
+        return build_assisted_user_data(**defaults)
+
+    def test_the_resolved_model_reaches_the_user_data(self):
+        ud = self._render(opencode_model="anthropic/claude-sonnet-4")
+        self.assertIn('OPENCODE_MODEL="anthropic/claude-sonnet-4"', ud)
+
+    def test_the_org_default_is_used_when_nothing_resolved(self):
+        expected = os.environ.get(
+            "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
+        )
+        self.assertIn(f'OPENCODE_MODEL="{expected}"', self._render())
+
+    def test_the_local_llm_still_wins(self):
+        ud = self._render(
+            opencode_model="anthropic/claude-sonnet-4",
+            local_llm={
+                "endpoint": "http://100.64.0.5:11434/v1",
+                "model": "local/llama3",
+                "fallback": "closed",
+            },
+        )
+        self.assertIn('OPENCODE_MODEL="local/llama3"', ud)
+
+    def test_the_base_url_and_credential_path_are_published(self):
+        ud = self._render(
+            opencode_model="acme/llama",
+            opencode_base_url="https://llm.internal/v1",
+            opencode_api_key_ssm_param="/blitzlog/users/octocat/opencode/api-key",
+        )
+        self.assertIn('OPENCODE_BASE_URL="https://llm.internal/v1"', ud)
+        self.assertIn(
+            'OPENCODE_API_KEY_SSM_PARAM="/blitzlog/users/octocat/opencode/api-key"',
+            ud,
+        )
+
+    def test_the_host_reads_the_resolved_credential_path(self):
+        """The OOS read takes the resolved path (leading slash
+        stripped) rather than the hard-coded org parameter."""
+        ud = self._render(
+            opencode_api_key_ssm_param="/blitzlog/users/octocat/opencode/api-key"
+        )
+        self.assertIn('--Name "${OPENCODE_API_KEY_SSM_PARAM#/}"', ud)
+
+    def test_the_org_credential_path_is_the_default(self):
+        env = os.environ.get("BLITZLOG_ENV", "prod")
+        self.assertIn(
+            f'OPENCODE_API_KEY_SSM_PARAM="/blitzlog/{env}/opencode/api-key"',
+            self._render(),
+        )
 
 
 if __name__ == "__main__":

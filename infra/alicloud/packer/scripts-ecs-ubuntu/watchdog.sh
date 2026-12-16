@@ -148,6 +148,16 @@ SESSION_ARCHIVE_PREFIX="${SESSION_ARCHIVE_PREFIX}"
 OSS_LOG_PREFIX="${OSS_LOG_PREFIX}"
 OPENCODE_API_KEY="${OPENCODE_API_KEY}"
 OPENCODE_MODEL="${OPENCODE_MODEL}"
+# Issue #204: the resolved base URL of a BYO / self-hosted endpoint
+# (empty for a built-in provider). The container renders it as the
+# provider's options.baseURL together with a models map. Re-emitted
+# here because this rewrite OVERWRITES the bootstrap's write.
+OPENCODE_BASE_URL="${OPENCODE_BASE_URL:-}"
+# Issue #204: the server-derived secret-store path the HOST read the
+# API key from. The path is not a secret (the credential is, and it
+# crosses into the container as OPENCODE_API_KEY above); it is carried
+# so the container can report where its credential came from.
+OPENCODE_API_KEY_SSM_PARAM="${OPENCODE_API_KEY_SSM_PARAM:-}"
 OPENCODE_PROMPT="${OPENCODE_PROMPT:-}"
 LOCAL_LLM_ENDPOINT="${LOCAL_LLM_ENDPOINT:-}"
 LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL:-}"
@@ -249,6 +259,8 @@ COMMON_ARGS=(
     -e "ISSUE_NUMBER=$ISSUE_NUMBER"
     -e "REPO=$REPO"
     -e "OPENCODE_MODEL=$OPENCODE_MODEL"
+    -e "OPENCODE_BASE_URL=$OPENCODE_BASE_URL"
+    -e "OPENCODE_API_KEY_SSM_PARAM=$OPENCODE_API_KEY_SSM_PARAM"
     -e "OPENCODE_PROMPT=$OPENCODE_PROMPT"
     -e "OPENCODE_API_KEY=$OPENCODE_API_KEY"
     -e "LOCAL_LLM_ENDPOINT=$LOCAL_LLM_ENDPOINT"
