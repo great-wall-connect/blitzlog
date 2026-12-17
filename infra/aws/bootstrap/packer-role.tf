@@ -143,12 +143,11 @@ resource "aws_iam_role_policy" "packer_build" {
           # under the runner hostname. Same narrow pattern as
           # the deploy-role's SSMGitAuthorIdentityRead grant in
           # infra/aws/bootstrap/deploy-role.tf; the packer role needs
-          # it too because the Bump step and the Packer build
-          # share the same OIDC session (single
-          # aws-actions/configure-aws-credentials step). The
-          # params are non-secret String types; the existing
-          # LocalLLM / telegram-token grants under /blitzlog/users/*
-          # are intentionally NOT extended.
+          # it too because the Bump step assumes THIS role (its own
+          # OIDC session since issue #202 split the release job, but
+          # the same role). The params are non-secret String types; the
+          # existing LocalLLM / telegram-token grants under
+          # /blitzlog/users/* are intentionally NOT extended.
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/blitzlog/users/*/git-author/*",
         ]
       },

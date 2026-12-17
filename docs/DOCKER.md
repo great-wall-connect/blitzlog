@@ -164,7 +164,8 @@ runtime, it shrinks to ~30 lines:
 - **`.github/workflows/release.yml`** — the release pipeline. Builds +
   pushes the agent image and bakes a corresponding AMI (pr-test → dev
   AMI, release → prod AMI). Replaces what was previously a separate
-  `packer-build.yml` (issue #91).
+  `packer-build.yml` (issue #91). The image is built once and the AWS
+  and Alicloud bakes run in parallel off it (issue #202).
 
 ## Operational notes
 
@@ -178,12 +179,16 @@ runtime, it shrinks to ~30 lines:
    `/blitzlog/dev/agent-ami-id-docker-ubuntu`. Dev agents pick up the
    new image immediately.
 3. To cut the release, dispatch `release.yml` against `main`
-   (`gh workflow run release.yml --ref main`). The workflow bumps
-   `lambda/version.py`, commits with `[skip ci]`, creates the `v{X.Y.Z}`
-   tag, builds + pushes the `v{X.Y.Z}` + `:latest` image, and bakes
-   the prod AMI from it, publishing its id to
-   `/blitzlog/prod/agent-ami-id-docker-ubuntu`. Prod agents pick up
-   the new image on next launch.
+   (`gh workflow run release.yml --ref main`). The workflow builds +
+   pushes the `v{X.Y.Z}` + `:latest` image, bakes the prod AMI from it
+   (publishing its id to
+   `/blitzlog/prod/agent-ami-id-docker-ubuntu`), then bumps
+   `lambda/version.py`, commits with `[skip ci]` and creates the
+   `v{X.Y.Z}` tag. Prod agents pick up the new image on next launch.
+
+   The tag is created only after the AMI bake succeeded: the version
+   bump is computed from the last `v*` tag, so tagging before a failed
+   bake would change the base of the next dispatch's computation.
 4. No Lambda or Terraform change is required.
 
 ### Rollback

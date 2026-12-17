@@ -717,18 +717,25 @@ class TestScrummasterPackerInRelease(unittest.TestCase):
         SSM param and the scrummaster AMI in the other's — two AMIs, two
         environments, no error anywhere.
 
-        Issue #125 adds a third caller: the `alicloud-packer` job,
-        which bakes the Alicloud ECS image. It must use the SAME
-        composite action, so the AWS agent AMI, the scrummaster AMI and
-        the Alicloud agent image can never land in different
-        environments.
+        Issue #125 added a third caller: the `alicloud-packer` job,
+        which bakes the Alicloud ECS image.
+
+        Since issue #202 the Alicloud bake no longer calls the action
+        itself: it depends on the `build-image` job, which runs the
+        gate and publishes `blitzlog_env` as a job output. Both agent
+        bakes read that ONE output, so they cannot disagree — a
+        stronger guarantee than two independent runs of the same action
+        (which could see a PR open in one and closed in the other).
+
+        The scrummaster bake has no `needs` (it bakes a public image,
+        not ours), so it still gates itself.
         """
         uses = self.wf.count("uses: ./.github/actions/ref-gate")
         self.assertEqual(
             uses,
-            3,
-            "the release job, the scrummaster-packer job and the "
-            "alicloud-packer job must all call the shared ref-gate action",
+            2,
+            "the `build-image` job and the `scrummaster-packer` job must "
+            "call the shared ref-gate action",
         )
         self.assertNotIn(
             "gh pr list --state open",
@@ -736,6 +743,45 @@ class TestScrummasterPackerInRelease(unittest.TestCase):
             "the ref-gate logic must live in the composite action, not be "
             "re-inlined in the workflow",
         )
+
+    def test_the_alicloud_bake_inherits_the_env_from_the_build_job(self):
+        """The Alicloud bake must publish to the SAME env as the AWS
+        bake, and both must get that env from ONE place.
+
+        The agent AMI (SSM) and the Alicloud agent image (OOS) landing
+        in different environments would be a silent, invisible split —
+        so the Alicloud bake reads `blitzlog_env` from the
+        `build-image` job's output, exactly like the AWS bake.
+        """
+        import yaml
+
+        jobs = yaml.safe_load(self.wf)["jobs"]
+        build_image = jobs["build-image"]
+        self.assertIn(
+            "blitzlog_env",
+            build_image.get("outputs") or {},
+            "the `build-image` job must publish `blitzlog_env` — it is the "
+            "single gate for both agent bakes",
+        )
+        for job_name in ("aws-packer", "alicloud-packer"):
+            resolve = next(
+                s
+                for s in jobs[job_name]["steps"]
+                if s.get("name") == "Resolve Packer vars from mode"
+            )
+            self.assertIn(
+                "needs.build-image.outputs.blitzlog_env",
+                str(resolve.get("env", {})),
+                f"the `{job_name}` job must take its environment from the "
+                "`build-image` job's ref-gate output, so the two agent "
+                "bakes cannot land in different envs",
+            )
+            self.assertNotIn(
+                "steps.ref-gate.outputs",
+                str(resolve.get("env", {})),
+                f"the `{job_name}` job must not re-run the ref-gate — the "
+                "build job's output is the single source of truth",
+            )
 
     def test_ref_gate_action_exposes_env(self):
         import yaml
@@ -769,16 +815,11 @@ class TestScrummasterPackerInRelease(unittest.TestCase):
 
         data = yaml.safe_load(self.wf)
         needs = data["jobs"]["deploy"]["needs"]
-        self.assertEqual(
-            needs,
-            "release",
-            "the deploy job must need `release` only. Depending on the "
-            "scrummaster bake would let an experimental AMI build fail the "
-            "AWS deploy.",
-        )
+        if isinstance(needs, str):
+            needs = [needs]
         self.assertNotIn(
             "scrummaster-packer",
-            str(needs),
+            needs,
             "the deploy job must not depend on the scrummaster bake while "
             "enable_scrummaster defaults to false",
         )
@@ -786,11 +827,11 @@ class TestScrummasterPackerInRelease(unittest.TestCase):
     def test_enable_scrummaster_is_off_in_both_envs(self):
         """The gate on the deploy coupling only holds while the flag is off.
 
-        `deploy: needs: release` is safe because `enable_scrummaster`
-        defaults to false, so the plan never reads the scrummaster AMI
-        parameter. If someone flips the default on, the coupling has to
-        come back in the same commit. Pin the invariant so the two can't
-        drift apart silently.
+        The deploy job does not depend on the scrummaster bake, and that
+        is safe because `enable_scrummaster` defaults to false, so the
+        plan never reads the scrummaster AMI parameter. If someone flips
+        the default on, the coupling has to come back in the same commit.
+        Pin the invariant so the two can't drift apart silently.
         """
         for label, path in (("dev", DEV_TFVARS_EXAMPLE), ("prod", PROD_TFVARS_EXAMPLE)):
             self.assertRegex(

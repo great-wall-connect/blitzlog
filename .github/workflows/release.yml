@@ -67,6 +67,19 @@ name: release
 #
 # Packer integration added by issue #91: the previous local `packer build`
 # step is gone; everything goes through this workflow.
+#
+# Job graph (issue #202):
+#
+#   build-image ─┬─ aws-packer ──── release ──── deploy
+#                └─ alicloud-packer
+#   scrummaster-packer        (independent; gated off)
+#
+# The image is built ONCE and the two AMI bakes run in PARALLEL: they
+# consume the same input (the agent image tag) and write to different
+# stores (SSM vs OOS), so the release's critical path is the slower of
+# the two bakes rather than their sum. The tag is handed over as a job
+# output instead of being re-derived per job — two copies of the
+# formula are how the two bakes end up baking different images.
 on:
   workflow_dispatch:
     inputs:
@@ -86,25 +99,57 @@ permissions:
   id-token: write
 
 jobs:
-  release:
-    name: Publish release artifacts
+  # ----------------------------------------------------------------
+  # The image build (issue #202).
+  #
+  # This job owns the ONE thing every other job needs: the agent
+  # image tag. It decides the mode, resolves the version bump, builds
+  # + pushes `blitzlog-agent`, and publishes the resolved tag as a job
+  # output.
+  #
+  # It deliberately contains NO bake. The AWS bake and the Alicloud
+  # bake are siblings that both `needs: build-image`, so they run in
+  # PARALLEL: the release's critical path is the slower of the two
+  # bakes, not their sum.
+  #
+  # The tag is PASSED as an output rather than re-derived per job —
+  # two copies of the formula are how the two bakes end up baking
+  # DIFFERENT images.
+  # ----------------------------------------------------------------
+  build-image:
+    name: Build and push the blitzlog-agent image
     runs-on: ubuntu-26.04-arm
-    # 35 min covers worst case: docker build ~5min + Packer ~12min + tag
-    # push + Lambda zip + buffer. The Packer bake was added in #91 and
-    # grew the budget from the previous 20min.
-    timeout-minutes: 35
+    # 15 min covers the docker buildx push (~5 min) plus the
+    # git-cliff install and the toolchain setup.
+    timeout-minutes: 15
 
-    # Job-level outputs surfaced to the `deploy` job below. Mirrors
-    # the step-level outputs from the Detect step (mode / pr_number /
-    # new_version) so the deploy job can map mode -> env without
-    # re-running the same git-cliff / gh-pr-list logic.
+    # Job-level permissions REPLACE the workflow-level block (they do
+    # not merge with it), so every job has to ask for what it needs:
+    #   packages: write    -> push the image to GHCR
+    #   contents: read     -> checkout
+    #   pull-requests: read -> the ref-gate's pull-request lookup
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+
+    # Job-level outputs surfaced to the two bake jobs and to the
+    # `deploy` job below. Mirrors the step-level outputs from the
+    # Detect step (mode / pr_number / new_version) so no job has to
+    # re-run the same git-cliff / gh-pr-list logic.
     outputs:
       mode: ${{ steps.detect.outputs.mode }}
       pr_number: ${{ steps.detect.outputs.pr_number }}
       new_version: ${{ steps.detect.outputs.new_version }}
+      # The bump type (major / minor / patch), for the PR comment.
+      bump: ${{ steps.detect.outputs.bump }}
       # dev for pr-test, prod for release. Single-sourced from the
       # ref-gate action rather than re-derived per step.
       blitzlog_env: ${{ steps.detect.outputs.blitzlog_env }}
+      # The tag (and the full image reference) both bakes bake into
+      # their AMI / image. Computed ONCE, here.
+      agent_image_tag: ${{ steps.agent-image.outputs.agent_image_tag }}
+      agent_image_ref: ${{ steps.agent-image.outputs.agent_image_ref }}
 
     env:
       IMAGE_NAME: blitzlog-agent
@@ -247,14 +292,6 @@ jobs:
           echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
           echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Install mise
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
-        uses: jdx/mise-action@v4
-
-      - name: Install Python toolchain
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
-        run: mise install
-
       - name: Set up QEMU
         if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         uses: docker/setup-qemu-action@v4
@@ -271,72 +308,134 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build Lambda bundle
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
-        run: mise run build
-
-      # `mise run build` writes to infra/aws/modules/core/build — the same
-      # directory `data "archive_file" "lambda_zip"` reads via
-      # `${path.module}/build` (infra/aws/modules/core/lambda.tf:4-7). It was
-      # `infra/build` before the per-cloud split (issue #126); that path is
-      # gone, so this zip was reading a directory nothing populated.
-      - name: Zip Lambda bundle for release asset
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
-        # 4 levels up from infra/aws/modules/core/build lands in infra/, which
-        # is where the upload step below expects the artifact (infra/blitzlog-lambda.zip).
-        working-directory: infra/aws/modules/core/build
-        run: zip -r ../../../../blitzlog-lambda.zip .
-
-      # Build and push the agent image. The tag depends on the mode:
-      #   pr-test  -> v{new_version}-pr{N}  (e.g. v0.1.1-pr107)
-      #   release -> v{new_version} + :latest
+      # Resolve the agent image tag — the ONE place the formula lives
+      # (issue #202).
       #
-      # NOTE: the tag formula here MUST match the AGENT_IMAGE_TAG
-      # computed in the "Resolve Packer vars" step below — Packer
-      # bakes exactly this image tag into the AMI.
+      #   pr-test  -> v{new_version}-pr{N}  (e.g. v0.1.1-pr107)
+      #   release -> v{new_version}
+      #
+      # The tag is published as a job output and consumed by the two
+      # bake jobs, which bake exactly this tag into their AMI / image.
+      # Deriving it in each job is how the two bakes end up baking
+      # DIFFERENT agent images.
+      - name: Resolve the agent image tag
+        id: agent-image
+        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
+        env:
+          MODE: ${{ steps.detect.outputs.mode }}
+          BLITZLOG_ENV: ${{ steps.detect.outputs.blitzlog_env }}
+          NEW_VERSION: ${{ steps.detect.outputs.new_version }}
+          PR_NUMBER: ${{ steps.detect.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          # BLITZLOG_ENV (dev / prod) comes from the ref-gate action via
+          # the detect step — NOT re-derived here.
+          #
+          #   dev  <- pr-test:  last-writer-wins on /blitzlog/dev/...
+          #   prod <- release: /blitzlog/prod/...
+          case "$BLITZLOG_ENV" in
+            dev)
+              AGENT_IMAGE_TAG="v${NEW_VERSION}-pr${PR_NUMBER}"
+              ;;
+            prod)
+              AGENT_IMAGE_TAG="v${NEW_VERSION}"
+              ;;
+            *)
+              echo "FATAL: ref-gate returned BLITZLOG_ENV='$BLITZLOG_ENV' (mode=$MODE); expected dev or prod." >&2
+              exit 1
+              ;;
+          esac
+          AGENT_IMAGE_REF="${REGISTRY}/${OWNER}/${IMAGE_NAME}:${AGENT_IMAGE_TAG}"
+          echo "agent_image_tag=$AGENT_IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "agent_image_ref=$AGENT_IMAGE_REF" >> "$GITHUB_OUTPUT"
+          echo "Agent image: $AGENT_IMAGE_REF"
+
+      # Build and push the agent image under the tag resolved above.
+      # The `:latest` tag is release-mode only — it is reserved for the
+      # release-mode build, which has a real version-bump commit behind
+      # it. A pr-test build pushing `:latest` would silently promote a
+      # pre-merge image to the production tag.
       - name: Build and push blitzlog-agent image
         if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         env:
-          IMAGE_TAG: ${{ steps.detect.outputs.new_version }}
-          SUFFIX_TO_USE: ${{ steps.detect.outputs.mode == 'pr-test' && format('-pr{0}', steps.detect.outputs.pr_number) || '' }}
+          IMAGE_REF: ${{ steps.agent-image.outputs.agent_image_ref }}
         run: |
           set -euo pipefail
-          IMAGE_BASE="${REGISTRY}/${OWNER}/${IMAGE_NAME}:v${IMAGE_TAG}${SUFFIX_TO_USE}"
           IMAGE_LATEST="${REGISTRY}/${OWNER}/${IMAGE_NAME}:latest"
-          echo "Pushing: $IMAGE_BASE"
+          echo "Pushing: $IMAGE_REF"
           if [ "${{ steps.detect.outputs.mode }}" = "release" ]; then
             echo "Also pushing: $IMAGE_LATEST"
             docker buildx build \
               --push \
               --platform linux/arm64 \
-              -t "$IMAGE_BASE" \
+              -t "$IMAGE_REF" \
               -t "$IMAGE_LATEST" \
               ./packages/images/agent
           else
             docker buildx build \
               --push \
               --platform linux/arm64 \
-              -t "$IMAGE_BASE" \
+              -t "$IMAGE_REF" \
               ./packages/images/agent
           fi
 
-      # ----------------------------------------------------------------
-      # Bake the AMI from the image we just pushed (issue #91).
-      #
-      # The Packer pipeline (infra/aws/packer/agent-docker-ubuntu.pkr.hcl)
-      # already publishes the AMI id to /blitzlog/<env>/agent-ami-id-
-      # docker-ubuntu via its shell-local post-processor; we just need
-      # to map mode -> Packer `environment`:
-      #
-      #   pr-test  -> environment=dev   -> /blitzlog/dev/... (dev agents)
-      #   release -> environment=prod  -> /blitzlog/prod/... (prod agents)
-      #
-      # agent_image_tag MUST match the IMAGE_BASE tag above (the one
-      # that was just pushed); see the NOTE on the build step.
-      # ----------------------------------------------------------------
+  # ----------------------------------------------------------------
+  # The AWS AMI bake (issue #202).
+  #
+  # Extracted from the `release` job so it can run in PARALLEL with
+  # the Alicloud bake: the two bakes consume the same input (the agent
+  # image tag) and write to different stores (SSM vs OOS). Nothing
+  # about the AWS bake has to finish before the Alicloud one starts,
+  # so neither of them waits for the other.
+  #
+  # The Packer pipeline (infra/aws/packer/agent-docker-ubuntu.pkr.hcl)
+  # already publishes the AMI id to /blitzlog/<env>/agent-ami-id-
+  # docker-ubuntu via its shell-local post-processor; we just need to
+  # map mode -> Packer `environment`:
+  #
+  #   pr-test  -> environment=dev   -> /blitzlog/dev/... (dev agents)
+  #   release -> environment=prod  -> /blitzlog/prod/... (prod agents)
+  #
+  # The agent image tag comes from the `build-image` job's output — the
+  # same string the image was pushed under, so the AMI bakes exactly
+  # the image that was just built.
+  # ----------------------------------------------------------------
+  aws-packer:
+    name: Bake the AWS agent AMI
+    # The image has to exist in GHCR before this job can pull it into
+    # the AMI. Nothing else — the Alicloud bake has the same
+    # dependency, so the two run concurrently.
+    needs: build-image
+    runs-on: ubuntu-26.04-arm
+    # 30 min covers the Packer build (~12 min) plus the AWS API calls
+    # and the buffer.
+    timeout-minutes: 30
+
+    # Job-level permissions REPLACE the workflow-level block: this job
+    # reads the repo, pulls the agent image from GHCR and OIDC's into
+    # the Packer build role. It does NOT push images.
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+
+    # The AMI id (and where it was published) for the jobs downstream
+    # of this one.
+    outputs:
+      ami_id: ${{ steps.packer.outputs.ami_id }}
+      ssm_path: ${{ steps.packer-vars.outputs.ssm_path }}
+
+    env:
+      BUILD_REF: ${{ inputs.ref || github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          fetch-depth: 1
 
       - name: Install Packer
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         uses: hashicorp/setup-packer@v3
         # v2 of hashicorp/setup-packer renamed the input from
         # `packer_version` (v1) to `version`. Passing the old name fails
@@ -346,7 +445,6 @@ jobs:
           version: 1.16.1
 
       - name: Configure AWS credentials (OIDC) for Packer
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           # OIDC into the role that infra/aws/bootstrap/packer-role.tf
@@ -358,32 +456,30 @@ jobs:
 
       - name: Resolve Packer vars from mode
         id: packer-vars
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         env:
-          MODE: ${{ steps.detect.outputs.mode }}
-          BLITZLOG_ENV: ${{ steps.detect.outputs.blitzlog_env }}
-          NEW_VERSION: ${{ steps.detect.outputs.new_version }}
-          PR_NUMBER: ${{ steps.detect.outputs.pr_number }}
+          BLITZLOG_ENV: ${{ needs.build-image.outputs.blitzlog_env }}
+          AGENT_IMAGE_TAG: ${{ needs.build-image.outputs.agent_image_tag }}
         run: |
           set -euo pipefail
-          # BLITZLOG_ENV (dev / prod) comes from the ref-gate action via
-          # the detect step — NOT re-derived here. The scrummaster-packer
-          # job reads the same output, so the two AMI bakes cannot drift
-          # onto different environments.
+          # BLITZLOG_ENV (dev / prod) comes from the `build-image` job's
+          # ref-gate output — NOT re-derived here. The Alicloud bake
+          # reads the SAME output, so the two bakes cannot drift onto
+          # different environments.
           #
           #   dev  <- pr-test:  last-writer-wins on /blitzlog/dev/...
           #   prod <- release: /blitzlog/prod/...
+          #
+          # AGENT_IMAGE_TAG likewise: the tag the image was pushed
+          # under, handed over as a job output.
           case "$BLITZLOG_ENV" in
             dev)
-              AGENT_IMAGE_TAG="v${NEW_VERSION}-pr${PR_NUMBER}"
               SSM_PATH="/blitzlog/dev/agent-ami-id-docker-ubuntu"
               ;;
             prod)
-              AGENT_IMAGE_TAG="v${NEW_VERSION}"
               SSM_PATH="/blitzlog/prod/agent-ami-id-docker-ubuntu"
               ;;
             *)
-              echo "FATAL: ref-gate returned BLITZLOG_ENV='$BLITZLOG_ENV' (mode=$MODE); expected dev or prod." >&2
+              echo "FATAL: the image build job reported BLITZLOG_ENV='$BLITZLOG_ENV'; expected dev or prod." >&2
               exit 1
               ;;
           esac
@@ -394,13 +490,11 @@ jobs:
           echo "ssm_path=$SSM_PATH"              >> "$GITHUB_OUTPUT"
 
       - name: Packer init
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         working-directory: infra/aws/packer
         run: packer init agent-docker-ubuntu.pkr.hcl
 
       - name: Packer build (bake AMI, publish id to SSM)
         id: packer
-        if: steps.detect.outputs.mode == 'pr-test' || steps.detect.outputs.mode == 'release'
         working-directory: infra/aws/packer
         env:
           BLITZLOG_ENV: ${{ steps.packer-vars.outputs.blitzlog_env }}
@@ -410,7 +504,8 @@ jobs:
           # ghcr.io` before pulling the blitzlog-agent image. Empty when
           # the secret isn't set; the script warns and the pull fails.
           # The workflow's own token by default — it is short-lived and
-          # scoped to this repo, and the workflow has `packages: write`.
+          # scoped to this repo, and this job has `packages: read` (it
+          # pulls the image; only the `build-image` job pushes one).
           # A repository secret overrides it when the automatic token
           # cannot reach the package (the image lives in another repo,
           # or the package linkage is not in place): a classic PAT with
@@ -447,219 +542,17 @@ jobs:
           echo "Published to ${{ steps.packer-vars.outputs.ssm_path }} via the Packer post-processor (05-publish-ami-id.sh)."
           echo "ami_id=$AMI_ID" >> "$GITHUB_OUTPUT"
 
-      # PR-test-only: post a PR comment describing the build. Fails loudly
-      # if no open PR is found on $BUILD_REF (we already detected this
-      # in the Detect step; here we re-check and emit a clear error).
-      - name: Post PR-test release comment
-        if: steps.detect.outputs.mode == 'pr-test'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          PR_NUMBER="${{ steps.detect.outputs.pr_number }}"
-          if [ -z "$PR_NUMBER" ]; then
-            echo "FATAL: pr-test mode requires an open PR for ${{ env.BUILD_REF }}" >&2
-            exit 1
-          fi
-          IMAGE_TAG="v${{ steps.detect.outputs.new_version }}-pr${PR_NUMBER}"
-          NEW_VERSION="${{ steps.detect.outputs.new_version }}"
-          BUMP="${{ steps.detect.outputs.bump }}"
-          CURRENT=$(grep -E '^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' lambda/version.py | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
-          AMI_ID="${{ steps.packer.outputs.ami_id }}"
-          SSM_PATH="${{ steps.packer-vars.outputs.ssm_path }}"
-          COMMENT_BODY="## Release PR-test output"
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="- Current version (lambda/version.py): \`${CURRENT}\`"
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="- Bump type (auto-detected by git-cliff from conventional commits): \`${BUMP}\`"
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="- New version: \`${NEW_VERSION}\`"
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="- Image tag: \`${IMAGE_TAG}\`"
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="- Image registry: \`${REGISTRY}/${OWNER}/${IMAGE_NAME}:${IMAGE_TAG}\`"
-          COMMENT_BODY+=$'\n'
-          if [ -n "$AMI_ID" ]; then
-            COMMENT_BODY+="- AMI id: \`${AMI_ID}\`"
-            COMMENT_BODY+=$'\n'
-            COMMENT_BODY+="- SSM param (dev): \`${SSM_PATH}\`"
-            COMMENT_BODY+=$'\n'
-          fi
-          COMMENT_BODY+=$'\n'
-          COMMENT_BODY+="The image is built and pushed with the bumped version, and a dev AMI has been baked from it. Source is NOT modified by this run. To land this version on the canonical release branch, run this workflow against \`main\` (or a release branch) — the mode auto-detects from the ref's open-PR status."
-          gh pr comment "${PR_NUMBER}" --body "${COMMENT_BODY}" || true
-
-      # Release-only: bump lambda/version.py, commit, push (with
-      # fallback to release branch + gh pr create if direct push to
-      # BUILD_REF fails), then tag. lambda/version.py is the only
-      # source of truth — no manifest file to keep in sync.
-      - name: Bump version in source (release only)
-        if: steps.detect.outputs.mode == 'release'
-        id: bump
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Operator-supplied repo variable identifying the pool
-          # whose /blitzlog/users/<OWNER>/git-author/{name,email}
-          # SSM params hold the commit author identity. The
-          # deploy-role's SSMGitAuthorIdentityRead grant (see
-          # infra/aws/bootstrap/deploy-role.tf) lets the worker fetch
-          # them. Optional: when unset, the Bump step falls back
-          # to the historical `release-bot` identity (issue #119
-          # legacy carve-out) so the canonical release pipeline
-          # works on a repo that hasn't yet provisioned a
-          # user-pool stack. Operators who want the per-pool
-          # identity set vars.OWNER_LOGIN at the repo level and
-          # `cd infra/aws/user-pool && terraform apply` once; the
-          # fallback then silently picks up the SSM-sourced
-          # identity.
-          OWNER_LOGIN: ${{ vars.OWNER_LOGIN }}
-        run: |
-          set -euo pipefail
-          # Identity resolution (issue #119, fallback to release-bot):
-          #   1. vars.OWNER_LOGIN set + SSM git-author params set
-          #      -> use the operator-managed identity
-          #   2. vars.OWNER_LOGIN unset OR SSM params missing
-          #      -> use the historical `release-bot` literal
-          #         (matches pre-#119 behavior, keeps the canonical
-          #         [skip ci] Bump commit attributable to a stable
-          #         bot identity that any reviewer can map to a
-          #         GitHub account)
-          #
-          # This is a deliberate relaxation from the strict
-          # fail-loud in PR #128: the strict version required
-          # operator setup before any release could run, which
-          # broke the canonical release pipeline on main where
-          # no operator has run the bootstrap yet. The fallback
-          # is opt-out (set vars.OWNER_LOGIN to a real owner to
-          # turn it off; the SSM-missing branch then triggers
-          # the FATAL with the same operator-actionable hint as
-          # before).
-          if [ -n "${OWNER_LOGIN:-}" ]; then
-            GIT_AUTHOR_NAME=$(aws ssm get-parameter \
-              --name "/blitzlog/users/${OWNER_LOGIN}/git-author/name" \
-              --query Parameter.Value --output text --region ap-east-1 \
-              2>/dev/null || echo "")
-            GIT_AUTHOR_EMAIL=$(aws ssm get-parameter \
-              --name "/blitzlog/users/${OWNER_LOGIN}/git-author/email" \
-              --query Parameter.Value --output text --region ap-east-1 \
-              2>/dev/null || echo "")
-            if [ -z "$GIT_AUTHOR_NAME" ] || [ -z "$GIT_AUTHOR_EMAIL" ]; then
-              echo "FATAL: /blitzlog/users/${OWNER_LOGIN}/git-author/{name,email}" >&2
-              echo "  are not set in SSM (issue #119). Either:" >&2
-              echo "  - run 'cd infra/aws/user-pool && terraform apply' after" >&2
-              echo "    setting git_author_name / git_author_email in" >&2
-              echo "    infra/aws/user-pool/terraform.tfvars (defaults derive" >&2
-              echo "    from owner_login when both are unset), OR" >&2
-              echo "  - unset vars.OWNER_LOGIN to fall back to the" >&2
-              echo "    historical release-bot identity." >&2
-              exit 1
-            fi
-            echo "Using operator-managed git identity from /blitzlog/users/${OWNER_LOGIN}/git-author/{name,email}"
-          else
-            # Legacy fallback. Matches the pre-#119 Bump step's
-            # hardcoded identity verbatim so the canonical release
-            # pipeline works on a repo that hasn't yet provisioned
-            # a user-pool. Emitting a WARN (not a fatal) keeps
-            # the operator's attention on the migration path
-            # without blocking releases.
-            echo "WARN: vars.OWNER_LOGIN is unset; falling back to the historical 'release-bot' identity" >&2
-            echo "  (issue #119 legacy carve-out). To use an operator-managed identity instead, set" >&2
-            echo "  vars.OWNER_LOGIN to a GitHub login and run 'cd infra/aws/user-pool && terraform apply'." >&2
-            GIT_AUTHOR_NAME="release-bot"
-            GIT_AUTHOR_EMAIL="release-bot@users.noreply.github.com"
-          fi
-          git config user.name "${GIT_AUTHOR_NAME}"
-          git config user.email "${GIT_AUTHOR_EMAIL}"
-          NEW_VERSION="${{ steps.detect.outputs.new_version }}"
-          sed -i -E "s/^__version__\\s*=\\s*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"/__version__ = \"${NEW_VERSION}\"/" lambda/version.py
-          git add lambda/version.py
-          git commit -m "chore(release): ${NEW_VERSION} [skip ci]"
-
-          # Try direct push to BUILD_REF. If that succeeds, that's the
-          # ref the Tag step will use. If it fails (typical for `main`
-          # with branch protection), create a release branch + open a
-          # PR; the release branch becomes the ref the Tag step uses.
-          if git push origin "${{ env.BUILD_REF }}"; then
-            echo "release_ref=${{ env.BUILD_REF }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "WARN: direct push to ${{ env.BUILD_REF }} failed (likely branch protection); falling back to release branch + PR" >&2
-            RELEASE_BRANCH="release/v${NEW_VERSION}-$(date +%s)"
-            git checkout -b "$RELEASE_BRANCH"
-            git push origin "$RELEASE_BRANCH"
-            gh pr create \
-              --base "${{ env.BUILD_REF }}" \
-              --head "$RELEASE_BRANCH" \
-              --title "chore(release): ${NEW_VERSION}" \
-              --body "Automated release PR.\n\nBumps \`lambda/version.py\` to ${NEW_VERSION}.\n\nMerge to trigger the release image build via the canonical v* tag path." \
-              --label "release" || true
-            echo "release_ref=$RELEASE_BRANCH" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Release-only: tag the release. Consumes the Bump step's
-      # `release_ref` output. The `if: steps.detect.outputs.mode == ...`
-      # is already enforced via this step's gate on Bump.
-      - name: Tag the release (release only)
-        if: steps.detect.outputs.mode == 'release' && steps.bump.outputs.release_ref
-        run: |
-          set -euo pipefail
-          NEW_VERSION="${{ steps.detect.outputs.new_version }}"
-          git checkout "${{ steps.bump.outputs.release_ref }}"
-          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
-          git push origin "v${NEW_VERSION}"
-
-      # Release-only: upload the Lambda zip to a GitHub Release tagged
-      # v{new_version}. The image-build step already pushed the image
-      # with :latest.
-      - name: Upload Lambda zip to release
-        if: steps.detect.outputs.mode == 'release'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ steps.detect.outputs.new_version }}
-          files: infra/blitzlog-lambda.zip
-
-  # ----------------------------------------------------------------
-  # Apply terraform to the env implied by the release mode
-  # (issue #92). The `release` job above already determined the mode
-  # (pr-test vs release) from the ref's open-PR status; this job
-  # maps that to a per-env stack:
-  #
-  #   pr-test  -> apply infra/dev
-  #   release -> apply infra/prod
-  #
-  # OIDC role: blitzlog-deploy-role, provisioned by
-  # infra/aws/bootstrap/deploy-role.tf. Trust policy mirrors the
-  # Packer role's OIDC block (any branch of great-wall-connect/
-  # blitzlog) but drops the EC2 service-principal statement — the
-  # local-exec in infra/aws/modules/core/lambda.tf:35-92 runs on the
-  # runner, not on an EC2 instance.
-  #
-  # Per-env concurrency serializes CI runs (cancel-in-progress:
-  # false) so a long apply blocks the next one rather than racing
-  # it. Local-vs-CI races remain possible (the project chose no
-  # DynamoDB lock table; see infra/aws/prod/main.tf:4-9 and
-  # README.md:295-307).
-  #
-  # Prod gate: when the mode is `release` (prod), the job would
-  # normally declare `environment: production` to wait on the
-  # `production` GitHub Environment's required reviewers
-  # (CODEOWNERS). That gate is temporarily disabled (see TODO
-  # in the deploy job) because the repo's `production` Environment
-  # blocks OIDC token issuance for unmerged branches, which fails
-  # the deploy step on PRs. Re-add the `environment:` block once
-  # the Environment is configured to allow the merged ref.
-  # ----------------------------------------------------------------
   # The scrummaster AMI bake (epic #134). Runs as a SEPARATE JOB so it
-  # executes concurrently with `release` rather than after it — the two
-  # AMIs are independent, and serially baking them doubles wall-clock on
-  # every dispatch. It applies the SAME ref-gate composite action as
-  # `release`, so the agent AMI and the scrummaster AMI can never be
-  # published under different environments.
+  # executes concurrently with the agent AMI bake rather than after it —
+  # the two AMIs are independent, and serially baking them doubles
+  # wall-clock on every dispatch. It applies the SAME ref-gate composite
+  # action as `build-image`, so the agent AMI and the scrummaster AMI can
+  # never be published under different environments.
   scrummaster-packer:
     # The name can't interpolate a step output (job `name:` is evaluated
     # before steps run), so it just says what it does; the env lands in
     # the logs and in the SSM parameter path.
-    name: Bake scrummaster AMI (parallels release job)
+    name: Bake scrummaster AMI (parallels the agent AMI bake)
 
     # GATED OFF until the per-cloud structure (issue #126 / PR #155) is on
     # main. Unset repo variable = never runs.
@@ -667,9 +560,9 @@ jobs:
     # To enable:
     #   gh variable set ENABLE_SCRUMMASTER_BAKE --body true
     #
-    # It is a separate job rather than extra steps in `release` because
-    # steps within a job are sequential — this is the only way to bake
-    # two AMIs at once.
+    # It is a separate job rather than extra steps in the bake job
+    # because steps within a job are sequential — this is the only way
+    # to bake two AMIs at once.
     #
     # It is deliberately NOT in the `deploy` job's `needs` (see below).
     # While this bake was in that list, a failure here would have failed
@@ -746,14 +639,16 @@ jobs:
 
   # ----------------------------------------------------------------
   # The Alicloud image bake (issue #125). Runs as a SEPARATE JOB so
-  # it does not block the AWS leg's steps — but it DOES depend on the
-  # `release` job, because the bake pulls the agent image from ghcr.io
-  # and the `release` job is what pushes it. See the `needs:` comment
-  # on the job for the full reasoning.
+  # it does not block the AWS leg's steps — and since issue #202 it
+  # runs CONCURRENTLY with the AWS bake: both depend only on the
+  # `build-image` job, which is what pushes the agent image to
+  # ghcr.io. See the `needs:` comment on the job for the full
+  # reasoning.
   #
-  # It applies the SAME ref-gate composite action as `release`, so the
-  # AWS agent AMI and the Alicloud agent image can never be published
-  # under different environments.
+  # It reads the SAME `blitzlog_env` and agent image tag as the AWS
+  # bake — the `build-image` job's outputs — so the AWS agent AMI and
+  # the Alicloud agent image can never be published under different
+  # environments or baked from different images.
   #
   # It is NOT in the `deploy` job's `needs`: a failure here must not
   # fail the AWS deploy. The Alicloud deploy path reads the image id
@@ -775,15 +670,16 @@ jobs:
     #   gh variable set ENABLE_ALICLOUD_BAKE --body true
     if: ${{ vars.ENABLE_ALICLOUD_BAKE == 'true' }}
 
-    # `needs: release` is REQUIRED, not an optimisation. The bake
+    # `needs: build-image` is REQUIRED, not an optimisation. The bake
     # pulls the agent image from ghcr.io (`03-bake-images.sh`), and
-    # the `release` job is what pushes it — so running the bake
+    # the `build-image` job is what pushes it — so running the bake
     # before the push would bake the PREVIOUS image (or fail with
-    # `unauthorized`/`manifest unknown`). It also gives the job the
-    # resolved `new_version` and `pr_number`, which together form the
-    # agent image tag — the tag formula is therefore shared with the
-    # AWS leg by construction, with no second git-cliff run that could
-    # drift.
+    # `unauthorized`/`manifest unknown`).
+    #
+    # It also hands the job the agent image tag — the SAME tag the AWS
+    # bake uses, because both read the `build-image` job's output.
+    # The tag formula therefore exists once, not twice, so the two
+    # bakes cannot bake DIFFERENT agent images.
     #
     # It is deliberately NOT in the `deploy` job's `needs`: a failure
     # here must not fail the AWS deploy. The Alicloud deploy path
@@ -791,7 +687,7 @@ jobs:
     # public Ubuntu image when the parameter is missing, so an
     # un-baked Alicloud image degrades to "no baked agent image"
     # rather than "no deploy".
-    needs: release
+    needs: build-image
     runs-on: ubuntu-26.04-arm
 
     permissions:
@@ -810,14 +706,12 @@ jobs:
           ref: ${{ env.BUILD_REF }}
           fetch-depth: 1
 
-      # Same gate, same action, same decision. `mode` is always one of
-      # release / pr-test here — a refused ref fails this step, which
-      # fails the job, exactly as it fails `release`.
-      - name: Ref gate
-        id: ref-gate
-        uses: ./.github/actions/ref-gate
-        with:
-          build-ref: ${{ env.BUILD_REF }}
+      # NOTE: no ref-gate step here (issue #202). The gate lives in the
+      # `build-image` job, and this job depends on it: a refused ref
+      # fails that job, so this one never starts. Re-running the gate
+      # would be weaker, not stronger — two independent runs can
+      # disagree (a PR opened or closed between them) and the second
+      # one could fail this bake for a reason unrelated to the bake.
 
       - name: Install Packer
         uses: hashicorp/setup-packer@v3
@@ -848,31 +742,24 @@ jobs:
       - name: Resolve Packer vars from mode
         id: packer-vars
         env:
-          BLITZLOG_ENV: ${{ needs.release.outputs.blitzlog_env }}
-          NEW_VERSION: ${{ needs.release.outputs.new_version }}
-          PR_NUMBER: ${{ needs.release.outputs.pr_number }}
+          BLITZLOG_ENV: ${{ needs.build-image.outputs.blitzlog_env }}
+          AGENT_IMAGE_TAG: ${{ needs.build-image.outputs.agent_image_tag }}
         run: |
           set -euo pipefail
-          # BLITZLOG_ENV (dev / prod) comes from the `release` job's
-          # ref-gate output — NOT re-derived here, so the two image
-          # bakes cannot drift onto different environments.
+          # BLITZLOG_ENV (dev / prod) comes from the `build-image`
+          # job's ref-gate output — NOT re-derived here, so the two
+          # image bakes cannot drift onto different environments.
           #
           #   dev  <- pr-test:  last-writer-wins on /blitzlog/dev/...
           #   prod <- release: /blitzlog/prod/...
           #
-          # The agent image tag formula is byte-identical to the AWS
-          # leg's "Resolve Packer vars" step, and both legs read the
-          # same `new_version` / `pr_number` from the `release` job —
-          # so the two bakes cannot bake DIFFERENT agent images.
+          # AGENT_IMAGE_TAG is that job's output too — the tag the
+          # image was pushed under, and the same string the AWS leg
+          # bakes. There is no second copy of the tag formula.
           case "$BLITZLOG_ENV" in
-            dev)
-              AGENT_IMAGE_TAG="v${NEW_VERSION}-pr${PR_NUMBER}"
-              ;;
-            prod)
-              AGENT_IMAGE_TAG="v${NEW_VERSION}"
-              ;;
+            dev|prod) ;;
             *)
-              echo "FATAL: the release job reported BLITZLOG_ENV='$BLITZLOG_ENV'; expected dev or prod." >&2
+              echo "FATAL: the image build job reported BLITZLOG_ENV='$BLITZLOG_ENV'; expected dev or prod." >&2
               exit 1
               ;;
           esac
@@ -1057,7 +944,7 @@ jobs:
             exit 1
           fi
           echo "Baked ECS image: $IMAGE_ID"
-          echo "Published to /blitzlog/${BLITZLOG_ENV}/agent-ami-id-ecs-ubuntu via the Packer post-processor (05-publish-ami-id.sh)."
+          echo "Published to blitzlog/${BLITZLOG_ENV}/agent-ami-id-ecs-ubuntu via the Packer post-processor (05-publish-ami-id.sh)."
           echo "image_id=$IMAGE_ID" >> "$GITHUB_OUTPUT"
 
       # Release the EIP, whatever the bake's outcome.
@@ -1085,29 +972,346 @@ jobs:
           fi
           scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 
+  # ----------------------------------------------------------------
+  # The release artifacts (issue #202).
+  #
+  # This job publishes what a release IS: the version bump, the git
+  # tag and the Lambda zip asset. It used to be the same job as the
+  # image build and the AWS bake; splitting them apart is what lets
+  # the two bakes run in parallel.
+  #
+  # It runs AFTER the AWS bake on purpose. The bump is computed from
+  # the last v* tag, so creating the tag before the AMI bake succeeded
+  # would change the base of the next dispatch's computation — a
+  # re-dispatch after a failed bake would compute a DIFFERENT version.
+  # A failed bake therefore means no version bump, no tag and no
+  # release asset, and the run is red.
+  #
+  # The Alicloud bake is deliberately NOT in this job's `needs`: it is
+  # experimental and gated off, and a failure there must not block the
+  # AWS release.
+  # ----------------------------------------------------------------
+  release:
+    name: Publish release artifacts
+    needs: [build-image, aws-packer]
+    runs-on: ubuntu-26.04-arm
+    # 15 min covers the Lambda bundle build + zip, the bump commit +
+    # push, the tag push and the release-asset upload.
+    timeout-minutes: 15
+
+    # Job-level permissions REPLACE the workflow-level block: this job
+    # pushes the version-bump commit and the tag, opens the fallback
+    # release PR, comments on the PR and uploads the release asset.
+    # `id-token` is for the OIDC session the Bump step uses to read
+    # the operator-managed git identity from SSM.
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+
+    env:
+      BUILD_REF: ${{ inputs.ref || github.ref_name }}
+      IMAGE_NAME: blitzlog-agent
+      REGISTRY: ghcr.io
+      OWNER: great-wall-connect
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The Lambda bundle is built for the release asset only — the
+      # deploy job builds its own copy of the bundle for the function.
+      # The pr-test path skips the toolchain and the build entirely.
+      - name: Install mise
+        if: needs.build-image.outputs.mode == 'release'
+        uses: jdx/mise-action@v4
+
+      - name: Install Python toolchain
+        if: needs.build-image.outputs.mode == 'release'
+        run: mise install
+
+      # The Bump step reads the operator-managed git identity from SSM
+      # (/blitzlog/users/<owner>/git-author/{name,email}). It used to
+      # borrow the credentials the Packer step had configured; the bake
+      # now lives in its own job, so this job needs its own OIDC
+      # session — same role, same region, only the session is new.
+      - name: Configure AWS credentials (OIDC) for the commit identity
+        if: needs.build-image.outputs.mode == 'release'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/blitzlog-packer-build-role
+          aws-region: ap-east-1
+
+      - name: Build Lambda bundle
+        if: needs.build-image.outputs.mode == 'release'
+        run: mise run build
+
+      # `mise run build` writes to infra/aws/modules/core/build — the same
+      # directory `data "archive_file" "lambda_zip"` reads via
+      # `${path.module}/build` (infra/aws/modules/core/lambda.tf:4-7). It was
+      # `infra/build` before the per-cloud split (issue #126); that path is
+      # gone, so this zip was reading a directory nothing populated.
+      - name: Zip Lambda bundle for release asset
+        if: needs.build-image.outputs.mode == 'release'
+        # 4 levels up from infra/aws/modules/core/build lands in infra/, which
+        # is where the upload step below expects the artifact (infra/blitzlog-lambda.zip).
+        working-directory: infra/aws/modules/core/build
+        run: zip -r ../../../../blitzlog-lambda.zip .
+
+      # PR-test-only: post a PR comment describing the build. Fails loudly
+      # if no open PR is found on $BUILD_REF (we already detected this
+      # in the Detect step; here we re-check and emit a clear error).
+      - name: Post PR-test release comment
+        if: needs.build-image.outputs.mode == 'pr-test'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="${{ needs.build-image.outputs.pr_number }}"
+          if [ -z "$PR_NUMBER" ]; then
+            echo "FATAL: pr-test mode requires an open PR for ${{ env.BUILD_REF }}" >&2
+            exit 1
+          fi
+          # The image tag is the one the image was pushed under — the
+          # same string the AWS bake baked into the AMI.
+          IMAGE_TAG="${{ needs.build-image.outputs.agent_image_tag }}"
+          NEW_VERSION="${{ needs.build-image.outputs.new_version }}"
+          BUMP="${{ needs.build-image.outputs.bump }}"
+          CURRENT=$(grep -E '^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' lambda/version.py | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
+          AMI_ID="${{ needs.aws-packer.outputs.ami_id }}"
+          SSM_PATH="${{ needs.aws-packer.outputs.ssm_path }}"
+          COMMENT_BODY="## Release PR-test output"
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="- Current version (lambda/version.py): \`${CURRENT}\`"
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="- Bump type (auto-detected by git-cliff from conventional commits): \`${BUMP}\`"
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="- New version: \`${NEW_VERSION}\`"
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="- Image tag: \`${IMAGE_TAG}\`"
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="- Image registry: \`${REGISTRY}/${OWNER}/${IMAGE_NAME}:${IMAGE_TAG}\`"
+          COMMENT_BODY+=$'\n'
+          if [ -n "$AMI_ID" ]; then
+            COMMENT_BODY+="- AMI id: \`${AMI_ID}\`"
+            COMMENT_BODY+=$'\n'
+            COMMENT_BODY+="- SSM param (dev): \`${SSM_PATH}\`"
+            COMMENT_BODY+=$'\n'
+          fi
+          COMMENT_BODY+=$'\n'
+          COMMENT_BODY+="The image is built and pushed with the bumped version, and a dev AMI has been baked from it. Source is NOT modified by this run. To land this version on the canonical release branch, run this workflow against \`main\` (or a release branch) — the mode auto-detects from the ref's open-PR status."
+          gh pr comment "${PR_NUMBER}" --body "${COMMENT_BODY}" || true
+
+      # Release-only: bump lambda/version.py, commit, push (with
+      # fallback to release branch + gh pr create if direct push to
+      # BUILD_REF fails), then tag. lambda/version.py is the only
+      # source of truth — no manifest file to keep in sync.
+      - name: Bump version in source (release only)
+        if: needs.build-image.outputs.mode == 'release'
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Operator-supplied repo variable identifying the pool
+          # whose /blitzlog/users/<OWNER>/git-author/{name,email}
+          # SSM params hold the commit author identity. The
+          # deploy-role's SSMGitAuthorIdentityRead grant (see
+          # infra/aws/bootstrap/deploy-role.tf) lets the worker fetch
+          # them. Optional: when unset, the Bump step falls back
+          # to the historical `release-bot` identity (issue #119
+          # legacy carve-out) so the canonical release pipeline
+          # works on a repo that hasn't yet provisioned a
+          # user-pool stack. Operators who want the per-pool
+          # identity set vars.OWNER_LOGIN at the repo level and
+          # `cd infra/aws/user-pool && terraform apply` once; the
+          # fallback then silently picks up the SSM-sourced
+          # identity.
+          OWNER_LOGIN: ${{ vars.OWNER_LOGIN }}
+        run: |
+          set -euo pipefail
+          # Identity resolution (issue #119, fallback to release-bot):
+          #   1. vars.OWNER_LOGIN set + SSM git-author params set
+          #      -> use the operator-managed identity
+          #   2. vars.OWNER_LOGIN unset OR SSM params missing
+          #      -> use the historical `release-bot` literal
+          #         (matches pre-#119 behavior, keeps the canonical
+          #         [skip ci] Bump commit attributable to a stable
+          #         bot identity that any reviewer can map to a
+          #         GitHub account)
+          #
+          # This is a deliberate relaxation from the strict
+          # fail-loud in PR #128: the strict version required
+          # operator setup before any release could run, which
+          # broke the canonical release pipeline on main where
+          # no operator has run the bootstrap yet. The fallback
+          # is opt-out (set vars.OWNER_LOGIN to a real owner to
+          # turn it off; the SSM-missing branch then triggers
+          # the FATAL with the same operator-actionable hint as
+          # before).
+          if [ -n "${OWNER_LOGIN:-}" ]; then
+            GIT_AUTHOR_NAME=$(aws ssm get-parameter \
+              --name "/blitzlog/users/${OWNER_LOGIN}/git-author/name" \
+              --query Parameter.Value --output text --region ap-east-1 \
+              2>/dev/null || echo "")
+            GIT_AUTHOR_EMAIL=$(aws ssm get-parameter \
+              --name "/blitzlog/users/${OWNER_LOGIN}/git-author/email" \
+              --query Parameter.Value --output text --region ap-east-1 \
+              2>/dev/null || echo "")
+            if [ -z "$GIT_AUTHOR_NAME" ] || [ -z "$GIT_AUTHOR_EMAIL" ]; then
+              echo "FATAL: /blitzlog/users/${OWNER_LOGIN}/git-author/{name,email}" >&2
+              echo "  are not set in SSM (issue #119). Either:" >&2
+              echo "  - run 'cd infra/aws/user-pool && terraform apply' after" >&2
+              echo "    setting git_author_name / git_author_email in" >&2
+              echo "    infra/aws/user-pool/terraform.tfvars (defaults derive" >&2
+              echo "    from owner_login when both are unset), OR" >&2
+              echo "  - unset vars.OWNER_LOGIN to fall back to the" >&2
+              echo "    historical release-bot identity." >&2
+              exit 1
+            fi
+            echo "Using operator-managed git identity from /blitzlog/users/${OWNER_LOGIN}/git-author/{name,email}"
+          else
+            # Legacy fallback. Matches the pre-#119 Bump step's
+            # hardcoded identity verbatim so the canonical release
+            # pipeline works on a repo that hasn't yet provisioned
+            # a user-pool. Emitting a WARN (not a fatal) keeps
+            # the operator's attention on the migration path
+            # without blocking releases.
+            echo "WARN: vars.OWNER_LOGIN is unset; falling back to the historical 'release-bot' identity" >&2
+            echo "  (issue #119 legacy carve-out). To use an operator-managed identity instead, set" >&2
+            echo "  vars.OWNER_LOGIN to a GitHub login and run 'cd infra/aws/user-pool && terraform apply'." >&2
+            GIT_AUTHOR_NAME="release-bot"
+            GIT_AUTHOR_EMAIL="release-bot@users.noreply.github.com"
+          fi
+          git config user.name "${GIT_AUTHOR_NAME}"
+          git config user.email "${GIT_AUTHOR_EMAIL}"
+          NEW_VERSION="${{ needs.build-image.outputs.new_version }}"
+          sed -i -E "s/^__version__\\s*=\\s*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"/__version__ = \"${NEW_VERSION}\"/" lambda/version.py
+          git add lambda/version.py
+          git commit -m "chore(release): ${NEW_VERSION} [skip ci]"
+
+          # Try direct push to BUILD_REF. If that succeeds, that's the
+          # ref the Tag step will use. If it fails (typical for `main`
+          # with branch protection), create a release branch + open a
+          # PR; the release branch becomes the ref the Tag step uses.
+          if git push origin "${{ env.BUILD_REF }}"; then
+            echo "release_ref=${{ env.BUILD_REF }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "WARN: direct push to ${{ env.BUILD_REF }} failed (likely branch protection); falling back to release branch + PR" >&2
+            RELEASE_BRANCH="release/v${NEW_VERSION}-$(date +%s)"
+            git checkout -b "$RELEASE_BRANCH"
+            git push origin "$RELEASE_BRANCH"
+            gh pr create \
+              --base "${{ env.BUILD_REF }}" \
+              --head "$RELEASE_BRANCH" \
+              --title "chore(release): ${NEW_VERSION}" \
+              --body "Automated release PR.\n\nBumps \`lambda/version.py\` to ${NEW_VERSION}.\n\nMerge to trigger the release image build via the canonical v* tag path." \
+              --label "release" || true
+            echo "release_ref=$RELEASE_BRANCH" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Release-only: tag the release. Consumes the Bump step's
+      # `release_ref` output. The mode gate is already enforced via
+      # this step's gate on Bump.
+      - name: Tag the release (release only)
+        if: needs.build-image.outputs.mode == 'release' && steps.bump.outputs.release_ref
+        run: |
+          set -euo pipefail
+          NEW_VERSION="${{ needs.build-image.outputs.new_version }}"
+          git checkout "${{ steps.bump.outputs.release_ref }}"
+          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
+          git push origin "v${NEW_VERSION}"
+
+      # Release-only: upload the Lambda zip to a GitHub Release tagged
+      # v{new_version}. The image-build job already pushed the image
+      # with :latest.
+      - name: Upload Lambda zip to release
+        if: needs.build-image.outputs.mode == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.build-image.outputs.new_version }}
+          files: infra/blitzlog-lambda.zip
+
+  # ----------------------------------------------------------------
+  # Apply terraform to the env implied by the release mode
+  # (issue #92). The `build-image` job above already determined the mode
+  # (pr-test vs release) from the ref's open-PR status; this job
+  # maps that to a per-env stack:
+  #
+  #   pr-test  -> apply infra/dev
+  #   release -> apply infra/prod
+  #
+  # OIDC role: blitzlog-deploy-role, provisioned by
+  # infra/aws/bootstrap/deploy-role.tf. Trust policy mirrors the
+  # Packer role's OIDC block (any branch of great-wall-connect/
+  # blitzlog) but drops the EC2 service-principal statement — the
+  # local-exec in infra/aws/modules/core/lambda.tf:35-92 runs on the
+  # runner, not on an EC2 instance.
+  #
+  # Per-env concurrency serializes CI runs (cancel-in-progress:
+  # false) so a long apply blocks the next one rather than racing
+  # it. Local-vs-CI races remain possible (the project chose no
+  # DynamoDB lock table; see infra/aws/prod/main.tf:4-9 and
+  # README.md:295-307).
+  #
+  # Prod gate: when the mode is `release` (prod), the job would
+  # normally declare `environment: production` to wait on the
+  # `production` GitHub Environment's required reviewers
+  # (CODEOWNERS). That gate is temporarily disabled (see TODO
+  # in the deploy job) because the repo's `production` Environment
+  # blocks OIDC token issuance for unmerged branches, which fails
+  # the deploy step on PRs. Re-add the `environment:` block once
+  # the Environment is configured to allow the merged ref.
+  # ----------------------------------------------------------------
   deploy:
-    name: Apply terraform (${{ needs.release.outputs.mode == 'release' && 'prod' || 'dev' }})
-    # Deliberately `needs: release` and NOT `[release, scrummaster-packer]`.
+    name: Apply terraform (${{ needs.build-image.outputs.mode == 'release' && 'prod' || 'dev' }})
+    # The three dependencies, and WHY each one is here (issue #202):
     #
-    # The terraform plan reads
-    # /blitzlog/<env>/agent-ami-id-zeroclaw-docker-ubuntu whenever
-    # enable_scrummaster is true, so once that flag is switched on this
-    # job WILL need the scrummaster bake to have finished. Add it back at
-    # the same time as the flag — not before.
+    #   build-image -> the mode (pr-test vs release) that decides which
+    #                  env to apply, plus the image build itself.
+    #   aws-packer  -> the AWS AMI bake, which publishes the AMI id to
+    #                  /blitzlog/<env>/agent-ami-id-docker-ubuntu. The
+    #                  terraform plan READS that parameter, so the
+    #                  deploy must wait for it: applying before the
+    #                  bake would roll the agents back to the PREVIOUS
+    #                  release's AMI.
+    #   release     -> the version bump + tag. The deploy applies the
+    #                  bumped source, so the deployed function reports
+    #                  the new version, and a failed bump blocks the
+    #                  apply (as it does today).
     #
-    # Keeping it out until then is what makes the guarantee real: the AWS
-    # deploy cannot fail because the (experimental, gated-off) scrummaster
-    # bake failed, and re-enabling the bake cannot reintroduce that coupling
-    # by accident. enable_scrummaster defaults to false in both envs.
-    needs: release
-    # Default `needs.X.result` for `needs: release` is `success`,
-    # so the deploy job does NOT run if the release job failed
-    # (e.g. Packer bake errored or the image build couldn't push).
-    # x86_64 (not -arm): the lambda bundle pip-install must
+    # Deliberately NOT in this list:
+    #   alicloud-packer — experimental and gated off; a failure there
+    #                  must not fail the AWS deploy. The Alicloud path
+    #                  reads its image id from the OOS Parameter Store
+    #                  at launch time and falls back to the public
+    #                  Ubuntu image when it is missing, so an un-baked
+    #                  Alicloud image degrades to "no baked agent
+    #                  image" rather than "no deploy".
+    #   scrummaster-packer — the terraform plan reads
+    #                  /blitzlog/<env>/agent-ami-id-zeroclaw-docker-ubuntu
+    #                  whenever enable_scrummaster is true, so once that
+    #                  flag is switched on this job WILL need the
+    #                  scrummaster bake to have finished. Add it back at
+    #                  the same time as the flag — not before. Keeping
+    #                  it out until then is what makes the guarantee
+    #                  real: the AWS deploy cannot fail because the
+    #                  (experimental, gated-off) scrummaster bake
+    #                  failed, and re-enabling the bake cannot
+    #                  reintroduce that coupling by accident.
+    #                  enable_scrummaster defaults to false in both envs.
+    needs: [build-image, aws-packer, release]
+    # Default `needs.X.result` is `success`, so the deploy job does
+    # NOT run if any of the three failed (e.g. the Packer bake
+    # errored, the image build couldn't push, or the bump was
+    # rejected). x86_64 (not -arm): the lambda bundle pip-install must
     # produce x86_64 wheels to match the lambda function's
     # default x86_64 architecture. ARM64 wheels fail to load
     # at lambda runtime with _rust.abi3.so "cannot open shared
-    # object file". The release job above stays on arm because
+    # object file". The jobs above stay on arm because
     # the docker buildx multi-arch build + Packer Graviton
     # AMI bake both need ARM64 runners.
     runs-on: ubuntu-26.04
@@ -1127,10 +1331,10 @@ jobs:
       contents: read
       id-token: write
     concurrency:
-      group: terraform-${{ needs.release.outputs.mode == 'release' && 'prod' || 'dev' }}
+      group: terraform-${{ needs.build-image.outputs.mode == 'release' && 'prod' || 'dev' }}
       cancel-in-progress: false
     env:
-      BLITZLOG_ENV: ${{ needs.release.outputs.mode == 'release' && 'prod' || 'dev' }}
+      BLITZLOG_ENV: ${{ needs.build-image.outputs.mode == 'release' && 'prod' || 'dev' }}
       # Issue #126: BLITZLOG_PROVIDER selects the per-cloud tree
       # (infra/aws/{dev,prod}/ for AWS, infra/alicloud/{dev,prod}/
       # for Alicloud). Default "aws" preserves the pre-#126
@@ -1144,7 +1348,7 @@ jobs:
       # block sets `prefix = ""` so the OSS backend stops
       # prepending its default `env:` directory), so one expression
       # serves both providers.
-      STATE_KEY: ${{ needs.release.outputs.mode == 'release' && 'blitzlog/prod.tfstate' || 'blitzlog/dev.tfstate' }}
+      STATE_KEY: ${{ needs.build-image.outputs.mode == 'release' && 'blitzlog/prod.tfstate' || 'blitzlog/dev.tfstate' }}
       AWS_REGION: ap-east-1
 
     steps:

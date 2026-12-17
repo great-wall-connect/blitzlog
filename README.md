@@ -56,7 +56,7 @@ Two modes:
 | `infra/aws/prod/` | Thin Terraform wrapper that deploys the AWS core module with `environment = "prod"` |
 | `infra/aws/dev/` | Thin Terraform wrapper that deploys the AWS core module with `environment = "dev"`. Also the only env that may set `enable_scrummaster` — the scrummaster's resources are env-independent, so a prod copy would collide. |
 | `infra/aws/bootstrap/` | One-time AWS bootstrap stack: shared S3 buckets (agent logs + STT models), OIDC IAM roles for Packer + deploy + integration-test workflows, per-env SSM parameters |
-| `infra/aws/packer/` | Packer AMI builds (AWS-only, arm64 Ubuntu). `agent-docker-ubuntu.pkr.hcl` bakes the blitzlog-agent container; `scrummaster-zeroclaw-docker-ubuntu.pkr.hcl` bakes the ZeroClaw image + systemd units for the Scrummaster host. Both run in `release.yml` in parallel jobs sharing one ref-gate action, and publish their AMI id to `/blitzlog/<env>/agent-ami-id-*`. |
+| `infra/aws/packer/` | Packer AMI builds (AWS-only, arm64 Ubuntu). `agent-docker-ubuntu.pkr.hcl` bakes the blitzlog-agent container; `scrummaster-zeroclaw-docker-ubuntu.pkr.hcl` bakes the ZeroClaw image + systemd units for the Scrummaster host. Both run in `release.yml` in parallel jobs sharing one ref-gate action, and publish their AMI id to `/blitzlog/<env>/agent-ami-id-*`. The agent AMI bake and the Alicloud bake (`infra/alicloud/packer/`) are siblings in that workflow — the image is built once and both bake it in parallel. |
 | `infra/alicloud/modules/core/` | Reusable Terraform module containing all Alicloud-shaped blitzlog resources (Function Compute + ECS + RAM + API Gateway + OSS + MNS + KMS). Issue #126. |
 | `infra/alicloud/{dev,prod}/` | Thin Terraform wrappers that deploy the Alicloud core module with `environment = "dev"` / `"prod"`. The release workflow picks the tree based on `vars.BLITZLOG_PROVIDER`. |
 | `infra/alicloud/bootstrap/` | One-time Alicloud bootstrap stack: shared OSS buckets (agent logs + STT models) |
@@ -430,6 +430,21 @@ the release mode:
 - **`release` mode** (no open PR, e.g. `main`) — applies `infra/prod` and
   gates on the `production` GitHub Environment. Required reviewers
   (= CODEOWNERS) must approve before the apply runs.
+
+The workflow's job graph is:
+
+```
+build-image ─┬─ aws-packer ──── release ──── deploy
+             └─ alicloud-packer
+scrummaster-packer        (independent; gated off)
+```
+
+The agent image is built **once** and the AWS and Alicloud bakes run in
+**parallel** — they consume the same input (the image tag) and write to
+different stores (SSM vs OOS), so the release's wall-clock is the slower
+of the two bakes rather than their sum. The image tag is passed between
+the jobs as an output rather than re-derived per job, so the two bakes
+cannot bake different images.
 
 The OIDC role `blitzlog-deploy-role` is provisioned by
 [`infra/aws/bootstrap/deploy-role.tf`](infra/aws/bootstrap/deploy-role.tf) and
