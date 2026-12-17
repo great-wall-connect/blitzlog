@@ -242,6 +242,31 @@ resource "alicloud_ram_policy" "packer_build" {
         ]
       },
       {
+        # The bake publishes the image id to the OOS Parameter Store,
+        # and that parameter is encrypted with the account's CMK — the
+        # same key the deploy role reads (published as the plain OOS
+        # parameter `blitzlog/shared/kms-key-id`). Writing it needs
+        # the KMS verbs on THAT key; without them the publish step
+        # fails with
+        #
+        #   ERROR: SDK.ServerError
+        #   ErrorCode: Kms.SecretFailed
+        #
+        # Scoped to the one key: the bake can use the secrets CMK and
+        # nothing else in the account's key space.
+        Sid    = "AllowKMSKeyUseForOOSPublish"
+        Effect = "Allow"
+        Action = [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:GenerateDataKey",
+          "kms:DescribeKey",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}",
+        ]
+      },
+      {
         # The build instance needs to attach its own RAM role.
         Sid    = "AllowPassRoleForPackerInstance"
         Effect = "Allow"
