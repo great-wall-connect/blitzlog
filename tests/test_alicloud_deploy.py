@@ -536,7 +536,10 @@ class TestAlicloudDeployRoleExists(unittest.TestCase):
             # does anything else with `alicloud_log_project`, so
             # without this the plan fails with
             # "GetProjectPolicy Failed!!! ... Unauthorized".
-            "log:GetProjectPolicy",
+            "log:GetProject*",
+            # ... and the logstore's metering mode on every refresh of
+            # `alicloud_log_store`.
+            "log:GetLogStore*",
         ):
             self.assertIn(
                 action,
