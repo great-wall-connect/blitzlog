@@ -799,39 +799,51 @@ class TestReleaseDeployJob(unittest.TestCase):
             "(applies the env-implied stack after the release job succeeds)",
         )
 
-    def test_deploy_depends_on_release(self):
-        """The deploy job MUST depend on the release job.
+    def test_deploy_depends_on_the_bakes_it_needs(self):
+        """The deploy job MUST depend on the AWS AMI bake.
 
-        Without `needs: release`, the deploy runs in parallel and races
-        the image build / Packer bake. The release job's AMI publish to
-        SSM must complete before the deploy's `terraform apply` reads the
-        parameter.
+        Without `needs: aws-packer`, the deploy runs in parallel and
+        races the Packer bake. The bake's AMI publish to SSM must
+        complete before the deploy's `terraform apply` reads the
+        parameter — otherwise the apply rolls the agents back to the
+        PREVIOUS release's AMI.
 
-        It must depend on `release` and nothing else. While the
-        experimental scrummaster AMI bake existed, it briefly sat in this
-        `needs` list, which meant a failure there would fail the AWS
-        deploy. The bake is gated off and the coupling is gone.
+        It needs three jobs (issue #202):
+          build-image -> the mode that decides which env to apply
+          aws-packer  -> the AMI id the plan reads from SSM
+          release     -> the version bump + tag the deploy applies
+
+        While the experimental scrummaster AMI bake existed, it briefly
+        sat in this `needs` list, which meant a failure there would
+        fail the AWS deploy. The bake is gated off and the coupling is
+        gone. Same for the Alicloud bake: it must not be able to fail
+        the AWS deploy.
         """
-        # Scope to the deploy job body so a stray `needs:` elsewhere in
-        # the file (or in the release job's outputs) can't pass this.
-        m = re.search(
-            r"(?ms)^  deploy:\s*\n(?P<body>(?:    .*\n)+)",
-            self.text,
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        needs = wf["jobs"]["deploy"].get("needs")
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertEqual(
+            sorted(needs or []),
+            ["aws-packer", "build-image", "release"],
+            "the deploy job must need the image build, the AWS bake and "
+            "the release — the AWS bake publishes the AMI id the plan "
+            "reads from SSM",
         )
-        self.assertIsNotNone(m, "release.yml must have a `deploy:` job")
-        body = m.group("body")
-        self.assertRegex(
-            body,
-            r"(?m)^\s+needs:\s*release\s*$",
-            "release.yml's deploy job must have `needs: release` "
-            "(so the deploy waits for the image build + Packer bake to complete)",
-        )
-        self.assertNotRegex(
-            body,
-            r"(?m)^\s+needs:.*scrummaster",
+        self.assertNotIn(
+            "scrummaster-packer",
+            needs or [],
             "the deploy job must not depend on the scrummaster AMI bake — "
             "that is experimental and gated off, and coupling it would let "
             "it fail the AWS deploy",
+        )
+        self.assertNotIn(
+            "alicloud-packer",
+            needs or [],
+            "the deploy job must not depend on the Alicloud bake — an "
+            "Alicloud bake failure must not block the AWS deploy",
         )
 
     def test_deploy_runs_terraform_plan(self):
@@ -951,7 +963,7 @@ class TestReleaseDeployJob(unittest.TestCase):
         """
         self.assertRegex(
             self.text,
-            r"group:\s*terraform-\$\{\{\s*needs\.release\.outputs\.mode\s*==\s*'release'\s*&&\s*'prod'\s*\|\|\s*'dev'\s*\}\}",
+            r"group:\s*terraform-\$\{\{\s*needs\.build-image\.outputs\.mode\s*==\s*'release'\s*&&\s*'prod'\s*\|\|\s*'dev'\s*\}\}",
             "release.yml's deploy job must use a per-env "
             "concurrency group `terraform-{prod|dev}` "
             "(serializes applies on the same state file)",
@@ -1004,40 +1016,47 @@ class TestReleaseDeployJob(unittest.TestCase):
         """
         self.assertRegex(
             self.text,
-            r"BLITZLOG_ENV:\s*\$\{\{\s*needs\.release\.outputs\.mode\s*==\s*'release'\s*&&\s*'prod'\s*\|\|\s*'dev'\s*\}\}",
+            r"BLITZLOG_ENV:\s*\$\{\{\s*needs\.build-image\.outputs\.mode\s*==\s*'release'\s*&&\s*'prod'\s*\|\|\s*'dev'\s*\}\}",
             "release.yml's deploy job must map "
             "`mode==release ? prod : dev` to BLITZLOG_ENV "
-            "(pr-test deploys go to dev, release deploys go to prod)",
+            "(pr-test deploys go to dev, release deploys go to prod). "
+            "The mode comes from the `build-image` job (issue #202) — "
+            "that is the job that runs the ref-gate.",
         )
 
-    def test_release_job_exposes_outputs(self):
-        """The `release` job MUST expose `mode` (and at least
+    def test_build_image_job_exposes_outputs(self):
+        """The `build-image` job MUST expose `mode` (and at least
         `pr_number` and `new_version`) as job-level outputs so the
-        `deploy` job can read them via `needs.release.outputs.X`.
+        `deploy` job can read them via `needs.build-image.outputs.X`.
 
         Without these, the deploy job can't map mode -> env and
         would have to re-detect the mode (DRY violation + risk of
         drift between the two detects).
+
+        Since issue #202 the `build-image` job is where the ref-gate
+        and the Detect step live, so it is the job that publishes the
+        mode — the `release` job (the artifacts publisher) reads it from
+        here too.
         """
-        # Pull the `release:` job's `outputs:` block.
-        m = re.search(
-            r"(?ms)^  release:\s*\n(?P<body>(?:    .*\n)+)",
-            self.text,
-        )
-        self.assertIsNotNone(m, "release.yml must have a `release:` job")
-        body = m.group("body")
-        self.assertRegex(
-            body,
-            r"(?m)^\s+outputs:\s*$",
-            "release.yml's `release` job must declare an `outputs:` block "
-            "(so the `deploy` job can read mode via `needs.release.outputs.mode`)",
-        )
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        job = wf["jobs"]["build-image"]
+        outputs = job.get("outputs") or {}
+        for out in ("mode", "pr_number", "new_version", "blitzlog_env"):
+            self.assertIn(
+                out,
+                outputs,
+                f"release.yml's `build-image` job must expose a `{out}` "
+                "output (the deploy job reads it via "
+                "needs.build-image.outputs.X)",
+            )
         # mode is the critical one — without it the deploy can't decide
         # which env to apply.
         self.assertRegex(
-            body,
-            r"mode:\s*\$\{\{\s*steps\.detect\.outputs\.mode\s*\}\}",
-            "release.yml's `release.outputs` must expose `mode` "
+            str(outputs.get("mode", "")),
+            r"steps\.detect\.outputs\.mode",
+            "release.yml's `build-image.outputs` must expose `mode` "
             "from steps.detect.outputs.mode",
         )
 

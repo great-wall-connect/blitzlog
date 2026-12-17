@@ -115,6 +115,11 @@ conventional-commits parser). The same workflow handles both shapes:
   the `vX.Y.Z` tag, pushes the image with `v{X}` + `:latest`, and
   uploads `infra/blitzlog-lambda.zip` to the GitHub Release.
 
+The workflow builds the image once and bakes the AWS and the Alicloud
+images in parallel from it — the two bakes read the same image tag, so
+they cannot bake different images. The version bump and the tag are
+published only after the AWS bake succeeded.
+
 Before any file is touched, the Detect step enforces an alignment invariant:
 the version literal in `lambda/version.py` must equal the version in the
 last `v*` tag. If they diverge, the workflow fails loudly. A misconfigured

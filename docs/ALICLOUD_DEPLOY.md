@@ -432,10 +432,11 @@ The Alicloud ECS image is baked by the `alicloud-packer` job in
 gh variable set ENABLE_ALICLOUD_BAKE --body true
 ```
 
-It `needs: release`, because the bake pulls the agent container image
-from ghcr.io and the `release` job is what pushes it. The two legs
-read the same resolved version, so they cannot bake different agent
-images.
+It `needs: build-image`, because the bake pulls the agent container image
+from ghcr.io and the `build-image` job is what pushes it. The two legs
+read the same resolved version and the same agent image tag — the
+`build-image` job's outputs — so they cannot bake different agent
+images or land in different environments.
 
 The bake publishes the new image id to the OOS Parameter Store at
 `blitzlog/<env>/agent-ami-id-ecs-ubuntu`, which is where the
