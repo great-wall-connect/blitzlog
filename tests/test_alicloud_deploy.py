@@ -1843,6 +1843,21 @@ class TestAlicloudFunctionLogging(unittest.TestCase):
                 f"log_config must set {reference}",
             )
 
+    def test_the_logstore_is_queryable(self):
+        """A logstore without an index accepts writes and answers every
+        query with IndexConfigNotExist."""
+        self.assertIn(
+            'resource "alicloud_sls_index" "fc"',
+            self.logs,
+            "the core module must create an index for the logstore — "
+            "without one every query fails with IndexConfigNotExist",
+        )
+        self.assertIn(
+            "alicloud_log_store.fc.logstore_name",
+            self.logs,
+            "the index must be attached to the function's logstore",
+        )
+
     def test_the_function_role_can_write_the_logs(self):
         self.assertIn(
             "log:PostLogStoreLogs",

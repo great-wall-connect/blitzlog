@@ -46,3 +46,23 @@ resource "alicloud_log_store" "fc" {
 
   depends_on = [time_sleep.fc_project]
 }
+
+# Without an index the logstore accepts writes and answers every query
+# with `IndexConfigNotExist` — FC's console creates one when it
+# configures logging, a Terraform-created logstore does not. A
+# full-text index is enough: the only query anyone runs here is "which
+# model did this invocation resolve to".
+resource "alicloud_sls_index" "fc" {
+  project_name  = alicloud_log_project.fc.project_name
+  logstore_name = alicloud_log_store.fc.logstore_name
+
+  line {
+    case_sensitive = false
+    chn            = false
+    token = [
+      "\n", "\t", ",", ";", "(", ")", "{", "}", "[", "]", "<", ">",
+      "=", "'", "\"", "/", "\\", ":", "?", "!", " ", "@", "#", "$",
+      "%", "^", "&", "*", "+", "-", "_", ".", "|", "`", "~",
+    ]
+  }
+}
