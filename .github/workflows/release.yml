@@ -657,6 +657,43 @@ jobs:
   # when the parameter is missing, so an un-baked Alicloud image
   # degrades to "no baked agent image" rather than "no deploy".
   # ----------------------------------------------------------------
+  # THROWAWAY (verification only): apply the Alicloud bootstrap BEFORE
+  # the bakes, so a policy change in this branch reaches the account
+  # before the bake needs it. The real workflow applies the bootstrap
+  # in the deploy job, which runs after the bakes.
+  bootstrap:
+    name: Apply the Alicloud bootstrap stack
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Alicloud credentials
+        uses: ./.github/actions/alicloud-credentials
+        with:
+          account-id: ${{ vars.ALICLOUD_ACCOUNT_ID }}
+          role-name: blitzlog-deploy-role
+          region: ${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.1
+      - name: Apply the bootstrap stack
+        working-directory: infra/alicloud/bootstrap
+        env:
+          TF_BACKEND_BUCKET_OSS: ${{ vars.TF_BACKEND_BUCKET_OSS || 'gwc-infra-tf-state' }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${TF_BACKEND_BUCKET_OSS}" \
+            -backend-config="key=blitzlog/bootstrap.tfstate" \
+            -backend-config="region=cn-hongkong"
+          terraform plan -no-color -input=false -refresh=false -out=tfplan 2>&1 | tee plan.log
+          "$GITHUB_WORKSPACE/scripts/guard_kms_key_destruction.sh" tfplan
+          terraform apply -no-color -input=false tfplan
+
   alicloud-packer:
     # The name can't interpolate a step output (job `name:` is evaluated
     # before steps run), so it just says what it does; the env lands in
@@ -687,7 +724,7 @@ jobs:
     # public Ubuntu image when the parameter is missing, so an
     # un-baked Alicloud image degrades to "no baked agent image"
     # rather than "no deploy".
-    needs: build-image
+    needs: [build-image, bootstrap]
     runs-on: ubuntu-26.04-arm
 
     permissions:
