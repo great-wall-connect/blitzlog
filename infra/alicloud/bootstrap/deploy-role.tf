@@ -303,6 +303,21 @@ resource "alicloud_ram_policy" "deploy" {
           "log:DeleteLogStore",
           "log:ListLogStores",
           "log:ListShards",
+          # The provider reads (and manages) the project's POLICY on
+          # every refresh — `alicloud_log_project` calls
+          # GetProjectPolicy before it does anything else, so without
+          # the read the plan fails with
+          #   "GetProjectPolicy Failed!!! [SDK aliyun-log-go-sdk ERROR]:
+          #    errorCode: Unauthorized ... action: log:GetProjectPolicy"
+          # The write verbs are the same resource's lifecycle: the
+          # provider sets the policy on update and removes it on
+          # delete. This is the same blast radius as the
+          # log:CreateProject / log:DeleteProject grants above (a
+          # project that can be deleted outright cannot need a
+          # narrower policy scope).
+          "log:GetProjectPolicy",
+          "log:SetProjectPolicy",
+          "log:DeleteProjectPolicy",
           # The provider reads a resource's tags on every refresh.
           "log:ListTagResources",
         ]
