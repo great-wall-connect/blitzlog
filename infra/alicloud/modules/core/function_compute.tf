@@ -239,8 +239,8 @@ resource "alicloud_fcv3_function" "handler" {
   # leaves no trace outside the instance's OSS upload — which is what
   # made the first #204 run impossible to read from the function side.
   log_config {
-    project                 = alicloud_log_project.fc.name
-    logstore                = alicloud_log_store.fc.name
+    project                 = alicloud_log_project.fc.project_name
+    logstore                = alicloud_log_store.fc.logstore_name
     enable_request_metrics  = true
     enable_instance_metrics = true
     log_begin_rule          = "DefaultRegex"

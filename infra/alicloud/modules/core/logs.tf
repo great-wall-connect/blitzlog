@@ -14,13 +14,27 @@
 # be a coin flip against every other blitzlog install.
 
 resource "alicloud_log_project" "fc" {
-  name        = "blitzlog-${data.alicloud_account.current.id}-${var.environment}-fc"
-  description = "Function Compute logs for blitzlog (env: ${var.environment})"
+  project_name = "blitzlog-${data.alicloud_account.current.id}-${var.environment}-fc"
+  description  = "Function Compute logs for blitzlog (env: ${var.environment})"
+}
+
+# SLS makes a freshly created project visible to the logstore APIs a
+# moment after CreateProject returns, and the provider reads the new
+# store's shards immediately after creating it. Without the pause the
+# first apply fails with `ProjectNotExist` on a project that is right
+# there — and because the store itself did get created, the re-apply
+# then trips over `LogStoreAlreadyExist`.
+resource "time_sleep" "fc_project" {
+  create_duration = "15s"
+
+  triggers = {
+    project = alicloud_log_project.fc.id
+  }
 }
 
 resource "alicloud_log_store" "fc" {
-  project = alicloud_log_project.fc.name
-  name    = "blitzlog-${var.environment}-function"
+  project       = alicloud_log_project.fc.project_name
+  logstore_name = "blitzlog-${var.environment}-function"
 
   # 30 days is enough to debug a run that failed days ago without
   # paying to keep every invocation forever; a blitzlog webhook
@@ -29,4 +43,6 @@ resource "alicloud_log_store" "fc" {
   shard_count           = 2
   auto_split            = true
   max_split_shard_count = 16
+
+  depends_on = [time_sleep.fc_project]
 }

@@ -115,7 +115,7 @@ resource "alicloud_ram_policy" "lambda_policy" {
           "log:PostLogStoreLogs",
         ]
         Resource = [
-          "acs:log:${var.alicloud_region}:${data.alicloud_account.current.id}:project/${alicloud_log_project.fc.name}/logstore/${alicloud_log_store.fc.name}",
+          "acs:log:${var.alicloud_region}:${data.alicloud_account.current.id}:project/${alicloud_log_project.fc.project_name}/logstore/${alicloud_log_store.fc.logstore_name}",
         ]
       },
       {

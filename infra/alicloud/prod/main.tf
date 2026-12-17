@@ -8,6 +8,10 @@ terraform {
       source  = "aliyun/alicloud"
       version = "~> 2.0"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.9"
+    }
   }
 
   # The OSS backend. The bucket / key / region are supplied via

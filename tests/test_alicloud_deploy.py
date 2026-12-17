@@ -1832,8 +1832,8 @@ class TestAlicloudFunctionLogging(unittest.TestCase):
             "invocation is invisible from the function side",
         )
         for reference in (
-            "alicloud_log_project.fc.name",
-            "alicloud_log_store.fc.name",
+            "alicloud_log_project.fc.project_name",
+            "alicloud_log_store.fc.logstore_name",
             "enable_request_metrics",
             "enable_instance_metrics",
         ):
