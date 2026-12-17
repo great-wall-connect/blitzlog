@@ -120,6 +120,40 @@ images in parallel from it — the two bakes read the same image tag, so
 they cannot bake different images. The version bump and the tag are
 published only after the AWS bake succeeded.
 
+The job graph (issue #202):
+
+```
+build-image ─┬─ aws-packer ──── release ──── deploy
+             └─ alicloud-packer
+scrummaster-packer        (independent; gated off)
+```
+
+`build-image` decides the mode, builds the image and publishes the
+agent image tag; the two bake jobs are siblings, so the run's wall-clock
+is the slower of them rather than their sum. `release` publishes the
+version bump, the git tag and the release asset; `deploy` applies the
+env's terraform.
+
+### Exercising the pipeline without touching prod
+
+The workflow is `workflow_dispatch` only, and the mode follows from the
+dispatched ref. To run the whole pipeline against dev, dispatch it
+against a branch that has an open PR:
+
+```bash
+gh workflow run release.yml --ref <branch-with-open-PR>
+```
+
+That is the pr-test path: the image is pushed as `v{X}-pr{N}`, the dev
+AMI is baked from it and published to
+`/blitzlog/dev/agent-ami-id-docker-ubuntu`, the PR gets a summary
+comment, and `deploy` applies `infra/dev`.
+
+The Alicloud bake is gated off by default
+(`gh variable set ENABLE_ALICLOUD_BAKE --body true`); with it off only
+the AWS leg runs. The release-mode path (bump + tag + asset) requires a
+dispatch on `main`, which deploys to prod.
+
 Before any file is touched, the Detect step enforces an alignment invariant:
 the version literal in `lambda/version.py` must equal the version in the
 last `v*` tag. If they diverge, the workflow fails loudly. A misconfigured

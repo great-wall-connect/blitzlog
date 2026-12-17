@@ -1009,6 +1009,14 @@ jobs:
       pull-requests: write
       id-token: write
 
+    # The ref the version bump actually landed on. The `deploy` job
+    # applies this one (issue #207): the bump goes to `release/<v>-<ts>`
+    # when `main` is protected, so the dispatched ref and the bumped ref
+    # are different commits and the deployed Lambda would report the
+    # PRE-bump version. Empty on the pr-test path (no bump there).
+    outputs:
+      release_ref: ${{ steps.bump.outputs.release_ref }}
+
     env:
       BUILD_REF: ${{ inputs.ref || github.ref_name }}
       IMAGE_NAME: blitzlog-agent
@@ -1355,14 +1363,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # The release job checked out $BUILD_REF; the deploy job
-          # re-checks out the same ref so the same source tree is
-          # applied to the same env. fetch-depth: 0 keeps the git
-          # history for the `null_resource.lambda_build` trigger
-          # hashes (they read the source files via filemd5) to be
-          # deterministic; fetch-tags is unnecessary here because
-          # terraform doesn't read tag history.
-          ref: ${{ github.event.inputs.ref || github.ref_name }}
+          # The ref the VERSION BUMP landed on (issue #207), not the
+          # dispatched ref. They differ when `main` is protected: the
+          # Bump step's fallback pushes the bump to `release/<v>-<ts>`
+          # and opens a PR, so the dispatched ref still carries the
+          # PRE-bump `lambda/version.py` — and the deployed function
+          # would report the previous version while its AMI carries the
+          # new agent image. Empty on the pr-test path (no bump), where
+          # the fallback keeps the dispatched ref.
+          #
+          # fetch-depth: 0 keeps the git history for the
+          # `null_resource.lambda_build` trigger hashes (they read the
+          # source files via filemd5) to be deterministic; fetch-tags is
+          # unnecessary here because terraform doesn't read tag history.
+          ref: ${{ needs.release.outputs.release_ref || github.event.inputs.ref || github.ref_name }}
           fetch-depth: 0
 
       # Issue #125: Alicloud deploy pre-flight.

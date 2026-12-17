@@ -1024,6 +1024,48 @@ class TestReleaseDeployJob(unittest.TestCase):
             "that is the job that runs the ref-gate.",
         )
 
+    def test_deploy_applies_the_ref_the_bump_landed_on(self):
+        """The deploy job MUST apply the ref the version bump landed
+        on — not the dispatched ref (issue #207).
+
+        The bump goes to `release/<v>-<ts>` when `main` is protected
+        (the Bump step's fallback), so the dispatched ref and the bumped
+        ref are different commits: the dispatched ref still carries the
+        PRE-bump `lambda/version.py`, and the deployed function would
+        report the previous version while its AMI carries the new agent
+        image. That is exactly what the v0.7.0 release shipped.
+
+        The pr-test path has no bump, so `release_ref` is empty there
+        and the expression falls back to the dispatched ref — the
+        behaviour is unchanged on that path.
+        """
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        release_outputs = wf["jobs"]["release"].get("outputs") or {}
+        self.assertIn(
+            "release_ref",
+            release_outputs,
+            "the `release` job must expose `release_ref` as a job output — "
+            "the deploy job reads it to know which ref the bump landed on",
+        )
+        checkout = next(
+            s for s in wf["jobs"]["deploy"]["steps"] if s.get("name") == "Checkout"
+        )
+        ref = str(checkout.get("with", {}).get("ref", ""))
+        self.assertIn(
+            "needs.release.outputs.release_ref",
+            ref,
+            "the deploy job must check out the ref the version bump "
+            "landed on (issue #207)",
+        )
+        self.assertIn(
+            "github.event.inputs.ref",
+            ref,
+            "the deploy job's checkout must fall back to the dispatched "
+            "ref — the pr-test path has no bump, so `release_ref` is empty",
+        )
+
     def test_build_image_job_exposes_outputs(self):
         """The `build-image` job MUST expose `mode` (and at least
         `pr_number` and `new_version`) as job-level outputs so the
