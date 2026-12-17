@@ -234,6 +234,18 @@ resource "alicloud_fcv3_function" "handler" {
     oss_object_name = local.fc_code_object_key
   }
 
+  # Deliver the function's own logs to the logstore in logs.tf.
+  # Without this block `logConfig` comes back empty and an invocation
+  # leaves no trace outside the instance's OSS upload — which is what
+  # made the first #204 run impossible to read from the function side.
+  log_config {
+    project                 = alicloud_log_project.fc.name
+    logstore                = alicloud_log_store.fc.name
+    enable_request_metrics  = true
+    enable_instance_metrics = true
+    log_begin_rule          = "DefaultRegex"
+  }
+
   environment_variables = {
     BLITZLOG_ENV = var.environment
     # Cloud-provider key. Aliyun FC dispatches via

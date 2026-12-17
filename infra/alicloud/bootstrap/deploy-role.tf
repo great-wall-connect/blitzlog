@@ -284,6 +284,31 @@ resource "alicloud_ram_policy" "deploy" {
         ]
       },
       {
+        # The per-env stacks create the function's SLS project +
+        # logstore (modules/core/logs.tf). Project creation is not
+        # resource-scoped the way a logstore read is, so the grant is
+        # account-wide — the same posture as the OSS and RAM statements
+        # here.
+        Sid    = "AllowSLSManagement"
+        Effect = "Allow"
+        Action = [
+          "log:CreateProject",
+          "log:GetProject",
+          "log:UpdateProject",
+          "log:DeleteProject",
+          "log:ListProject",
+          "log:CreateLogStore",
+          "log:GetLogStore",
+          "log:UpdateLogStore",
+          "log:DeleteLogStore",
+          "log:ListLogStores",
+          "log:ListShards",
+          # The provider reads a resource's tags on every refresh.
+          "log:ListTagResources",
+        ]
+        Resource = ["*"]
+      },
+      {
         # The OSS buckets + the function-code object the core module
         # writes (`alicloud_oss_bucket_object.fc_code`).
         Sid    = "AllowOSSManagement"

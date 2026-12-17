@@ -104,6 +104,21 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Resource = ["*"]
       },
       {
+        # FC delivers this function's request / instance / function
+        # logs to the logstore in logs.tf. FC 3.0 normally writes them
+        # through its service-linked role; this function carries a role
+        # of its own, so the write is granted explicitly rather than
+        # assumed — the failure mode otherwise is a function with
+        # log_config set and a logstore that stays empty.
+        Effect = "Allow"
+        Action = [
+          "log:PostLogStoreLogs",
+        ]
+        Resource = [
+          "acs:log:${var.alicloud_region}:${data.alicloud_account.current.id}:project/${alicloud_log_project.fc.name}/logstore/${alicloud_log_store.fc.name}",
+        ]
+      },
+      {
         Effect = "Allow"
         Action = [
           "ecs:TerminateInstances",
