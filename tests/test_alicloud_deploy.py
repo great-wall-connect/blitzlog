@@ -1783,5 +1783,107 @@ class TestAlicloudAgentRoleCanReleaseItsOwnInstance(unittest.TestCase):
         )
 
 
+class TestAlicloudFunctionLogging(unittest.TestCase):
+    """The function delivers its own logs to an SLS logstore.
+
+    Without a `log_config` the function's `logConfig` comes back with
+    an empty project/logstore, so an invocation leaves no trace
+    outside the instance's OSS upload — a 422 from the binding rule, a
+    503 from an empty bot pool or a signature failure is invisible.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.core = os.path.join(REPO_ROOT, "infra/alicloud/modules/core")
+        cls.logs = _read(os.path.join(cls.core, "logs.tf"))
+        cls.fc = _read(os.path.join(cls.core, "function_compute.tf"))
+        cls.ram = _read(os.path.join(cls.core, "ram.tf"))
+        cls.deploy_role = _read(os.path.join(ALICLOUD_BOOTSTRAP, "deploy-role.tf"))
+
+    def test_the_core_module_creates_a_project_and_a_logstore(self):
+        self.assertIn(
+            'resource "alicloud_log_project" "fc"',
+            self.logs,
+            "the core module must create the SLS project the function's "
+            "logs are delivered to",
+        )
+        self.assertIn(
+            'resource "alicloud_log_store" "fc"',
+            self.logs,
+            "the core module must create the logstore the function's logs "
+            "are delivered to",
+        )
+
+    def test_the_project_name_is_account_scoped(self):
+        """SLS project names are unique per region ACROSS accounts, so
+        the name cannot be a bare `blitzlog-<env>-fc`."""
+        self.assertIn(
+            "data.alicloud_account.current.id",
+            self.logs,
+            "the SLS project name must carry the account id — project "
+            "names are unique across accounts in a region",
+        )
+
+    def test_the_function_wires_the_log_config(self):
+        self.assertIn(
+            "log_config {",
+            self.fc,
+            "the function must configure log delivery — otherwise every "
+            "invocation is invisible from the function side",
+        )
+        for reference in (
+            "alicloud_log_project.fc.project_name",
+            "alicloud_log_store.fc.logstore_name",
+            "enable_request_metrics",
+            "enable_instance_metrics",
+        ):
+            self.assertIn(
+                reference,
+                self.fc,
+                f"log_config must set {reference}",
+            )
+
+    def test_the_logstore_is_queryable(self):
+        """A logstore without an index accepts writes and answers every
+        query with IndexConfigNotExist."""
+        self.assertIn(
+            'resource "alicloud_sls_index" "fc"',
+            self.logs,
+            "the core module must create an index for the logstore — "
+            "without one every query fails with IndexConfigNotExist",
+        )
+        self.assertIn(
+            "alicloud_log_store.fc.logstore_name",
+            self.logs,
+            "the index must be attached to the function's logstore",
+        )
+
+    def test_the_function_role_can_write_the_logs(self):
+        self.assertIn(
+            "log:PostLogStoreLogs",
+            self.ram,
+            "the function role must be able to write the delivered logs — "
+            "FC normally does this through its service-linked role, and "
+            "this function carries a role of its own",
+        )
+
+    def test_the_ci_deploy_role_can_manage_the_log_resources(self):
+        for action in (
+            "log:CreateProject",
+            "log:GetProject",
+            "log:CreateLogStore",
+            "log:GetLogStore",
+            "log:ListLogStores",
+            # The provider reads a resource's tags on every refresh.
+            "log:ListTagResources",
+        ):
+            self.assertIn(
+                action,
+                self.deploy_role,
+                f"the CI deploy role must hold {action} — the per-env "
+                "stacks create the function's SLS project and logstore",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

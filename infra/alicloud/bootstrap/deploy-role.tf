@@ -254,6 +254,61 @@ resource "alicloud_ram_policy" "deploy" {
         ]
       },
       {
+        # Updating an OOS encrypted parameter. `UpdateSecretParameter`
+        # writes the KMS secret behind it (`secret/oos/<parameter
+        # path>`), so the OOS verb alone is not enough: without these
+        # the deploy leg's bootstrap apply fails with
+        # `Kms.SecretFailed` / `Forbidden.NoPermission` on every
+        # parameter whose live value differs from the last applied one
+        # — the operator sets them out-of-band — and the run aborts in
+        # "Apply the bootstrap stack", before the per-env stack is ever
+        # planned.
+        #
+        # The write cannot clobber the operator's value: `secrets.tf`
+        # sets `value` from the live parameter read back with
+        # decryption, so an update carries the value that is actually
+        # in OOS.
+        #
+        # Deliberately no create or delete verb on the secret: a NEW
+        # deploy-time leaf is an operator-applied bootstrap, and the
+        # create verb has no resource-level authorization, so granting
+        # it here would let CI create any secret in the account.
+        Sid    = "AllowOOSParameterUpdate"
+        Effect = "Allow"
+        Action = [
+          "kms:PutSecretValue",
+          "kms:UpdateSecret",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/*",
+        ]
+      },
+      {
+        # The per-env stacks create the function's SLS project +
+        # logstore (modules/core/logs.tf). Project creation is not
+        # resource-scoped the way a logstore read is, so the grant is
+        # account-wide — the same posture as the OSS and RAM statements
+        # here.
+        Sid    = "AllowSLSManagement"
+        Effect = "Allow"
+        Action = [
+          "log:CreateProject",
+          "log:GetProject",
+          "log:UpdateProject",
+          "log:DeleteProject",
+          "log:ListProject",
+          "log:CreateLogStore",
+          "log:GetLogStore",
+          "log:UpdateLogStore",
+          "log:DeleteLogStore",
+          "log:ListLogStores",
+          "log:ListShards",
+          # The provider reads a resource's tags on every refresh.
+          "log:ListTagResources",
+        ]
+        Resource = ["*"]
+      },
+      {
         # The OSS buckets + the function-code object the core module
         # writes (`alicloud_oss_bucket_object.fc_code`).
         Sid    = "AllowOSSManagement"

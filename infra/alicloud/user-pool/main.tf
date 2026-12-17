@@ -26,8 +26,10 @@
 # (`oos:GetSecretParametersByPath` on `blitzlog/users/*`) and hands
 # the chosen bot's name + token to the agent instance through the
 # user-data. The instance's RAM role deliberately CANNOT read the
-# bot tokens — it may read only `users/*/git-author/*` and
-# `users/*/local-llm/*`, because the instance runs user code.
+# bot tokens — it may read only `users/*/git-author/*`,
+# `users/*/local-llm/*` and `users/*/opencode/*` (the per-user
+# inference credential, issue #165 / #204), because the instance runs
+# user code.
 
 terraform {
   required_version = ">= 1.0"
@@ -95,6 +97,49 @@ locals {
   # leaving email empty is rejected by the precondition below).
   git_author_name_resolved  = trimspace(var.git_author_name) != "" ? trimspace(var.git_author_name) : var.owner_login
   git_author_email_resolved = trimspace(var.git_author_email) != "" ? trimspace(var.git_author_email) : "${var.owner_login}@users.noreply.github.com"
+
+  # Per-user model + credential (issue #165, ported to Alicloud in
+  # #204). Mirrors the org layout (blitzlog/<env>/opencode/api-key)
+  # but without the env prefix — a buyer has one model default and one
+  # credential, not one per env.
+  #
+  # The credential's PROVIDER is what the binding rule checks the
+  # selected model's provider against, so it is declared explicitly
+  # (defaulting to the provider prefix of the user's own model). A
+  # buyer with a key but no model of their own sets it explicitly:
+  # their key then runs the org's default model, which is the purest
+  # BYOK story — but only when the two providers match.
+  opencode_model                  = trimspace(var.opencode_model)
+  opencode_api_key                = var.opencode_api_key
+  opencode_base_url               = trimspace(var.opencode_base_url)
+  opencode_provider_explicit      = trimspace(var.opencode_api_key_provider)
+  opencode_model_provider_segment = length(split("/", local.opencode_model)) > 1 ? split("/", local.opencode_model)[0] : ""
+  opencode_provider_resolved      = local.opencode_provider_explicit != "" ? local.opencode_provider_explicit : local.opencode_model_provider_segment
+
+  opencode_model_set    = local.opencode_model != ""
+  opencode_key_set      = nonsensitive(local.opencode_api_key != "")
+  opencode_base_url_set = local.opencode_base_url != ""
+  opencode_provider_set = local.opencode_provider_resolved != ""
+  opencode_any_set      = local.opencode_model_set || local.opencode_key_set || local.opencode_base_url_set || local.opencode_provider_set
+
+  # Only create the namespace when the buyer configured something, so
+  # an unconfigured pool leaves no orphaned parameters behind (the
+  # same discipline the local-llm block uses).
+  opencode_keys_to_create = concat(
+    local.opencode_any_set ? ["allow-private-cidrs"] : [],
+    local.opencode_model_set ? ["model"] : [],
+    local.opencode_key_set ? ["api-key"] : [],
+    local.opencode_provider_set ? ["provider"] : [],
+    local.opencode_base_url_set ? ["base-url"] : [],
+  )
+
+  opencode_param_values = {
+    "model"               = local.opencode_model
+    "api-key"             = local.opencode_api_key
+    "provider"            = local.opencode_provider_resolved
+    "base-url"            = local.opencode_base_url
+    "allow-private-cidrs" = var.opencode_base_url_allow_private_cidrs ? "true" : "false"
+  }
 
   # The pool's parameters, keyed for the data source's for_each.
   pool_secret_parameters = merge(
@@ -179,4 +224,26 @@ resource "alicloud_oos_secret_parameter" "git_author_email" {
   type                  = "Secret"
   key_id                = var.kms_key_id
   description           = "Git author email for ${var.owner_login}'s agent commits (issue #119)"
+}
+
+# Per-user model + credential (issue #165, ported in #204). The
+# function resolves the PATH (blitzlog/users/<login>/opencode/api-key)
+# and the ECS host fetches the key from there. The `provider` param
+# is what the binding rule checks the selected model's provider
+# against — a credential is only ever used with a model whose
+# provider matches.
+#
+# Unlike the telegram / local-llm / git-author parameters above, these
+# are TERRAFORM-OWNED: the buyer sets them in terraform.tfvars, so an
+# apply has to be able to change them. The read-back the other blocks
+# use would pin whatever is live in OOS and silently ignore a tfvars
+# edit.
+resource "alicloud_oos_secret_parameter" "opencode" {
+  for_each = toset(local.opencode_keys_to_create)
+
+  secret_parameter_name = "${local.user_root}/opencode/${each.value}"
+  value                 = local.opencode_param_values[each.value]
+  type                  = "Secret"
+  key_id                = var.kms_key_id
+  description           = "OpenCode config for ${var.owner_login}: ${each.value}"
 }

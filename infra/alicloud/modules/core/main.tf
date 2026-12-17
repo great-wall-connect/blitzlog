@@ -29,6 +29,14 @@ terraform {
       source  = "hashicorp/null"
       version = "~> 3.0"
     }
+    # logs.tf pauses between creating the SLS project and the logstore
+    # in it — SLS makes a new project visible a moment after
+    # CreateProject returns, and the provider reads the store's shards
+    # straight after creating it.
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.9"
+    }
   }
 }
 

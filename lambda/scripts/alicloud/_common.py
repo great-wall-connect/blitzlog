@@ -339,6 +339,8 @@ def script_header(
     git_identity_env: str = "",
     local_llm_log_line: str = "",
     opencode_prompt: str | None = None,
+    opencode_base_url: str = "",
+    opencode_api_key_ssm_param: str = "",
 ) -> str:
     """Return the shebang + `set -euo pipefail` + defensive env scrub +
     CLI install + helper-source + `LOG_FILE`/`log()` + env-export
@@ -375,6 +377,10 @@ def script_header(
     git_identity_export = (
         " GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL" if git_identity_env else ""
     )
+
+    # The org path is the default: a deployment with no per-user
+    # credential keeps resolving the org key exactly as before.
+    api_key_param = opencode_api_key_ssm_param or f"{_ssm_root()}/opencode/api-key"
 
     return f"""#!/bin/bash
 set -euo pipefail
@@ -420,12 +426,14 @@ fi
 ISSUE_NUMBER={issue_number}
 REPO="{repo}"
 {opencode_interactive_lines}OPENCODE_MODEL="{opencode_model}"
+OPENCODE_BASE_URL="{opencode_base_url}"
+OPENCODE_API_KEY_SSM_PARAM="{api_key_param}"
 OPENCODE_AGENT_MAX_STEPS="{opencode_max_steps}"
 OSS_LOGS_BUCKET="{oss_bucket}"
 SESSION_ARCHIVE_BUCKET="{oss_bucket}"
 SESSION_ARCHIVE_PREFIX="{oss_archive_prefix}"
 OSS_LOG_PREFIX="{oss_log_prefix}"
-{local_llm_env}{git_identity_env}export ISSUE_NUMBER OPENCODE_MODEL OPENCODE_AGENT_MAX_STEPS OSS_LOGS_BUCKET{interactive_export} SESSION_ARCHIVE_BUCKET SESSION_ARCHIVE_PREFIX OSS_LOG_PREFIX{git_identity_export}
+{local_llm_env}{git_identity_env}export ISSUE_NUMBER OPENCODE_MODEL OPENCODE_BASE_URL OPENCODE_API_KEY_SSM_PARAM OPENCODE_AGENT_MAX_STEPS OSS_LOGS_BUCKET{interactive_export} SESSION_ARCHIVE_BUCKET SESSION_ARCHIVE_PREFIX OSS_LOG_PREFIX{git_identity_export}
 
 log "=== Cloud-coder bootstrap starting ({mode}) ==="
 log "Repo: $REPO, Issue: $ISSUE_NUMBER"
@@ -435,7 +443,9 @@ log "Reading secrets from the OOS Parameter Store..."
 """
 
 
-def _read_secrets_from_oos_script(issue_number: int, local_llm: bool = False) -> str:
+def _read_secrets_from_oos_script(
+    issue_number: int, local_llm: bool = False, api_key_ssm_param: str = ""
+) -> str:
     """Render the bootstrap snippet that fetches the GitHub token and (when a
     cloud run is intended) the OPENCODE_API_KEY from the Aliyun OOS
     Parameter Store via the instance metadata server (Aliyun's
@@ -460,6 +470,15 @@ def _read_secrets_from_oos_script(issue_number: int, local_llm: bool = False) ->
     We do the same dance the AWS-side does (IMDS token → region →
     store read), so the byte layout of the pre-#126 prologue stays the
     same except for the API name.
+
+    `api_key_ssm_param` is the RESOLVED path of the key parameter
+    (issue #165 / #204) — the per-user path when the buyer brought
+    their own credential, the org path otherwise. The read takes it
+    from `$OPENCODE_API_KEY_SSM_PARAM` (exported by `script_header`)
+    rather than interpolating the path here, so the path exists in
+    exactly one place. It is always server-derived, never user-supplied
+    text, so there is no injection surface. OOS names its parameters
+    without a leading slash, so the read strips one.
     """
     oos_root = _ssm_root().lstrip("/")
 
@@ -467,12 +486,12 @@ def _read_secrets_from_oos_script(issue_number: int, local_llm: bool = False) ->
     if not local_llm:
         api_key_block = (
             "\n"
-            f"OPENCODE_API_KEY=$(aliyun oos GetSecretParameter "
-            f'--Name "{oos_root}/opencode/api-key" '
-            f"--WithDecryption true "
-            f'--region "$REGION" '
-            f"2>/dev/null | python3 -c "
-            f'\'import sys, json; print(json.load(sys.stdin)["Parameter"]["Value"])\')\n'
+            "OPENCODE_API_KEY=$(aliyun oos GetSecretParameter "
+            '--Name "${OPENCODE_API_KEY_SSM_PARAM#/}" '
+            "--WithDecryption true "
+            '--region "$REGION" '
+            "2>/dev/null | python3 -c "
+            '\'import sys, json; print(json.load(sys.stdin)["Parameter"]["Value"])\')\n'
             "export OPENCODE_API_KEY\n"
         )
 

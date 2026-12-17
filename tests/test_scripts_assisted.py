@@ -133,7 +133,7 @@ class TestAssistedModelAndDiagnostics(unittest.TestCase):
         os.environ,
         {
             "S3_LOGS_BUCKET": "test-bucket",
-            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
         },
     )
     def test_user_data_uses_minimax_model(self):
@@ -146,13 +146,15 @@ class TestAssistedModelAndDiagnostics(unittest.TestCase):
         env_section = user_data[env_start : env_start + 500]
         self.assertIn("minimax-coding-plan", env_section)
         # The slash-form model id is what the container receives.
-        self.assertIn('OPENCODE_MODEL="minimax-coding-plan/MiniMax-M3"', env_section)
+        self.assertIn(
+            'OPENCODE_MODEL="minimax-coding-plan/MiniMax-M3.1-Flash"', env_section
+        )
 
     @patch.dict(
         os.environ,
         {
             "S3_LOGS_BUCKET": "test-bucket",
-            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+            "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
         },
     )
     def test_logs_config_diagnostic(self):
@@ -171,7 +173,7 @@ class TestAssistedModelAndDiagnostics(unittest.TestCase):
     def test_default_opencode_model_is_minimax(self):
         with patch.dict(os.environ, {"S3_LOGS_BUCKET": "test-bucket"}, clear=True):
             self.assertIn(
-                "minimax-coding-plan/MiniMax-M3",
+                "minimax-coding-plan/MiniMax-M3.1-Flash",
                 build_assisted_user_data(
                     "owner/repo", 1, bot_name="b", bot_token="t", telegram_user_id="9"
                 ),
@@ -255,6 +257,34 @@ class TestAssistedEnvFileQuoting(unittest.TestCase):
             0,
             msg=f"bash -n failed: stderr={result.stderr!r} body={body!r}",
         )
+
+    def test_blitzlog_env_heredoc_has_no_command_substitution(self):
+        """The heredoc is UNQUOTED (`<<ENVEOF`), so the shell expands
+        it at write time: backticks and `$(...)` are COMMAND
+        SUBSTITUTION, not text.
+
+        A comment that mentions `options.baseURL` in backticks would
+        therefore run `options.baseURL` as a command while the
+        bootstrap writes the file — polluting the boot log with
+        "command not found" and, in the worst case, executing
+        something. Only the intended `${VAR}` expansions may appear.
+        """
+        script = self._render_with_resume()
+        heredoc = _extract_blitzlog_env_heredoc(script)
+        for lineno, raw_line in enumerate(heredoc.splitlines(), start=1):
+            if "`" in raw_line:
+                self.fail(
+                    f"backtick in the /etc/blitzlog.env heredoc at line {lineno}: "
+                    f"{raw_line!r} — the heredoc is unquoted, so a backtick "
+                    f"is a command substitution"
+                )
+            # The one intentional command substitution is the
+            # schedule-group hash (`$(printf ... | sha256sum | cut ...)`).
+            if "$(" in raw_line and "$(printf" not in raw_line:
+                self.fail(
+                    f"command substitution in the /etc/blitzlog.env heredoc at "
+                    f"line {lineno}: {raw_line!r}"
+                )
 
     def test_blitzlog_env_sources_cleanly(self):
         import subprocess

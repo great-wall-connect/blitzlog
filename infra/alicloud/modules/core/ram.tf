@@ -104,6 +104,21 @@ resource "alicloud_ram_policy" "lambda_policy" {
         Resource = ["*"]
       },
       {
+        # FC delivers this function's request / instance / function
+        # logs to the logstore in logs.tf. FC 3.0 normally writes them
+        # through its service-linked role; this function carries a role
+        # of its own, so the write is granted explicitly rather than
+        # assumed — the failure mode otherwise is a function with
+        # log_config set and a logstore that stays empty.
+        Effect = "Allow"
+        Action = [
+          "log:PostLogStoreLogs",
+        ]
+        Resource = [
+          "acs:log:${var.alicloud_region}:${data.alicloud_account.current.id}:project/${alicloud_log_project.fc.project_name}/logstore/${alicloud_log_store.fc.logstore_name}",
+        ]
+      },
+      {
         Effect = "Allow"
         Action = [
           "ecs:TerminateInstances",
@@ -563,6 +578,19 @@ resource "alicloud_ram_policy" "ecs_agent_policy" {
           # non-secret String types whose values appear on every
           # agent commit.
           "${local.oos_secretparameter_arn}blitzlog/users/*/git-author/*",
+          # Per-user OpenCode model + credential (issue #165 / #204).
+          # The instance reads the buyer's own inference credential
+          # from here when they supplied one — that is the whole point
+          # of the BYOK story.
+          #
+          # TRUST NOTE: the grant is `users/*`, not per-run, so an
+          # instance running one user's task can read ANY user's
+          # opencode credential. That is the same posture as the
+          # local-llm grant above, and it is why the container must
+          # not be able to reach the instance metadata service (the
+          # watchdog drops it from the container's network) and why
+          # issue #164 is the containment mechanism.
+          "${local.oos_secretparameter_arn}blitzlog/users/*/opencode/*",
         ]
       },
       {

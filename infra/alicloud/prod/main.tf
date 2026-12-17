@@ -8,6 +8,10 @@ terraform {
       source  = "aliyun/alicloud"
       version = "~> 2.0"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.9"
+    }
   }
 
   # The OSS backend. The bucket / key / region are supplied via
@@ -60,6 +64,10 @@ module "core" {
   opencode_model           = var.opencode_model
   opencode_agent_max_steps = var.opencode_agent_max_steps
   opencode_api_key         = var.opencode_api_key
+
+  opencode_api_key_provider  = var.opencode_api_key_provider
+  opencode_model_profiles    = var.opencode_model_profiles
+  opencode_allowed_providers = var.opencode_allowed_providers
 
   agent_max_run_seconds = var.agent_max_run_seconds
   agent_idle_seconds    = var.agent_idle_seconds

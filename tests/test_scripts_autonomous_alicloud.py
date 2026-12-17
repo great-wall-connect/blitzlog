@@ -22,6 +22,7 @@ user-data string, and regex-assert each of the five invariants.
 No real AWS / Alicloud credentials are needed.
 """
 
+import os
 import re
 import unittest
 
@@ -393,6 +394,68 @@ class TestAlicloudAutonomousUserData(unittest.TestCase):
             env_export_line.group(0),
             "Env-export preamble must not reference $STT_MODELS_BUCKET "
             "(set by _read_secrets_from_oos_script, AFTER $REGION)",
+        )
+
+
+class TestAlicloudResolvedModelSelection(unittest.TestCase):
+    """Issue #204: the autonomous user-data honours the resolved
+    model, base URL and credential path (they used to be ignored)."""
+
+    def _render(self, **kwargs) -> str:
+        defaults = {
+            "repo": "great-wall-connect/blitzlog",
+            "issue_number": 204,
+            "sender_login": "daniel-sarosi-gwc",
+            "sender_id": "12345",
+            "local_llm": None,
+        }
+        defaults.update(kwargs)
+        return build_autonomous_user_data(**defaults)
+
+    def test_the_resolved_model_reaches_the_user_data(self):
+        ud = self._render(opencode_model="anthropic/claude-sonnet-4")
+        self.assertIn('OPENCODE_MODEL="anthropic/claude-sonnet-4"', ud)
+
+    def test_the_org_default_is_used_when_nothing_resolved(self):
+        expected = os.environ.get(
+            "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
+        )
+        self.assertIn(f'OPENCODE_MODEL="{expected}"', self._render())
+
+    def test_the_local_llm_still_wins(self):
+        ud = self._render(
+            opencode_model="anthropic/claude-sonnet-4",
+            local_llm={
+                "endpoint": "http://100.64.0.5:11434/v1",
+                "model": "local/llama3",
+                "fallback": "closed",
+            },
+        )
+        self.assertIn('OPENCODE_MODEL="local/llama3"', ud)
+
+    def test_the_base_url_and_credential_path_are_published(self):
+        ud = self._render(
+            opencode_model="acme/llama",
+            opencode_base_url="https://llm.internal/v1",
+            opencode_api_key_ssm_param="/blitzlog/users/octocat/opencode/api-key",
+        )
+        self.assertIn('OPENCODE_BASE_URL="https://llm.internal/v1"', ud)
+        self.assertIn(
+            'OPENCODE_API_KEY_SSM_PARAM="/blitzlog/users/octocat/opencode/api-key"',
+            ud,
+        )
+
+    def test_the_host_reads_the_resolved_credential_path(self):
+        ud = self._render(
+            opencode_api_key_ssm_param="/blitzlog/users/octocat/opencode/api-key"
+        )
+        self.assertIn('--Name "${OPENCODE_API_KEY_SSM_PARAM#/}"', ud)
+
+    def test_the_org_credential_path_is_the_default(self):
+        env = os.environ.get("BLITZLOG_ENV", "prod")
+        self.assertIn(
+            f'OPENCODE_API_KEY_SSM_PARAM="/blitzlog/{env}/opencode/api-key"',
+            self._render(),
         )
 
 
