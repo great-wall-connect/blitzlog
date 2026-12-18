@@ -540,6 +540,9 @@ class TestAlicloudDeployRoleExists(unittest.TestCase):
             # ... and the logstore's metering mode on every refresh of
             # `alicloud_log_store`.
             "log:GetLogStore*",
+            # ... and the logstore's index, which has its own verbs.
+            "log:GetIndex",
+            "log:CreateIndex",
         ):
             self.assertIn(
                 action,
@@ -1019,6 +1022,30 @@ class TestAlicloudBakeEipIsOwnedByTheBakeJob(unittest.TestCase):
             self.template,
             "the bake must pass the EIP to the builder — it is the "
             "instance's only public address",
+        )
+
+    def test_the_packer_role_can_write_the_oos_encrypted_parameter(self):
+        """An OOS encrypted parameter is a KMS secret
+        (`secret/oos/<parameter path>`), so the publish is a
+        PutSecretValue on that secret — the key grant alone leaves it
+        denied (run 50069444939: Kms.SecretFailed /
+        Forbidden.NoPermission)."""
+        for action in (
+            "kms:CreateSecret",
+            "kms:PutSecretValue",
+            "kms:GetSecretValue",
+            "kms:DescribeSecret",
+        ):
+            self.assertIn(
+                action,
+                self.policy,
+                f"the packer role must grant {action} — the OOS publish "
+                "writes the KMS secret behind the parameter, not the key",
+            )
+        self.assertIn(
+            "secret/oos/blitzlog/*",
+            self.policy,
+            "the KMS secret grant must be scoped to this project's OOS " "parameters",
         )
 
 

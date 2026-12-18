@@ -337,6 +337,18 @@ resource "alicloud_ram_policy" "deploy" {
           "log:UpdateLogStore*",
           "log:DeleteLogStore*",
           "log:ListLogStore*",
+          # The logstore's INDEX (`alicloud_sls_index`) has its own
+          # verbs, which the logstore families above do not cover. With
+          # only those, the plan fails with
+          #   "denied by sts or ram, action: log:GetIndex, resource:
+          #    acs:log:<region>:<account>:project/<project>/logstore/<logstore>"
+          # (run 50069444939, 2026-12-17 — the project-policy and
+          # metering-mode reads had just been fixed and the plan died
+          # one step later, here).
+          "log:CreateIndex",
+          "log:GetIndex",
+          "log:UpdateIndex",
+          "log:DeleteIndex",
           # The provider reads a resource's tags on every refresh.
           "log:ListTagResources",
         ]

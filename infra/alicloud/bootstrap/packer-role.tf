@@ -245,15 +245,11 @@ resource "alicloud_ram_policy" "packer_build" {
         # The bake publishes the image id to the OOS Parameter Store,
         # and that parameter is encrypted with the account's CMK — the
         # same key the deploy role reads (published as the plain OOS
-        # parameter `blitzlog/shared/kms-key-id`). Writing it needs
-        # the KMS verbs on THAT key; without them the publish step
-        # fails with
+        # parameter `blitzlog/shared/kms-key-id`).
         #
-        #   ERROR: SDK.ServerError
-        #   ErrorCode: Kms.SecretFailed
-        #
-        # Scoped to the one key: the bake can use the secrets CMK and
-        # nothing else in the account's key space.
+        # Necessary but NOT sufficient: the write is authorized against
+        # the KMS SECRET behind the parameter, not against the key. See
+        # AllowKMSSecretForOOSPublish below.
         Sid    = "AllowKMSKeyUseForOOSPublish"
         Effect = "Allow"
         Action = [
@@ -264,6 +260,39 @@ resource "alicloud_ram_policy" "packer_build" {
         ]
         Resource = [
           "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}",
+        ]
+      },
+      {
+        # An OOS encrypted parameter is a KMS secret named
+        # `secret/oos/<parameter path>`, and writing one is a
+        # PutSecretValue on THAT secret. With only the key grant above
+        # applied, the publish step still failed (run 50069444939,
+        # 2026-12-17):
+        #
+        #   ERROR: SDK.ServerError
+        #   ErrorCode: Kms.SecretFailed
+        #   Message: Failed to operate kms secret. Code:
+        #            Forbidden.NoPermission, msg: This operation for
+        #            acs:kms:<region>:<account>:secret/oos/blitzlog/dev/
+        #            agent-ami-id-ecs-ubuntu is forbidden by permission
+        #            system.
+        #
+        # `kms:CreateSecret` cannot be name-scoped — the KMS action
+        # table puts it on the account's secret container — so this
+        # grant lets the bake create secrets in the region. It is
+        # needed because OOS creates the secret on a parameter's first
+        # write.
+        Sid    = "AllowKMSSecretForOOSPublish"
+        Effect = "Allow"
+        Action = [
+          "kms:CreateSecret",
+          "kms:PutSecretValue",
+          "kms:GetSecretValue",
+          "kms:DescribeSecret",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/*",
         ]
       },
       {
