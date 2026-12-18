@@ -622,6 +622,7 @@ cryptography==50.0.2 \
     #   alibabacloud-openapi-util
     #   alibabacloud-tea-openapi
     #   aliyun-python-sdk-core
+    #   pyopenssl
 darabonba-core==1.0.9 \
     --hash=sha256:1026c965b4c2b48f89995eadad7ab780a03959812c8f8de4670eb44c48e5b179 \
     --hash=sha256:dafe9bc93639ddd9954322df72382b27f51078dbb41c045274a70e59dce57d80
@@ -1130,6 +1131,10 @@ pyjwt==2.15.1 \
     --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193 \
     --hash=sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8
     # via -r lambda/requirements.in
+pyopenssl==26.5.1 \
+    --hash=sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa \
+    --hash=sha256:4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c
+    # via -r lambda/requirements-alicloud.in
 requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
@@ -1149,6 +1154,7 @@ typing-extensions==4.16.0 \
     #   -r lambda/requirements-alicloud.in
     #   aiohttp
     #   aiosignal
+    #   pyopenssl
 tzlocal==5.4.4 \
     --hash=sha256:8dbb8660838688a7b6ba4fed31d18dedf842afb4d47ca050d6d891c2c15f3be4 \
     --hash=sha256:aae09f0126a8a86fa736be266eb4a471380d26a0de3bc14844e7821fee3e2a15

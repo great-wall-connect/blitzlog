@@ -24,8 +24,13 @@ PyJWT
 # glibc matches the runtime (see
 # infra/alicloud/modules/core/function_compute.tf). That build
 # resolves cryptography's manylinux_2_28 wheels — the newest ones the
-# FC runtime can load — so the version here is bounded by the wheels
-# cryptography still publishes, not by the runtime's glibc.
+# FC runtime can load — so the runtime's glibc no longer bounds the
+# version here.
+#
+# What bounds it instead is pyOpenSSL: the Alicloud bundle ships
+# pyOpenSSL 26.x (see lambda/requirements-alicloud.in), and pyOpenSSL
+# 26 requires cryptography >= 49. The two constraints have to agree
+# with the line below, so the ceiling is the lower of the two.
 #
 # The line lives HERE, not in the per-cloud files, because the two
 # bundles have to agree: the development environment installs BOTH of

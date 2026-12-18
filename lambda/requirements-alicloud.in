@@ -38,3 +38,22 @@ alibabacloud_ecs20140526
 # compiled by the 3.12 toolchain, which is a property of the build
 # machine, not of the runtime.
 typing-extensions
+#
+# `pyOpenSSL` shadows the Function Compute runtime's PREINSTALLED
+# pyOpenSSL 23.x, and it has to: the runtime's copy reads the legacy
+# OpenSSL constants off cryptography's CFFI binding —
+# `cryptography.hazmat.bindings.openssl.binding.Binding().lib` — and
+# cryptography 49 dropped them with the OpenSSL 3 switch.
+#
+# The Alibaba SDK imports it on the way in: oss2 -> aliyunsdkcore ->
+# the vendored requests -> urllib3.contrib.pyopenssl ->
+# `import OpenSSL.SSL`. The runtime's pyOpenSSL 23.x then dies with
+#
+#   AttributeError: module 'lib' has no attribute 'GEN_EMAIL'
+#
+# which is not an ImportError, so the vendored requests' `except
+# ImportError: pass` does not catch it, the handler module fails to
+# initialize, and EVERY invocation answers 502. pyOpenSSL 26.x dropped
+# the legacy binding for cryptography >= 49, so shipping it here is
+# what makes cryptography 50 usable on the FC runtime.
+pyOpenSSL

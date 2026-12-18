@@ -2134,5 +2134,62 @@ class TestAlicloudLockSurvivesANewerCompiler(unittest.TestCase):
             )
 
 
+class TestAlicloudBundleShipsItsOwnPyOpenSSL(unittest.TestCase):
+    """The Function Compute runtime PREINSTALLS pyOpenSSL 23.x, and
+    that copy reads the legacy OpenSSL constants off cryptography's
+    CFFI binding:
+
+        cryptography.hazmat.bindings.openssl.binding.Binding().lib
+
+    cryptography 49 dropped those constants with the OpenSSL 3
+    switch, and the Alibaba SDK imports pyOpenSSL on the way in
+    (oss2 -> aliyunsdkcore -> the vendored requests ->
+    urllib3.contrib.pyopenssl -> `import OpenSSL.SSL`). The runtime's
+    pyOpenSSL then dies with
+
+        AttributeError: module 'lib' has no attribute 'GEN_EMAIL'
+
+    which is not an ImportError, so the vendored requests' `except
+    ImportError: pass` does not catch it, the handler module fails to
+    initialize, and every invocation answers 502 — with nothing in CI
+    to notice. The bundle has to ship a pyOpenSSL that does not need
+    the legacy binding.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lock = _read(ALICLOUD_REQUIREMENTS_TXT)
+
+    def test_the_lock_ships_pyopenssl(self):
+        self.assertRegex(
+            self.lock,
+            r"(?m)^pyopenssl==",
+            "the Alicloud lock must ship pyOpenSSL — the runtime's "
+            "preinstalled 23.x cannot load against cryptography >= 49, "
+            "and every invocation 502s",
+        )
+
+    def test_the_pinned_pyopenssl_does_not_need_the_legacy_binding(self):
+        match = re.search(r"(?m)^pyopenssl==([\d.]+)", self.lock)
+        self.assertIsNotNone(match, "the lock must pin pyOpenSSL")
+        major = int(match.group(1).split(".")[0])
+        self.assertGreaterEqual(
+            major,
+            26,
+            "pyOpenSSL 26 is the first release that dropped the legacy "
+            "cryptography binding — anything older reads OpenSSL "
+            "constants that cryptography >= 49 no longer exposes",
+        )
+
+    def test_the_manifest_declares_pyopenssl_explicitly(self):
+        """The pin has to be a direct requirement: it is not a
+        transitive dependency of anything in the bundle."""
+        self.assertRegex(
+            _read(ALICLOUD_REQUIREMENTS_IN),
+            r"(?m)^pyOpenSSL$",
+            "lambda/requirements-alicloud.in must declare pyOpenSSL " "explicitly",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
