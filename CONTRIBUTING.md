@@ -100,7 +100,7 @@ dispatched manually. There is no automated release-on-merge.
 
 The bump type is auto-detected from the conventional commits in
 `git log LAST_TAG..BUILD_REF` by
-[cocogitto](https://github.com/cocogitto/cocogitto) (a battle-hardened
+[git-cliff](https://github.com/orhun/git-cliff) (a battle-hardened
 conventional-commits parser). The same workflow handles both shapes:
 
 - **PR-test path** (`gh workflow run release.yml --ref <branch-with-open-PR>`):
@@ -109,23 +109,25 @@ conventional-commits parser). The same workflow handles both shapes:
   Source is NOT modified by this run.
 
 - **Release path** (`gh workflow run release.yml --ref main`):
-  bumps `lambda/version.py`, commits with `[skip ci]`, pushes (with
-  a fallback to a `release/vX.Y.Z-<ts>` branch + `gh pr create` if
-  direct push to `main` is rejected by branch protection), creates
-  the `vX.Y.Z` tag, pushes the image with `v{X}` + `:latest`, and
-  uploads `infra/blitzlog-lambda.zip` to the GitHub Release.
+  pushes the image with `v{X}` + `:latest`, bakes the prod AMI, bumps
+  `lambda/version.py`, commits with `[skip ci]` and pushes. **A rejected
+  push fails the whole run** — there is no release-branch fallback and no
+  rebase-and-retry — and any tag left for that version is removed. The
+  workflow then applies the env stack, and only then creates the `vX.Y.Z`
+  tag and uploads `infra/blitzlog-lambda.zip` to the GitHub Release. The
+  deploy and the tag check out the same commit (the SHA the bump pushed),
+  so the tag can never name source that was not deployed.
 
 The workflow builds the image once and bakes the AWS and the Alicloud
 images in parallel from it — the two bakes read the same image tag, so
-they cannot bake different images. The version bump and the tag are
-published only after the AWS bake succeeded.
+they cannot bake different images. The version bump is published only
+after the AWS bake succeeded, and the tag only after the deploy.
 
 Before any file is touched, the Detect step enforces an alignment invariant:
 the version literal in `lambda/version.py` must equal the version in the
-last `v*` tag. If they diverge, the workflow fails loudly. A misconfigured
-`cog.toml` (`tag_prefix` mismatch with the workflow's tag step, or
-`initial_tag` drift from the file) is caught at PR time by
-`tests/test_version.py::TestCogAlignment`.
+last `v*` tag, or be one release ahead of it — a re-dispatch after a failed
+deploy finds the source bumped and untagged, and that version is the release.
+Anything behind the last tag is drift and fails the workflow loudly.
 
 While the project is pre-1.0, `feat:` bumps the minor version (`0.1.0 → 0.2.0`)
 and `fix:` bumps the patch (`0.1.0 → 0.1.1`). The 1.0 cut is a deliberate

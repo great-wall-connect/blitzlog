@@ -808,10 +808,10 @@ class TestReleaseDeployJob(unittest.TestCase):
         parameter — otherwise the apply rolls the agents back to the
         PREVIOUS release's AMI.
 
-        It needs three jobs (issue #202):
-          build-image -> the mode that decides which env to apply
-          aws-packer  -> the AMI id the plan reads from SSM
-          release     -> the version bump + tag the deploy applies
+        It needs three jobs (issue #202, #215):
+          build-image  -> the mode that decides which env to apply
+          aws-packer   -> the AMI id the plan reads from SSM
+          bump-version -> the version bump the deploy applies
 
         While the experimental scrummaster AMI bake existed, it briefly
         sat in this `needs` list, which meant a failure there would
@@ -827,9 +827,9 @@ class TestReleaseDeployJob(unittest.TestCase):
             needs = [needs]
         self.assertEqual(
             sorted(needs or []),
-            ["aws-packer", "build-image", "release"],
+            ["aws-packer", "build-image", "bump-version"],
             "the deploy job must need the image build, the AWS bake and "
-            "the release — the AWS bake publishes the AMI id the plan "
+            "the version bump — the AWS bake publishes the AMI id the plan "
             "reads from SSM",
         )
         self.assertNotIn(

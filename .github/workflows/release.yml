@@ -15,11 +15,8 @@ name: release
 #   - BUILD_REF = "main"                       -> MODE = release
 #                                                 (canonical release path)
 #   - BUILD_REF = "release/*"                  -> MODE = release
-#                                                 (fallback when direct push
-#                                                 to main fails; the
-#                                                 release/vX.Y.Z-<ts>
-#                                                 branch + gh pr create
-#                                                 path in the Bump step)
+#                                                 (an operator-prepared
+#                                                 release branch)
 #   - BUILD_REF = anything else, has open PR   -> MODE = pr-test
 #                                                 (build PR image, comment
 #                                                 on the PR, no tag, no
@@ -49,16 +46,16 @@ name: release
 #   * reads current version
 #   * auto-detects bump type from the conventional commits in the
 #     diff range (last release tag -> ref) via git-cliff
-#   * updates lambda/version.py
-#   * commits with [skip ci]
-#   * pushes (with fallback to a release/vX.Y.Z-<ts> branch +
-#     gh pr create if direct push to BUILD_REF fails; the
-#     release branch becomes the ref the Tag step uses)
 #   * builds and pushes the agent image with tags v{X} + :latest
 #   * bakes a prod AMI from that image and publishes its id to
 #     /blitzlog/prod/agent-ami-id-docker-ubuntu
-#   * tags v{X} and pushes the tag
-#   * uploads the Lambda zip to a GitHub Release
+#   * updates lambda/version.py, commits with [skip ci] and pushes.
+#     A rejected push FAILS the run (issue #215): there is no
+#     release-branch fallback, no rebase-and-retry, and any tag left
+#     for that version is removed.
+#   * applies the env stack (the `deploy` job)
+#   * ONLY THEN tags v{X} and uploads the Lambda zip to a GitHub
+#     Release (the `tag` job), on the exact commit that was deployed
 #
 # The operator runs ONE of:
 #   gh workflow run release.yml --ref main
@@ -68,9 +65,9 @@ name: release
 # Packer integration added by issue #91: the previous local `packer build`
 # step is gone; everything goes through this workflow.
 #
-# Job graph (issue #202):
+# Job graph (issue #202, #215):
 #
-#   build-image ─┬─ aws-packer ──── release ──── deploy
+#   build-image ─┬─ aws-packer ──── bump-version ──── deploy ──── tag
 #                └─ alicloud-packer
 #   scrummaster-packer        (independent; gated off)
 #
@@ -80,6 +77,12 @@ name: release
 # the two bakes rather than their sum. The tag is handed over as a job
 # output instead of being re-derived per job — two copies of the
 # formula are how the two bakes end up baking different images.
+#
+# The git tag comes LAST (issue #215): the deploy applies the bumped
+# source first, and only a release that actually deployed gets a tag.
+# `bump-version` publishes the commit it pushed (`bump_sha`) and both
+# `deploy` and `tag` check out exactly that commit, so the deployed
+# function and the tag can never name different source.
 on:
   workflow_dispatch:
     inputs:
@@ -91,8 +94,7 @@ on:
 permissions:
   contents: write
   packages: write
-  # Required for the fallback "create release branch + open PR" path
-  # in the Bump step.
+  # Required for the pr-test path's `gh pr comment`.
   pull-requests: write
   # Required for OIDC into blitzlog-packer-build-role when baking the
   # AMI in the Packer build steps below.
@@ -257,24 +259,50 @@ jobs:
             exit 1
           fi
 
+          # True when $1 is a strictly higher X.Y.Z than $2. Both
+          # operands come from the regexes below, so a component
+          # compare is enough — no prerelease suffixes to order.
+          version_ahead() {
+            local a_major a_minor a_patch b_major b_minor b_patch
+            IFS=. read -r a_major a_minor a_patch <<< "$1"
+            IFS=. read -r b_major b_minor b_patch <<< "$2"
+            if [ "$a_major" -ne "$b_major" ]; then [ "$a_major" -gt "$b_major" ]; return; fi
+            if [ "$a_minor" -ne "$b_minor" ]; then [ "$a_minor" -gt "$b_minor" ]; return; fi
+            [ "$a_patch" -gt "$b_patch" ]
+          }
+
+          # ALIGNMENT INVARIANT: the last v* tag's version must equal
+          # the literal in lambda/version.py, or the file must be
+          # AHEAD of it. Catches drift where someone tags or bumps one
+          # without the other, before the Bump step makes any changes.
+          # Pinned by
+          # tests/test_release_workflow.py::test_detect_step_aligns_tag_and_version_file.
+          #
+          # AHEAD is the resume case (issue #215): the source carries a
+          # version no tag names yet — a previous run pushed the bump
+          # and failed before the tag job could run, or a human bumped
+          # the file by hand. The file wins: recomputing would rewrite
+          # it back to a version that is already released. BEHIND is
+          # real drift and still fails the run.
+          FILE_VERSION=$(grep -E '^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' lambda/version.py | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -1)
+          if [ -n "$FILE_VERSION" ] && [ "$FILE_VERSION" != "$BUMP_BASE" ]; then
+            if version_ahead "$FILE_VERSION" "$BUMP_BASE"; then
+              echo "Resume: lambda/version.py ($FILE_VERSION) is ahead of the last v* tag (v$BUMP_BASE);"
+              echo "  the source is already bumped and no tag names it. Releasing $FILE_VERSION."
+              NEW_VERSION="$FILE_VERSION"
+            else
+              echo "FATAL: tag/version drift — last v* tag is v$BUMP_BASE but lambda/version.py says $FILE_VERSION" >&2
+              echo "  Reconcile them (re-tag or re-bump the file) and re-run." >&2
+              exit 1
+            fi
+          fi
+
           # Derive bump type from the version-component diff.
           IFS=. read -r CUR_MAJOR CUR_MINOR CUR_PATCH <<< "$BUMP_BASE"
           IFS=. read -r NEW_MAJOR NEW_MINOR NEW_PATCH <<< "$NEW_VERSION"
           if   [ "$NEW_MAJOR" -gt "$CUR_MAJOR" ]; then BUMP=major
           elif [ "$NEW_MINOR" -gt "$CUR_MINOR" ]; then BUMP=minor
           else                                        BUMP=patch
-          fi
-
-          # ALIGNMENT INVARIANT: the last v* tag's version must equal
-          # the literal in lambda/version.py. Catches drift where
-          # someone tags or bumps one without the other, before the
-          # Bump step makes any changes. Pinned by
-          # tests/test_release_workflow.py::test_detect_step_aligns_tag_and_version_file.
-          FILE_VERSION=$(grep -E '^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"' lambda/version.py | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -1)
-          if [ -n "$FILE_VERSION" ] && [ "$FILE_VERSION" != "$BUMP_BASE" ]; then
-            echo "FATAL: tag/version drift — last v* tag is v$BUMP_BASE but lambda/version.py says $FILE_VERSION" >&2
-            echo "  Reconcile them (re-tag or re-bump the file) and re-run." >&2
-            exit 1
           fi
 
           echo "Resolved current version: $BUMP_BASE (from $LAST_TAG)"
@@ -973,35 +1001,46 @@ jobs:
           scripts/alicloud/bake-eip.sh release --allocation-id "$EIP_ID"
 
   # ----------------------------------------------------------------
-  # The release artifacts (issue #202).
+  # The version bump (issue #202, #215).
   #
-  # This job publishes what a release IS: the version bump, the git
-  # tag and the Lambda zip asset. It used to be the same job as the
-  # image build and the AWS bake; splitting them apart is what lets
-  # the two bakes run in parallel.
+  # This job owns the version bump in the source and the pr-test PR
+  # comment — NOT the git tag. It used to publish everything a release
+  # is (bump + tag + Lambda asset); the tag moved to the `tag` job at
+  # the bottom of this file so it can only exist for a release that
+  # actually deployed.
   #
   # It runs AFTER the AWS bake on purpose. The bump is computed from
-  # the last v* tag, so creating the tag before the AMI bake succeeded
-  # would change the base of the next dispatch's computation — a
-  # re-dispatch after a failed bake would compute a DIFFERENT version.
-  # A failed bake therefore means no version bump, no tag and no
-  # release asset, and the run is red.
+  # the last v* tag, so bumping before the AMI bake succeeded would
+  # change the base of the next dispatch's computation — a re-dispatch
+  # after a failed bake would compute a DIFFERENT version. A failed
+  # bake therefore means no version bump and no tag, and the run is red.
   #
   # The Alicloud bake is deliberately NOT in this job's `needs`: it is
   # experimental and gated off, and a failure there must not block the
   # AWS release.
   # ----------------------------------------------------------------
-  release:
-    name: Publish release artifacts
+  bump-version:
+    name: ${{ needs.build-image.outputs.mode == 'release' && 'Bump the version' || 'Comment on the PR' }}
     needs: [build-image, aws-packer]
     runs-on: ubuntu-26.04-arm
-    # 15 min covers the Lambda bundle build + zip, the bump commit +
-    # push, the tag push and the release-asset upload.
-    timeout-minutes: 15
+    # 10 min covers the SSM identity lookup, the bump commit and the push.
+    timeout-minutes: 10
+
+    # The commit this job pushed — or the already-bumped tip when
+    # there was nothing to commit (the resume case). `deploy` and
+    # `tag` both check out exactly this commit, so the deployed
+    # function and the tag can never name different source. Empty in
+    # pr-test mode, which never bumps.
+    outputs:
+      bump_sha: ${{ steps.bump.outputs.bump_sha }}
+      # The operator-managed commit identity (issue #119), handed to
+      # the `tag` job so the annotated tag carries the same tagger as
+      # the bump commit instead of the runner's identity.
+      git_author_name: ${{ steps.bump.outputs.git_author_name }}
+      git_author_email: ${{ steps.bump.outputs.git_author_email }}
 
     # Job-level permissions REPLACE the workflow-level block: this job
-    # pushes the version-bump commit and the tag, opens the fallback
-    # release PR, comments on the PR and uploads the release asset.
+    # pushes the version-bump commit and comments on the PR.
     # `id-token` is for the OIDC session the Bump step uses to read
     # the operator-managed git identity from SSM.
     permissions:
@@ -1023,17 +1062,6 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      # The Lambda bundle is built for the release asset only — the
-      # deploy job builds its own copy of the bundle for the function.
-      # The pr-test path skips the toolchain and the build entirely.
-      - name: Install mise
-        if: needs.build-image.outputs.mode == 'release'
-        uses: jdx/mise-action@v4
-
-      - name: Install Python toolchain
-        if: needs.build-image.outputs.mode == 'release'
-        run: mise install
-
       # The Bump step reads the operator-managed git identity from SSM
       # (/blitzlog/users/<owner>/git-author/{name,email}). It used to
       # borrow the credentials the Packer step had configured; the bake
@@ -1045,22 +1073,6 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/blitzlog-packer-build-role
           aws-region: ap-east-1
-
-      - name: Build Lambda bundle
-        if: needs.build-image.outputs.mode == 'release'
-        run: mise run build
-
-      # `mise run build` writes to infra/aws/modules/core/build — the same
-      # directory `data "archive_file" "lambda_zip"` reads via
-      # `${path.module}/build` (infra/aws/modules/core/lambda.tf:4-7). It was
-      # `infra/build` before the per-cloud split (issue #126); that path is
-      # gone, so this zip was reading a directory nothing populated.
-      - name: Zip Lambda bundle for release asset
-        if: needs.build-image.outputs.mode == 'release'
-        # 4 levels up from infra/aws/modules/core/build lands in infra/, which
-        # is where the upload step below expects the artifact (infra/blitzlog-lambda.zip).
-        working-directory: infra/aws/modules/core/build
-        run: zip -r ../../../../blitzlog-lambda.zip .
 
       # PR-test-only: post a PR comment describing the build. Fails loudly
       # if no open PR is found on $BUILD_REF (we already detected this
@@ -1107,10 +1119,10 @@ jobs:
           COMMENT_BODY+="The image is built and pushed with the bumped version, and a dev AMI has been baked from it. Source is NOT modified by this run. To land this version on the canonical release branch, run this workflow against \`main\` (or a release branch) — the mode auto-detects from the ref's open-PR status."
           gh pr comment "${PR_NUMBER}" --body "${COMMENT_BODY}" || true
 
-      # Release-only: bump lambda/version.py, commit, push (with
-      # fallback to release branch + gh pr create if direct push to
-      # BUILD_REF fails), then tag. lambda/version.py is the only
-      # source of truth — no manifest file to keep in sync.
+      # Release-only: bump lambda/version.py, commit and push.
+      # lambda/version.py is the only source of truth — no manifest
+      # file to keep in sync. The tag is NOT created here: the `tag`
+      # job at the bottom of this file does that, after the deploy.
       - name: Bump version in source (release only)
         if: needs.build-image.outputs.mode == 'release'
         id: bump
@@ -1188,52 +1200,52 @@ jobs:
           fi
           git config user.name "${GIT_AUTHOR_NAME}"
           git config user.email "${GIT_AUTHOR_EMAIL}"
+          echo "git_author_name=${GIT_AUTHOR_NAME}" >> "$GITHUB_OUTPUT"
+          echo "git_author_email=${GIT_AUTHOR_EMAIL}" >> "$GITHUB_OUTPUT"
           NEW_VERSION="${{ needs.build-image.outputs.new_version }}"
           sed -i -E "s/^__version__\\s*=\\s*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"/__version__ = \"${NEW_VERSION}\"/" lambda/version.py
           git add lambda/version.py
-          git commit -m "chore(release): ${NEW_VERSION} [skip ci]"
-
-          # Try direct push to BUILD_REF. If that succeeds, that's the
-          # ref the Tag step will use. If it fails (typical for `main`
-          # with branch protection), create a release branch + open a
-          # PR; the release branch becomes the ref the Tag step uses.
-          if git push origin "${{ env.BUILD_REF }}"; then
-            echo "release_ref=${{ env.BUILD_REF }}" >> "$GITHUB_OUTPUT"
+          # Resume case (issue #215): a previous run already pushed this
+          # bump and failed before the `tag` job ran, so nothing is
+          # staged and `git commit` would abort the run with "nothing to
+          # commit". The release still has to finish — skip the commit.
+          if git diff --cached --quiet; then
+            echo "lambda/version.py already says ${NEW_VERSION}; nothing to commit (resume)."
           else
-            echo "WARN: direct push to ${{ env.BUILD_REF }} failed (likely branch protection); falling back to release branch + PR" >&2
-            RELEASE_BRANCH="release/v${NEW_VERSION}-$(date +%s)"
-            git checkout -b "$RELEASE_BRANCH"
-            git push origin "$RELEASE_BRANCH"
-            gh pr create \
-              --base "${{ env.BUILD_REF }}" \
-              --head "$RELEASE_BRANCH" \
-              --title "chore(release): ${NEW_VERSION}" \
-              --body "Automated release PR.\n\nBumps \`lambda/version.py\` to ${NEW_VERSION}.\n\nMerge to trigger the release image build via the canonical v* tag path." \
-              --label "release" || true
-            echo "release_ref=$RELEASE_BRANCH" >> "$GITHUB_OUTPUT"
+            git commit -m "chore(release): ${NEW_VERSION} [skip ci]"
           fi
 
-      # Release-only: tag the release. Consumes the Bump step's
-      # `release_ref` output. The mode gate is already enforced via
-      # this step's gate on Bump.
-      - name: Tag the release (release only)
-        if: needs.build-image.outputs.mode == 'release' && steps.bump.outputs.release_ref
-        run: |
-          set -euo pipefail
-          NEW_VERSION="${{ needs.build-image.outputs.new_version }}"
-          git checkout "${{ steps.bump.outputs.release_ref }}"
-          git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
-          git push origin "v${NEW_VERSION}"
-
-      # Release-only: upload the Lambda zip to a GitHub Release tagged
-      # v{new_version}. The image-build job already pushed the image
-      # with :latest.
-      - name: Upload Lambda zip to release
-        if: needs.build-image.outputs.mode == 'release'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ needs.build-image.outputs.new_version }}
-          files: infra/blitzlog-lambda.zip
+          # The push is the gate. No rebase-and-retry and no
+          # release-branch fallback (issue #215): a rejected push —
+          # typically `main` moved under the run — fails this step and
+          # the whole run goes red, so the release stays exactly equal
+          # to the dispatched SHA plus this commit. Rebasing would let
+          # the release proceed with a tag naming commits that were
+          # never baked or deployed; the operator re-dispatches instead.
+          if git push origin "${{ env.BUILD_REF }}"; then
+            echo "bump_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "FATAL: pushing the version bump to ${{ env.BUILD_REF }} failed; failing the release." >&2
+            # A failed release must not leave a tag claiming a version
+            # that was never deployed — and must not un-publish one that
+            # was. A tag naming a commit already on the remote ref is a
+            # completed release (git-cliff returns the last tag's own
+            # version when nothing has landed since it); anything else
+            # is a stranded tag from an older, broken run.
+            if git ls-remote --exit-code --tags origin "refs/tags/v${NEW_VERSION}" >/dev/null 2>&1; then
+              git fetch --quiet --force origin \
+                "refs/tags/v${NEW_VERSION}:refs/tags/v${NEW_VERSION}" \
+                "+refs/heads/${{ env.BUILD_REF }}:refs/remotes/origin/${{ env.BUILD_REF }}"
+              TAG_COMMIT=$(git rev-list -n 1 "v${NEW_VERSION}")
+              if git merge-base --is-ancestor "$TAG_COMMIT" "origin/${{ env.BUILD_REF }}"; then
+                echo "Keeping v${NEW_VERSION}: it names a release already on ${{ env.BUILD_REF }}." >&2
+              else
+                echo "Removing v${NEW_VERSION}: it names a release that never reached ${{ env.BUILD_REF }}." >&2
+                git push origin --delete "v${NEW_VERSION}"
+              fi
+            fi
+            exit 1
+          fi
 
   # ----------------------------------------------------------------
   # Apply terraform to the env implied by the release mode
@@ -1278,10 +1290,10 @@ jobs:
     #                  deploy must wait for it: applying before the
     #                  bake would roll the agents back to the PREVIOUS
     #                  release's AMI.
-    #   release     -> the version bump + tag. The deploy applies the
-    #                  bumped source, so the deployed function reports
-    #                  the new version, and a failed bump blocks the
-    #                  apply (as it does today).
+    #   bump-version-> the version bump. The deploy applies the bumped
+    #                  source, so the deployed function reports the new
+    #                  version, and a failed bump blocks the apply (as
+    #                  it does today).
     #
     # Deliberately NOT in this list:
     #   alicloud-packer — experimental and gated off; a failure there
@@ -1303,7 +1315,7 @@ jobs:
     #                  failed, and re-enabling the bake cannot
     #                  reintroduce that coupling by accident.
     #                  enable_scrummaster defaults to false in both envs.
-    needs: [build-image, aws-packer, release]
+    needs: [build-image, aws-packer, bump-version]
     # Default `needs.X.result` is `success`, so the deploy job does
     # NOT run if any of the three failed (e.g. the Packer bake
     # errored, the image build couldn't push, or the bump was
@@ -1355,14 +1367,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # The release job checked out $BUILD_REF; the deploy job
-          # re-checks out the same ref so the same source tree is
-          # applied to the same env. fetch-depth: 0 keeps the git
-          # history for the `null_resource.lambda_build` trigger
-          # hashes (they read the source files via filemd5) to be
-          # deterministic; fetch-tags is unnecessary here because
-          # terraform doesn't read tag history.
-          ref: ${{ github.event.inputs.ref || github.ref_name }}
+          # Release mode applies the exact commit the bump job pushed
+          # (`bump_sha`), so the deployed function reports the new
+          # version and the `tag` job tags that same commit — the two
+          # cannot drift apart even if the ref moves mid-run. pr-test
+          # never bumps, so it falls back to the dispatched ref.
+          # fetch-depth: 0 keeps the git history for the
+          # `null_resource.lambda_build` trigger hashes (they read the
+          # source files via filemd5) to be deterministic; fetch-tags
+          # is unnecessary here because terraform doesn't read tag
+          # history.
+          ref: ${{ needs.bump-version.outputs.bump_sha || github.event.inputs.ref || github.ref_name }}
           fetch-depth: 0
 
       # Issue #125: Alicloud deploy pre-flight.
@@ -2027,3 +2042,124 @@ jobs:
             echo
             jq -r 'to_entries[] | "- **\(.key)**: `\(.value.value // "null")`"' /tmp/tf-output.json
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ----------------------------------------------------------------
+  # The git tag and the GitHub Release asset (issue #215).
+  #
+  # This job runs LAST, after the deploy: a tag is a claim that a
+  # version shipped, so it may only exist for a release that actually
+  # deployed. It tags the exact commit the deploy applied (`bump_sha`),
+  # never a ref tip that may have moved since, and it refuses to adopt
+  # a tag that points anywhere else — that is drift, not a resume.
+  #
+  # The Lambda bundle is built here because the release asset is its
+  # only consumer; the deploy job builds its own copy for the function.
+  # ----------------------------------------------------------------
+  tag:
+    name: Tag the release
+    needs: [build-image, bump-version, deploy]
+    # pr-test never tags: the dev image is v{new}-pr{N} and the source
+    # is not modified, so there is nothing to tag.
+    if: needs.build-image.outputs.mode == 'release'
+    runs-on: ubuntu-26.04-arm
+    # 15 min covers the Lambda bundle build + zip, the tag push and the
+    # release-asset upload.
+    timeout-minutes: 15
+
+    # Job-level permissions REPLACE the workflow-level block: this job
+    # pushes the tag and uploads the release asset. No `id-token` — the
+    # bundle build talks to PyPI, and the git identity comes from the
+    # bump job's output rather than from SSM here.
+    permissions:
+      contents: write
+
+    env:
+      NEW_VERSION: ${{ needs.build-image.outputs.new_version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The commit the deploy applied — not the ref tip, which may
+          # have moved since the bump job pushed.
+          ref: ${{ needs.bump-version.outputs.bump_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install mise
+        uses: jdx/mise-action@v4
+
+      - name: Install Python toolchain
+        run: mise install
+
+      # An annotated tag records its tagger, so this job needs the same
+      # operator-managed identity the bump commit used (issue #119).
+      # Resolved once in the bump job and handed over as an output — the
+      # tag job must never fall back to the runner's identity.
+      - name: Configure the git identity for the tag
+        env:
+          GIT_AUTHOR_NAME: ${{ needs.bump-version.outputs.git_author_name }}
+          GIT_AUTHOR_EMAIL: ${{ needs.bump-version.outputs.git_author_email }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GIT_AUTHOR_NAME:-}" ] || [ -z "${GIT_AUTHOR_EMAIL:-}" ]; then
+            echo "FATAL: the bump job resolved no git identity; refusing to tag as the runner." >&2
+            exit 1
+          fi
+          git config user.name "${GIT_AUTHOR_NAME}"
+          git config user.email "${GIT_AUTHOR_EMAIL}"
+
+      - name: Build Lambda bundle
+        run: mise run build
+
+      # `mise run build` writes to infra/aws/modules/core/build — the same
+      # directory `data "archive_file" "lambda_zip"` reads via
+      # `${path.module}/build` (infra/aws/modules/core/lambda.tf:4-7). It was
+      # `infra/build` before the per-cloud split (issue #126); that path is
+      # gone, so this zip was reading a directory nothing populated.
+      - name: Zip Lambda bundle for release asset
+        # 4 levels up from infra/aws/modules/core/build lands in infra/, which
+        # is where the upload step below expects the artifact (infra/blitzlog-lambda.zip).
+        working-directory: infra/aws/modules/core/build
+        run: zip -r ../../../../blitzlog-lambda.zip .
+
+      - name: Tag the release
+        run: |
+          set -euo pipefail
+          # The tag must name the commit the deploy applied — the whole
+          # point of the order. Assert it rather than trusting the
+          # checkout: a missing output would otherwise tag whatever the
+          # default ref happens to be.
+          BUMP_SHA="${{ needs.bump-version.outputs.bump_sha }}"
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ -z "$BUMP_SHA" ] || [ "$HEAD_SHA" != "$BUMP_SHA" ]; then
+            echo "FATAL: checked out $HEAD_SHA but the deploy applied '${BUMP_SHA}'." >&2
+            exit 1
+          fi
+          # An existing tag is benign only when it names THIS commit —
+          # the resume case, where a previous run deployed and died
+          # before the tag went out. A tag pointing anywhere else is
+          # drift (exactly what v0.7.0 was), so fail instead of
+          # adopting it: a release must never inherit someone else's tag.
+          if git ls-remote --exit-code --tags origin "refs/tags/v${NEW_VERSION}" >/dev/null 2>&1; then
+            git fetch --quiet --force origin "refs/tags/v${NEW_VERSION}:refs/tags/v${NEW_VERSION}"
+            TAG_COMMIT=$(git rev-list -n 1 "v${NEW_VERSION}")
+            if [ "$TAG_COMMIT" != "$HEAD_SHA" ]; then
+              echo "FATAL: tag v${NEW_VERSION} already exists and points at $TAG_COMMIT, not $HEAD_SHA." >&2
+              echo "  Something else is holding this version. Delete that tag (and its GitHub" >&2
+              echo "  Release), or re-dispatch once the ref's next version is free." >&2
+              exit 1
+            fi
+            echo "Tag v${NEW_VERSION} already points at $HEAD_SHA; skipping the push (resume)."
+          else
+            git tag -a "v${NEW_VERSION}" -m "Release v${NEW_VERSION}"
+            git push origin "v${NEW_VERSION}"
+          fi
+
+      # The image-build job already pushed the image with :latest; this
+      # publishes the Lambda bundle against the tag pushed above.
+      - name: Upload Lambda zip to release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.build-image.outputs.new_version }}
+          files: infra/blitzlog-lambda.zip

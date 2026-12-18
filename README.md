@@ -434,7 +434,7 @@ the release mode:
 The workflow's job graph is:
 
 ```
-build-image ─┬─ aws-packer ──── release ──── deploy
+build-image ─┬─ aws-packer ──── bump-version ──── deploy ──── tag
              └─ alicloud-packer
 scrummaster-packer        (independent; gated off)
 ```
@@ -445,6 +445,13 @@ different stores (SSM vs OOS), so the release's wall-clock is the slower
 of the two bakes rather than their sum. The image tag is passed between
 the jobs as an output rather than re-derived per job, so the two bakes
 cannot bake different images.
+
+The git tag comes **last**: the deploy applies the bumped source first,
+and only a release that actually deployed gets a tag. `bump-version`
+publishes the commit it pushed and both `deploy` and `tag` check out
+exactly that commit, so the deployed function and the tag cannot name
+different source. A rejected push to `main` fails the run outright —
+there is no release-branch fallback.
 
 The OIDC role `blitzlog-deploy-role` is provisioned by
 [`infra/aws/bootstrap/deploy-role.tf`](infra/aws/bootstrap/deploy-role.tf) and
