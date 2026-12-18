@@ -182,13 +182,19 @@ runtime, it shrinks to ~30 lines:
    (`gh workflow run release.yml --ref main`). The workflow builds +
    pushes the `v{X.Y.Z}` + `:latest` image, bakes the prod AMI from it
    (publishing its id to
-   `/blitzlog/prod/agent-ami-id-docker-ubuntu`), then bumps
-   `lambda/version.py`, commits with `[skip ci]` and creates the
-   `v{X.Y.Z}` tag. Prod agents pick up the new image on next launch.
+   `/blitzlog/prod/agent-ami-id-docker-ubuntu`), bumps
+   `lambda/version.py`, commits with `[skip ci]` and pushes, applies
+   the prod stack, and only then creates the `v{X.Y.Z}` tag and uploads
+   the Lambda zip to the GitHub Release. Prod agents pick up the new
+   image on next launch.
 
-   The tag is created only after the AMI bake succeeded: the version
-   bump is computed from the last `v*` tag, so tagging before a failed
-   bake would change the base of the next dispatch's computation.
+   The bump is published only after the AMI bake succeeded: it is
+   computed from the last `v*` tag, so bumping before a failed bake
+   would change the base of the next dispatch's computation. The tag is
+   published only after the deploy: a tag is a claim that a version
+   shipped. A rejected push to `main` fails the run — there is no
+   release-branch fallback — and a re-dispatch after a failed deploy
+   resumes on the already-bumped source.
 4. No Lambda or Terraform change is required.
 
 ### Rollback

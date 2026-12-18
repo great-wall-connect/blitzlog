@@ -395,11 +395,13 @@ class TestReleaseWorkflow(unittest.TestCase):
 
     def test_detect_step_aligns_tag_and_version_file(self):
         """The Detect step must compare the last v* tag's version to
-        the literal in lambda/version.py and exit 1 on mismatch.
+        the literal in lambda/version.py and exit 1 when the file is
+        BEHIND the tag.
 
-        This is the runtime alignment check that catches drift where
-        someone tags or bumps one without the other, before the Bump
-        step makes any changes.
+        Behind is real drift (someone tagged without bumping). AHEAD is
+        the resume case (issue #215): a previous run pushed the bump and
+        failed before the `tag` job ran, so the source carries a version
+        no tag names yet — that version IS the release.
         """
         m = re.search(
             r"(?ms)- name: Detect mode and bump type.*?run: \|\n(?P<body>(?:          .*\n)+)",
@@ -419,8 +421,20 @@ class TestReleaseWorkflow(unittest.TestCase):
         self.assertRegex(
             body,
             r'\[ "\$FILE_VERSION" != "\$BUMP_BASE" \]',
-            "release.yml's Detect step must compare FILE_VERSION to "
-            "BUMP_BASE and exit 1 on mismatch",
+            "release.yml's Detect step must compare FILE_VERSION to BUMP_BASE",
+        )
+        self.assertRegex(
+            body,
+            r'version_ahead "\$FILE_VERSION" "\$BUMP_BASE"',
+            "release.yml's Detect step must accept lambda/version.py being AHEAD "
+            "of the last v* tag — the resume case (issue #215)",
+        )
+        self.assertIn(
+            'NEW_VERSION="$FILE_VERSION"',
+            body,
+            "when lambda/version.py is ahead of the last tag, the Detect step must "
+            "release THAT version: recomputing would rewrite the file back to a "
+            "version that is already released",
         )
 
     def test_image_tag_pr_test_uses_pr_number_suffix(self):
@@ -582,30 +596,36 @@ class TestReleaseWorkflow(unittest.TestCase):
             )
 
     def test_uploads_lambda_zip_as_release_asset(self):
-        """release.yml MUST upload the Lambda zip to a release asset
-        (release mode only). The ``Upload Lambda zip to release``
-        step must be gated on ``steps.detect.outputs.mode ==
-        'release'`` so the pr-test path doesn't accidentally publish
-        a draft release asset.
+        """release.yml MUST upload the Lambda zip to a release asset.
+
+        Since issue #215 the upload lives in the `tag` job, which is
+        gated on release mode at the JOB level — a pr-test run never
+        publishes a release asset.
         """
+        import yaml
+
         self.assertIn(
             "softprops/action-gh-release",
             self.text,
             "release.yml must use softprops/action-gh-release to upload the Lambda zip",
         )
+        wf = yaml.safe_load(self.text)
+        tag_job = wf["jobs"]["tag"]
+        upload = next(
+            s
+            for s in tag_job["steps"]
+            if s.get("name") == "Upload Lambda zip to release"
+        )
         self.assertIn(
             "blitzlog-lambda.zip",
-            self.text,
+            str(upload.get("with", {})),
             "release.yml must upload the Lambda zip named blitzlog-lambda.zip",
         )
-        # Gate: the upload step must be `if: needs.build-image.outputs.mode
-        # == 'release'` so the pr-test path doesn't accidentally publish
-        # a release.
-        self.assertRegex(
-            self.text,
-            r"-\s+name:\s*Upload Lambda zip to release\s*\n\s+if:\s*needs\.build-image\.outputs\.mode\s*==\s*'release'",
-            "release.yml's 'Upload Lambda zip to release' step must be "
-            "gated on needs.build-image.outputs.mode == 'release'",
+        self.assertEqual(
+            str(tag_job.get("if", "")).strip(),
+            "needs.build-image.outputs.mode == 'release'",
+            "the tag job — which publishes the release asset — must be gated on "
+            "release mode so the pr-test path never publishes a release",
         )
 
     def test_release_mode_bumps_lambda_version(self):
@@ -629,87 +649,71 @@ class TestReleaseWorkflow(unittest.TestCase):
             "release.yml's bump step must edit lambda/version.py",
         )
 
-    def test_release_mode_falls_back_to_release_branch_pr(self):
-        """release.yml's bump step MUST fall back to a release branch
-        + PR when the direct push to BUILD_REF fails.
+    def test_no_release_branch_fallback(self):
+        """The Bump step must NOT degrade into a release branch + PR when
+        the push to BUILD_REF is rejected (issue #215).
 
-        ``main`` is typically protected against direct pushes. When the
-        operator runs the workflow against main, the ``git push``
-        fails and the workflow must create a ``release/vX.Y.Z-<ts>``
-        branch, push the bump commit to it, and open a PR back to
-        BUILD_REF. A future change that drops the fallback path leaves
-        the workflow unable to release from main.
+        The old fallback created ``release/vX.Y.Z-<ts>`` and ran
+        ``gh pr create --label release || true``. There is no ``release``
+        label in this repo, so ``gh pr create`` failed and ``|| true``
+        swallowed it — no PR was ever opened — and the Tag step then
+        tagged that stranded branch. That is how v0.7.0 ended up
+        unreachable from ``main`` while the deploy applied a different
+        ref. A rejected push now fails the run instead.
         """
-        # The bump step's bash script must contain a `git push` and an
-        # `else` branch that creates a release branch and runs
-        # `gh pr create`. Use re.DOTALL so the regex spans newlines.
-        self.assertRegex(
-            self.text,
-            r"if git push origin",
-            "release.yml's bump step must have a git push that's gated on a branch",
-        )
-        # The 'else' branch creates the fallback release branch + PR.
-        # Use DOTALL so the regex can span newlines between `if` and
-        # `else`. The literal `else` keyword is the simplest signal.
-        self.assertRegex(
-            self.text,
-            r"(?ms)if git push origin.*?\belse\b",
-            "release.yml's bump step must have an else branch (the "
-            "release-branch + PR fallback path)",
-        )
-        self.assertIn(
+        self.assertNotIn(
             "gh pr create",
             self.text,
-            "release.yml's fallback path must call `gh pr create`",
+            "release.yml must not open a release PR — a rejected push fails the run",
         )
-        # The release-branch name is constructed by bash as
-        # `release/v${NEW_VERSION}-$(date +%s)` (a shell variable
-        # substitution, not a GH Actions template). The regex below
-        # matches the literal bash-prefix the script uses.
-        self.assertRegex(
+        self.assertNotRegex(
             self.text,
             r"release/v\$\{NEW_VERSION\}",
-            "release.yml's fallback release branch name must include the bumped version (bash var)",
+            "release.yml must not create a throwaway release/vX.Y.Z branch",
+        )
+        self.assertNotIn(
+            "release_ref",
+            self.text,
+            "release.yml must not carry a `release_ref` output — there is no "
+            "fallback branch for the tag step to follow",
         )
 
-    def test_release_mode_uses_release_ref_output(self):
-        """The Bump step's release_ref output must be consumed by the
-        Tag step (and the checkout in the Tag step).
-
-        The fallback path sets ``release_ref`` to the new
-        release/vX.Y.Z-<ts> branch instead of BUILD_REF. The Tag
-        step's ``git checkout "${{ steps.bump.outputs.release_ref }}"``
-        ensures the tag attaches to the right commit.
+    def test_the_tag_job_tags_the_commit_the_deploy_applied(self):
+        """The `tag` job must check out the commit the bump job pushed
+        (``bump_sha``) — never a ref tip that may have moved since.
+        That is what keeps the tag and the deployed function naming the
+        same source (issue #215).
         """
-        self.assertRegex(
-            self.text,
-            r"steps\.bump\.outputs\.release_ref",
-            "release.yml must consume steps.bump.outputs.release_ref "
-            "to handle the fallback branch",
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        tag_checkout = next(
+            s for s in wf["jobs"]["tag"]["steps"] if s.get("name") == "Checkout"
         )
-        # The direct-push path uses GH Actions template syntax
-        # (the runner interpolates `${{ env.BUILD_REF }}` before
-        # bash sees the line). The fallback path uses a plain bash
-        # variable (`$RELEASE_BRANCH`) because that name is
-        # already a shell var at that point.
-        self.assertRegex(
-            self.text,
-            r"echo \"release_ref=\$\{\{ env\.BUILD_REF \}\}\"",
-            "release.yml's direct-push path must echo release_ref=<BUILD_REF> "
-            "(GH Actions template)",
+        self.assertEqual(
+            tag_checkout["with"]["ref"],
+            "${{ needs.bump-version.outputs.bump_sha }}",
+            "the tag job must check out the exact commit the bump job pushed",
         )
-        self.assertRegex(
-            self.text,
-            r"echo \"release_ref=\$RELEASE_BRANCH\"",
-            "release.yml's fallback path must echo release_ref=<RELEASE_BRANCH> (bash var)",
+        deploy_checkout = next(
+            s for s in wf["jobs"]["deploy"]["steps"] if s.get("name") == "Checkout"
+        )
+        self.assertIn(
+            "needs.bump-version.outputs.bump_sha",
+            deploy_checkout["with"]["ref"],
+            "the deploy job must apply the same commit the tag job tags",
         )
 
     def test_release_mode_tags_the_release(self):
-        """release.yml's release-mode path MUST create a git tag."""
+        """release.yml's release-mode path MUST create a git tag — in the
+        `tag` job, which runs after the deploy (issue #215)."""
+        import yaml
+
+        wf = yaml.safe_load(self.text)
         self.assertIn(
             "Tag the release",
-            self.text,
-            "release.yml must have a step that creates the git tag",
+            [s.get("name") for s in wf["jobs"]["tag"]["steps"]],
+            "the tag job must have a step that creates the git tag",
         )
         # The tag step uses a bash var substitution (${NEW_VERSION}),
         # not a GH Actions template — the regex must match the
@@ -719,20 +723,17 @@ class TestReleaseWorkflow(unittest.TestCase):
             r"git tag -a \"v\$\{NEW_VERSION\}\"",
             "release.yml's tag step must create vX.Y.Z from the resolved version (bash var)",
         )
-        # The Tag step's `git checkout` interpolates a GH Actions
-        # expression (`${{ steps.bump.outputs.release_ref }}`) so
-        # the runner resolves the right ref (direct or fallback
-        # branch) before bash sees the command.
-        self.assertRegex(
-            self.text,
-            r"git checkout \"\$\{\{ steps\.bump\.outputs\.release_ref \}\}\"",
-            "release.yml's Tag step must checkout the release_ref output (GH Actions template)",
+        # The bump job must NOT tag: a tag may only exist for a release
+        # that deployed.
+        self.assertNotIn(
+            "Tag the release",
+            [s.get("name") for s in wf["jobs"]["bump-version"]["steps"]],
+            "the bump job must not create the tag — the tag job does, after the deploy",
         )
 
     def test_release_workflow_pull_requests_write_permission(self):
         """release.yml's permissions MUST include ``pull-requests: write``
-        so the fallback path can call ``gh pr create`` from the Bump
-        step.
+        so the pr-test path can post its ``gh pr comment``.
         """
         # The release.yml file content has already been loaded into
         # cls.text via the TestReleaseWorkflow setUpClass. Re-read it
@@ -742,7 +743,7 @@ class TestReleaseWorkflow(unittest.TestCase):
             perms,
             r"(?m)^\s+pull-requests:\s+write\s*$",
             "release.yml must request pull-requests: write (needed for the "
-            "fallback `gh pr create` path in the Bump step)",
+            "pr-test path's `gh pr comment`)",
         )
 
     def test_bump_step_sed_pattern_matches_digits(self):
@@ -1892,8 +1893,8 @@ class TestParallelBakes(unittest.TestCase):
             "the Alicloud bake must depend on the image build and nothing "
             "else — it must NOT wait for the AWS bake",
         )
-        # Neither bake may depend on the other, directly or through the
-        # release job.
+        # Neither bake may depend on the other, directly or through a
+        # downstream job.
         self.assertNotIn(
             "alicloud-packer",
             self._needs("aws-packer"),
@@ -1905,13 +1906,14 @@ class TestParallelBakes(unittest.TestCase):
             "the Alicloud bake must not depend on the AWS bake",
         )
         for bake in ("aws-packer", "alicloud-packer"):
-            self.assertNotIn(
-                "release",
-                self._needs(bake),
-                f"the {bake} job must not depend on the `release` job — "
-                "that job is downstream of the AWS bake, so depending on "
-                "it would re-serialise the two bakes",
-            )
+            for downstream in ("bump-version", "deploy", "tag"):
+                self.assertNotIn(
+                    downstream,
+                    self._needs(bake),
+                    f"the {bake} job must not depend on the `{downstream}` job — "
+                    "those jobs are downstream of the AWS bake, so depending on "
+                    "one would re-serialise the two bakes",
+                )
 
     def test_the_image_build_job_has_no_dependencies(self):
         """The image build is the root of the graph: it must not wait
@@ -1926,25 +1928,25 @@ class TestParallelBakes(unittest.TestCase):
         """The release artifacts (version bump, tag, release asset) must
         NOT be published when a bake failed.
 
-        The bump is computed from the last v* tag, so creating the tag
-        before the AMI bake succeeded would change the base of the next
-        dispatch's computation — a re-dispatch after a failed bake would
-        compute a DIFFERENT version. The `release` job therefore
-        depends on the bake, and a failed bake leaves the run red with
-        no tag.
+        The bump is computed from the last v* tag, so bumping before the
+        AMI bake succeeded would change the base of the next dispatch's
+        computation — a re-dispatch after a failed bake would compute a
+        DIFFERENT version. The `bump-version` job therefore depends on
+        the bake, and a failed bake leaves the run red with no bump, no
+        tag and no asset.
         """
         self.assertIn(
             "aws-packer",
-            self._needs("release"),
-            "the release job must depend on the AWS bake — a failed bake "
+            self._needs("bump-version"),
+            "the bump job must depend on the AWS bake — a failed bake "
             "must not publish a version bump, a tag or a release asset",
         )
         # A failed bake must not stop the OTHER bake from running: the
         # two are siblings, so neither is in the other's `needs`.
         self.assertNotIn(
             "alicloud-packer",
-            self._needs("release"),
-            "the release job must not depend on the Alicloud bake — a "
+            self._needs("bump-version"),
+            "the bump job must not depend on the Alicloud bake — a "
             "failure there must not block the AWS release",
         )
 
@@ -2054,6 +2056,161 @@ class TestParallelBakes(unittest.TestCase):
             [],
             "the scrummaster bake must not depend on the image build — "
             "it bakes a different AMI",
+        )
+
+
+class TestDeployBeforeTag(unittest.TestCase):
+    """Issue #215: the tag is created only AFTER the deploy, a rejected
+    push to `main` fails the run, and a re-dispatch can resume.
+
+    The v0.7.0 drift needed three defects to line up: `main` moved under
+    the run (a race — `main` is NOT protected, the push failed with
+    `! [rejected] main -> main (fetch first)`), the fallback's
+    `gh pr create --label release` failed silently (there is no
+    `release` label in this repo), and the Tag step then tagged the
+    stranded branch while the deploy applied `main`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        cls.text = RELEASE_YML.read_text()
+        cls.wf = yaml.safe_load(cls.text)
+        cls.jobs = cls.wf["jobs"]
+
+    def _needs(self, job_name):
+        needs = self.jobs[job_name].get("needs")
+        if needs is None:
+            return []
+        return [needs] if isinstance(needs, str) else list(needs)
+
+    def _step(self, job, name):
+        return next(s for s in self.jobs[job]["steps"] if s.get("name") == name)
+
+    def test_the_graph_is_bump_then_deploy_then_tag(self):
+        self.assertEqual(
+            self._needs("bump-version"),
+            ["build-image", "aws-packer"],
+            "the bump job waits for the image build and the AWS bake",
+        )
+        self.assertEqual(
+            sorted(self._needs("deploy")),
+            ["aws-packer", "build-image", "bump-version"],
+            "the deploy applies the bumped source",
+        )
+        self.assertEqual(
+            sorted(self._needs("tag")),
+            ["build-image", "bump-version", "deploy"],
+            "the tag job must need the deploy — a tag may only exist for a "
+            "release that actually deployed",
+        )
+        self.assertNotIn(
+            "tag",
+            self._needs("deploy"),
+            "the deploy must not wait for the tag — that would be the old order",
+        )
+
+    def test_the_bump_job_neither_tags_nor_publishes_an_asset(self):
+        names = [s.get("name") for s in self.jobs["bump-version"]["steps"]]
+        for forbidden in ("Tag the release", "Upload Lambda zip to release"):
+            self.assertNotIn(
+                forbidden,
+                names,
+                f"the bump job must not run `{forbidden}` — publishing it before "
+                "the deploy is exactly what the old order did",
+            )
+
+    def test_the_tag_job_is_release_only(self):
+        self.assertEqual(
+            str(self.jobs["tag"].get("if", "")).strip(),
+            "needs.build-image.outputs.mode == 'release'",
+            "pr-test never tags: the source is not modified, so there is "
+            "nothing to tag",
+        )
+
+    def test_a_rejected_push_fails_the_run(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            'if git push origin "${{ env.BUILD_REF }}"; then',
+            bump,
+            "the push must be the gate",
+        )
+        self.assertRegex(
+            bump,
+            r"(?ms)if git push origin.*?\belse\b.*?exit 1",
+            "a rejected push must exit 1 — the whole run goes red, with no "
+            "fallback and no retry",
+        )
+
+    def test_a_rejected_push_removes_the_tag_for_that_version(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            'git push origin --delete "v${NEW_VERSION}"',
+            bump,
+            "a failed release must not leave a tag claiming a version that was "
+            "never deployed",
+        )
+        self.assertIn(
+            "git merge-base --is-ancestor",
+            bump,
+            "a tag naming a commit already on the ref is a COMPLETED release — "
+            "git-cliff returns the last tag's own version when nothing has "
+            "landed since it — so a failed push must not un-publish it",
+        )
+
+    def test_the_bump_step_skips_an_empty_commit(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            "git diff --cached --quiet",
+            bump,
+            "a re-dispatch after a failed deploy finds the source already "
+            "bumped; an unconditional `git commit` would abort the run with "
+            "'nothing to commit'",
+        )
+
+    def test_the_tag_step_refuses_to_adopt_a_foreign_tag(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertIn(
+            "git rev-list -n 1",
+            run,
+            "the tag step must peel the remote tag to its commit before "
+            "deciding whether it is ours",
+        )
+        self.assertIn(
+            "FATAL: tag v${NEW_VERSION} already exists",
+            run,
+            "a tag pointing at a different commit is drift, not a resume — "
+            "adopting it would publish a release under someone else's tag",
+        )
+
+    def test_the_tag_step_pins_the_commit_the_deploy_applied(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertIn(
+            'BUMP_SHA="${{ needs.bump-version.outputs.bump_sha }}"',
+            run,
+            "the tag step must compare HEAD against the commit the deploy applied",
+        )
+        self.assertIn(
+            'if [ -z "$BUMP_SHA" ] || [ "$HEAD_SHA" != "$BUMP_SHA" ]',
+            run,
+            "a missing output would otherwise tag whatever the default ref "
+            "happens to be",
+        )
+
+    def test_the_tag_step_never_checks_out_a_branch(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertNotIn(
+            "git checkout",
+            run,
+            "the tag job checks out the bump job's commit; checking out a ref "
+            "here is how a tag landed on a branch nobody merged",
         )
 
 
