@@ -79,6 +79,43 @@ install_mise() {
     export PATH="$(dirname "$MISE_BIN"):$PATH"
 }
 
+# --- Where the project's toolchain and the package caches live ------
+#
+# NOT under $HOME.
+#
+# $HOME is a tmpfs (see packages/images/agent/container-hardening.env),
+# and Docker sizes an unsized tmpfs at HALF THE INSTANCE'S RAM — 2 GiB
+# on a 4 GiB agent instance. The toolchain is not agent state: the rust
+# toolchain alone is ~1.3 GB, the npm cache ~200 MB, and the cargo
+# registry grows with every build. On the first Alicloud run all three
+# filled the tmpfs and the Telegram bot's npm install died with
+#
+#   TAR_ENTRY_ERROR ENOSPC: no space left on device
+#
+# — the bot never started, the agent idled forever, and nothing in the
+# log said why. The tmpfs is for the agent's STATE (its config, its
+# session, its caches); the toolchain and the package caches are
+# bootstrap artifacts and belong on the container's writable layer
+# (the host's disk), which is where they land now.
+#
+# The agent's HOME therefore stays small, and the toolchain survives
+# neither the container nor the instance — which is the point: it is
+# rebuilt for every run, on the disk, not in RAM.
+TOOLCHAIN_DIR="${BLITZLOG_TOOLCHAIN_DIR:-/blitzlog-toolchain}"
+
+setup_toolchain_paths() {
+    mkdir -p \
+        "$TOOLCHAIN_DIR/mise" \
+        "$TOOLCHAIN_DIR/rustup" \
+        "$TOOLCHAIN_DIR/cargo" \
+        "$TOOLCHAIN_DIR/npm-cache"
+    export MISE_DATA_DIR="$TOOLCHAIN_DIR/mise"
+    export RUSTUP_HOME="$TOOLCHAIN_DIR/rustup"
+    export CARGO_HOME="$TOOLCHAIN_DIR/cargo"
+    export npm_config_cache="$TOOLCHAIN_DIR/npm-cache"
+    log "Toolchain and package caches live on disk under $TOOLCHAIN_DIR (not the HOME tmpfs)"
+}
+
 shutdown() {
     log "Caught signal; graceful shutdown"
     if [ -n "${SHIM_PID:-}" ]; then
@@ -187,7 +224,7 @@ fi
 
 # --- 3. Derive model + provider config; write opencode.jsonc/json ---
 # OPENCODE_MODEL is the slash-form "provider/model_id" string (e.g.
-# "minimax-coding-plan/MiniMax-M3"). opencode parses this format
+# "minimax-coding-plan/MiniMax-M3.1-Flash"). opencode parses this format
 # directly. The provider prefix is extracted locally so we can register
 # the API key for it. Local shell variables are used (no export) to
 # avoid conflicts with opencode serve's environment.
@@ -207,6 +244,11 @@ fi
 # our config is still picked up.
 opencode_model="${OPENCODE_MODEL:-}"
 opencode_api_key="${OPENCODE_API_KEY:-}"
+# Issue #165: the resolved base URL of a BYO / self-hosted endpoint.
+# Empty for a built-in provider. When set, the provider is a CUSTOM
+# one, so opencode needs an explicit `models` map (see
+# write_cloud_config below).
+opencode_base_url="${OPENCODE_BASE_URL:-}"
 opencode_provider=""
 opencode_model_id=""
 opencode_max_steps="${OPENCODE_AGENT_MAX_STEPS:-500}"
@@ -262,6 +304,80 @@ else
 fi
 
 mkdir -p "$HOME/.config/opencode"
+
+# Render the CLOUD provider block into opencode.json.
+#
+# Two shapes:
+#
+#   * No base URL — a built-in provider. opencode resolves the model
+#     id from its own catalogue, so only the API key is written.
+#
+#   * A base URL — a BYO / self-hosted endpoint (issue #165). The
+#     provider is CUSTOM, and opencode has no catalogue of valid
+#     model ids for a custom provider: without an explicit `models`
+#     map it emits "Model not found: <provider>/<id>" even when the
+#     endpoint is reachable and the model exists. The map key is the
+#     model id (everything after the FIRST slash of the model
+#     string), matching opencode's provider/model parsing.
+#
+# The API key written here is the RESOLVED credential for this run
+# (the per-user key when the buyer supplied one, the org key
+# otherwise) — the host fetched it from the resolved secret path.
+write_cloud_config() {
+    if [ -n "$opencode_base_url" ] && [ -n "$opencode_provider" ] && [ -n "$opencode_model_id" ]; then
+        cat > "$HOME/.config/opencode/opencode.jsonc" <<OPENCODE_CFG
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "model": "${opencode_model}",
+  "default_agent": "build",
+  "compaction": {
+    "auto": false
+  },
+  "agent": {
+    "build": {
+      "steps": ${opencode_max_steps}${agent_prompt}
+    }
+  },
+  "provider": {
+    "${opencode_provider}": {
+      "options": {
+        "baseURL": "${opencode_base_url}",
+        "apiKey": "${opencode_api_key}"
+      },
+      "models": {
+        "${opencode_model_id}": {}
+      }
+    }
+  }
+}
+OPENCODE_CFG
+    else
+        cat > "$HOME/.config/opencode/opencode.jsonc" <<OPENCODE_CFG
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "model": "${opencode_model}",
+  "default_agent": "build",
+  "compaction": {
+    "auto": false
+  },
+  "agent": {
+    "build": {
+      "steps": ${opencode_max_steps}${agent_prompt}
+    }
+  },
+  "provider": {
+    "${opencode_provider}": {
+      "options": {
+        "apiKey": "${opencode_api_key}"
+      }
+    }
+  }
+}
+OPENCODE_CFG
+    fi
+    cp "$HOME/.config/opencode/opencode.jsonc" "$HOME/.config/opencode/opencode.json"
+}
+
 if [ -n "${OPENCODE_CONFIG_JSON:-}" ]; then
     # Lambda pre-rendered the config (production path) — use verbatim
     printf '%s' "$OPENCODE_CONFIG_JSON" > "$HOME/.config/opencode/opencode.jsonc"
@@ -336,29 +452,7 @@ OPENCODE_CFG
         fi
         cp "$HOME/.config/opencode/opencode.jsonc" "$HOME/.config/opencode/opencode.json"
     elif [ -n "$opencode_provider" ] && [ -n "$opencode_api_key" ]; then
-        cat > "$HOME/.config/opencode/opencode.jsonc" <<OPENCODE_CFG
-{
-  "\$schema": "https://opencode.ai/config.json",
-  "model": "${opencode_model}",
-  "default_agent": "build",
-  "compaction": {
-    "auto": false
-  },
-  "agent": {
-    "build": {
-      "steps": ${opencode_max_steps}${agent_prompt}
-    }
-  },
-  "provider": {
-    "${opencode_provider}": {
-      "options": {
-        "apiKey": "${opencode_api_key}"
-      }
-    }
-  }
-}
-OPENCODE_CFG
-        cp "$HOME/.config/opencode/opencode.jsonc" "$HOME/.config/opencode/opencode.json"
+        write_cloud_config
     elif [ -n "$opencode_model" ]; then
         cat > "$HOME/.config/opencode/opencode.jsonc" <<OPENCODE_CFG
 {
@@ -531,26 +625,10 @@ for u in data:
         cloud)
             if [ "$has_cloud_key" = "true" ]; then
                 log "User chose cloud fallback; switching inference to cloud"
-                # Re-emit the cloud opencode.json and restart opencode serve
-                cat > "$HOME/.config/opencode/opencode.jsonc" <<OPENCODE_CFG
-{
-  "\$schema": "https://opencode.ai/config.json",
-  "model": "${opencode_model}",
-  "default_agent": "build",
-  "compaction": { "auto": false },
-  "agent": {
-    "build": {
-      "steps": ${opencode_max_steps}${agent_prompt}
-    }
-  },
-  "provider": {
-    "${opencode_provider}": {
-      "options": { "apiKey": "${OPENCODE_API_KEY}" }
-    }
-  }
-}
-OPENCODE_CFG
-                cp "$HOME/.config/opencode/opencode.jsonc" "$HOME/.config/opencode/opencode.json"
+                # Re-emit the cloud opencode.json (with the RESOLVED
+                # credential, plus the baseURL + models map when the
+                # run uses a BYO endpoint) and restart opencode serve.
+                write_cloud_config
                 # Restart opencode serve (assisted mode only)
                 if [ -n "${SERVE_PID:-}" ] && kill -0 "$SERVE_PID" 2>/dev/null; then
                     kill "$SERVE_PID" 2>/dev/null || true
@@ -626,6 +704,10 @@ if [ "$MODE" = "assisted" ]; then
     done
     log "whisper-stt-shim ready (after ${i}s)"
 fi
+
+# The project's toolchain and the package caches go on the disk, not
+# on the RAM-backed HOME tmpfs — see setup_toolchain_paths.
+setup_toolchain_paths
 
 if [ "$MODE" = "autonomous" ]; then
     # --- Autonomous: clone, install toolchain, run agent ---
@@ -941,8 +1023,45 @@ Connect to this bot to start working on the task." \
     # entrypoint shell's controlling terminal). The bot inherits the
     # parent shell's env (TELEGRAM_BOT_TOKEN, STT_*, etc. from
     # --env-file) and reads everything else from $bot_env_dir/.env.
-    setsid npx -y @grinev/opencode-telegram-bot@latest start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    #
+    # The IMAGE's binary, not `npx @latest`: the Dockerfile installs
+    # the bot globally at a pinned version (OPENCODE_TELEGRAM_BOT_VERSION),
+    # so running the image's binary is what that pin is FOR — and it
+    # costs no download. The old `npx -y @grinev/opencode-telegram-bot@latest`
+    # re-downloaded the package into the npx cache on every start:
+    # slow, and a RAM hog (the npx cache lives under $HOME, i.e. the
+    # HOME tmpfs). The npx path stays as the fallback for an image
+    # whose global install is missing.
+    if command -v opencode-telegram >/dev/null 2>&1; then
+        log "Starting telegram bot (image binary: $(command -v opencode-telegram))"
+        setsid opencode-telegram start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    else
+        log "Starting telegram bot via npx (no image binary on PATH)"
+        setsid npx -y @grinev/opencode-telegram-bot@latest start >>/var/log/blitzlog/telegram-bot.log 2>&1 &
+    fi
     BOT_PID=$!
+
+    # A dead bot is an idle agent: the run waits for a Telegram message
+    # that nobody can send. The first Alicloud run failed exactly that
+    # way — the bot's install died with ENOSPC, the entrypoint moved on,
+    # and the log said "All services running". So watch the bot for a
+    # moment and say so loudly if it is gone.
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if ! kill -0 "$BOT_PID" 2>/dev/null; then
+            log "ERROR: the telegram bot exited immediately — the agent is idle and unreachable."
+            log "ERROR: last lines of /var/log/blitzlog/telegram-bot.log:"
+            tail -20 /var/log/blitzlog/telegram-bot.log 2>/dev/null | while IFS= read -r line; do
+                log "  $line"
+            done
+            break
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    if [ "$i" -ge 15 ]; then
+        log "Telegram bot alive after ${i}s"
+    fi
 
     log "All services running; idle until SIGTERM"
     wait "$SHIM_PID" "$SERVE_PID" "$BOT_PID"

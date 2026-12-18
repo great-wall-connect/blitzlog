@@ -395,11 +395,13 @@ class TestReleaseWorkflow(unittest.TestCase):
 
     def test_detect_step_aligns_tag_and_version_file(self):
         """The Detect step must compare the last v* tag's version to
-        the literal in lambda/version.py and exit 1 on mismatch.
+        the literal in lambda/version.py and exit 1 when the file is
+        BEHIND the tag.
 
-        This is the runtime alignment check that catches drift where
-        someone tags or bumps one without the other, before the Bump
-        step makes any changes.
+        Behind is real drift (someone tagged without bumping). AHEAD is
+        the resume case (issue #215): a previous run pushed the bump and
+        failed before the `tag` job ran, so the source carries a version
+        no tag names yet — that version IS the release.
         """
         m = re.search(
             r"(?ms)- name: Detect mode and bump type.*?run: \|\n(?P<body>(?:          .*\n)+)",
@@ -419,44 +421,113 @@ class TestReleaseWorkflow(unittest.TestCase):
         self.assertRegex(
             body,
             r'\[ "\$FILE_VERSION" != "\$BUMP_BASE" \]',
-            "release.yml's Detect step must compare FILE_VERSION to "
-            "BUMP_BASE and exit 1 on mismatch",
+            "release.yml's Detect step must compare FILE_VERSION to BUMP_BASE",
+        )
+        self.assertRegex(
+            body,
+            r'version_ahead "\$FILE_VERSION" "\$BUMP_BASE"',
+            "release.yml's Detect step must accept lambda/version.py being AHEAD "
+            "of the last v* tag — the resume case (issue #215)",
+        )
+        self.assertIn(
+            'NEW_VERSION="$FILE_VERSION"',
+            body,
+            "when lambda/version.py is ahead of the last tag, the Detect step must "
+            "release THAT version: recomputing would rewrite the file back to a "
+            "version that is already released",
         )
 
     def test_image_tag_pr_test_uses_pr_number_suffix(self):
-        """In pr-test mode, the Build step's IMAGE_TAG env must be
+        """In pr-test mode, the agent image tag MUST be
         `v{new_version}-pr{pr_number}` so concurrent PRs each have a
         unique tag (no conflict when multiple PRs build the same bumped
         version).
+
+        Since issue #202 the formula lives in exactly ONE place — the
+        `build-image` job's "Resolve the agent image tag" step — and
+        the two bake jobs consume its output. A second copy of the
+        formula is how the bakes would end up baking different images.
         """
-        # The file uses a GH Actions `format()` expression:
-        #   SUFFIX_TO_USE: ${{ steps.detect.outputs.mode == 'pr-test'
-        #                       && format('-pr{0}', steps.detect.outputs.pr_number)
-        #                       || '' }}
-        # The regex below matches the `format('-pr{0}', pr_number)` part.
-        self.assertRegex(
-            self.text,
-            r"format\('-pr\{0\}',\s*steps\.detect\.outputs\.pr_number\)",
-            "release.yml's Build step SUFFIX_TO_USE must use `format('-pr{0}', "
-            "steps.detect.outputs.pr_number)` in pr-test mode (avoids "
-            "concurrent-PR tag conflicts)",
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        resolve = next(
+            st
+            for st in wf["jobs"]["build-image"]["steps"]
+            if st.get("name") == "Resolve the agent image tag"
+        )
+        run = resolve.get("run", "")
+        self.assertIn(
+            'AGENT_IMAGE_TAG="v${NEW_VERSION}-pr${PR_NUMBER}"',
+            run,
+            "the tag-resolution step must use `v{new_version}-pr{pr_number}` "
+            "in pr-test mode (avoids concurrent-PR tag conflicts)",
+        )
+        self.assertIn(
+            "steps.detect.outputs.pr_number",
+            str(resolve.get("env", {})),
+            "the tag-resolution step must take the PR number from the Detect step",
         )
 
     def test_image_tag_release_omits_pr_suffix(self):
-        """In release mode, the Build step pushes v{new_version} + :latest
-        with no PR-number suffix. The canonical release tag is just
-        v{version}.
+        """In release mode, the agent image is pushed as v{new_version}
+        + :latest with no PR-number suffix. The canonical release tag
+        is just v{version}.
         """
-        # Verify the build step's SUFFIX_TO_USE has the pr-test path
-        # behind the mode check; if the test above is the only match,
-        # the else branch (empty suffix) is implicit. Make the
-        # ternary explicit here.
-        self.assertRegex(
-            self.text,
-            r"SUFFIX_TO_USE.*==\s*'pr-test'",
-            "release.yml's Build step SUFFIX_TO_USE must be mode-gated "
-            "(suffix applies only to pr-test)",
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        resolve = next(
+            st
+            for st in wf["jobs"]["build-image"]["steps"]
+            if st.get("name") == "Resolve the agent image tag"
         )
+        run = resolve.get("run", "")
+        self.assertIn(
+            'AGENT_IMAGE_TAG="v${NEW_VERSION}"',
+            run,
+            "the tag-resolution step must use `v{new_version}` in release "
+            "mode (no PR-number suffix)",
+        )
+        # The two shapes must be gated on the environment, so the pr-test
+        # suffix can never leak into a release tag.
+        self.assertRegex(
+            run,
+            r"case\s+\"\$BLITZLOG_ENV\" in",
+            "the tag-resolution step must pick the tag shape from "
+            "BLITZLOG_ENV (dev -> pr suffix, prod -> no suffix)",
+        )
+
+    def test_the_tag_formula_exists_in_exactly_one_place(self):
+        """The agent image tag MUST be computed once and passed on as a
+        job output.
+
+        Issue #202: the two bake jobs consume the same input (the agent
+        image tag) and write to different stores. If each of them
+        re-derived the tag, a change to the formula on one side would
+        silently bake a different image than the other — with no error
+        anywhere.
+        """
+        text = self.text
+        self.assertEqual(
+            text.count('AGENT_IMAGE_TAG="v${NEW_VERSION}"'),
+            1,
+            "the agent image tag formula must exist in exactly ONE place "
+            "(the build-image job's tag-resolution step)",
+        )
+        self.assertEqual(
+            text.count('AGENT_IMAGE_TAG="v${NEW_VERSION}-pr${PR_NUMBER}"'),
+            1,
+            "the pr-test tag formula must exist in exactly ONE place",
+        )
+        # Both bakes must consume the job output, not the formula.
+        for job in ("aws-packer", "alicloud-packer"):
+            self.assertIn(
+                "needs.build-image.outputs.agent_image_tag",
+                text,
+                f"the {job} job must take the agent image tag from the "
+                "build-image job's output",
+            )
 
     def test_image_tag_uses_resolved_version(self):
         """release.yml's image tag MUST use the resolved version
@@ -525,30 +596,36 @@ class TestReleaseWorkflow(unittest.TestCase):
             )
 
     def test_uploads_lambda_zip_as_release_asset(self):
-        """release.yml MUST upload the Lambda zip to a release asset
-        (release mode only). The ``Upload Lambda zip to release``
-        step must be gated on ``steps.detect.outputs.mode ==
-        'release'`` so the pr-test path doesn't accidentally publish
-        a draft release asset.
+        """release.yml MUST upload the Lambda zip to a release asset.
+
+        Since issue #215 the upload lives in the `tag` job, which is
+        gated on release mode at the JOB level — a pr-test run never
+        publishes a release asset.
         """
+        import yaml
+
         self.assertIn(
             "softprops/action-gh-release",
             self.text,
             "release.yml must use softprops/action-gh-release to upload the Lambda zip",
         )
+        wf = yaml.safe_load(self.text)
+        tag_job = wf["jobs"]["tag"]
+        upload = next(
+            s
+            for s in tag_job["steps"]
+            if s.get("name") == "Upload Lambda zip to release"
+        )
         self.assertIn(
             "blitzlog-lambda.zip",
-            self.text,
+            str(upload.get("with", {})),
             "release.yml must upload the Lambda zip named blitzlog-lambda.zip",
         )
-        # Gate: the upload step must be `if: steps.detect.outputs.mode ==
-        # 'release'` so the pr-test path doesn't accidentally publish
-        # a release.
-        self.assertRegex(
-            self.text,
-            r"-\s+name:\s*Upload Lambda zip to release\s*\n\s+if:\s*steps\.detect\.outputs\.mode\s*==\s*'release'",
-            "release.yml's 'Upload Lambda zip to release' step must be "
-            "gated on steps.detect.outputs.mode == 'release'",
+        self.assertEqual(
+            str(tag_job.get("if", "")).strip(),
+            "needs.build-image.outputs.mode == 'release'",
+            "the tag job — which publishes the release asset — must be gated on "
+            "release mode so the pr-test path never publishes a release",
         )
 
     def test_release_mode_bumps_lambda_version(self):
@@ -572,87 +649,71 @@ class TestReleaseWorkflow(unittest.TestCase):
             "release.yml's bump step must edit lambda/version.py",
         )
 
-    def test_release_mode_falls_back_to_release_branch_pr(self):
-        """release.yml's bump step MUST fall back to a release branch
-        + PR when the direct push to BUILD_REF fails.
+    def test_no_release_branch_fallback(self):
+        """The Bump step must NOT degrade into a release branch + PR when
+        the push to BUILD_REF is rejected (issue #215).
 
-        ``main`` is typically protected against direct pushes. When the
-        operator runs the workflow against main, the ``git push``
-        fails and the workflow must create a ``release/vX.Y.Z-<ts>``
-        branch, push the bump commit to it, and open a PR back to
-        BUILD_REF. A future change that drops the fallback path leaves
-        the workflow unable to release from main.
+        The old fallback created ``release/vX.Y.Z-<ts>`` and ran
+        ``gh pr create --label release || true``. There is no ``release``
+        label in this repo, so ``gh pr create`` failed and ``|| true``
+        swallowed it — no PR was ever opened — and the Tag step then
+        tagged that stranded branch. That is how v0.7.0 ended up
+        unreachable from ``main`` while the deploy applied a different
+        ref. A rejected push now fails the run instead.
         """
-        # The bump step's bash script must contain a `git push` and an
-        # `else` branch that creates a release branch and runs
-        # `gh pr create`. Use re.DOTALL so the regex spans newlines.
-        self.assertRegex(
-            self.text,
-            r"if git push origin",
-            "release.yml's bump step must have a git push that's gated on a branch",
-        )
-        # The 'else' branch creates the fallback release branch + PR.
-        # Use DOTALL so the regex can span newlines between `if` and
-        # `else`. The literal `else` keyword is the simplest signal.
-        self.assertRegex(
-            self.text,
-            r"(?ms)if git push origin.*?\belse\b",
-            "release.yml's bump step must have an else branch (the "
-            "release-branch + PR fallback path)",
-        )
-        self.assertIn(
+        self.assertNotIn(
             "gh pr create",
             self.text,
-            "release.yml's fallback path must call `gh pr create`",
+            "release.yml must not open a release PR — a rejected push fails the run",
         )
-        # The release-branch name is constructed by bash as
-        # `release/v${NEW_VERSION}-$(date +%s)` (a shell variable
-        # substitution, not a GH Actions template). The regex below
-        # matches the literal bash-prefix the script uses.
-        self.assertRegex(
+        self.assertNotRegex(
             self.text,
             r"release/v\$\{NEW_VERSION\}",
-            "release.yml's fallback release branch name must include the bumped version (bash var)",
+            "release.yml must not create a throwaway release/vX.Y.Z branch",
+        )
+        self.assertNotIn(
+            "release_ref",
+            self.text,
+            "release.yml must not carry a `release_ref` output — there is no "
+            "fallback branch for the tag step to follow",
         )
 
-    def test_release_mode_uses_release_ref_output(self):
-        """The Bump step's release_ref output must be consumed by the
-        Tag step (and the checkout in the Tag step).
-
-        The fallback path sets ``release_ref`` to the new
-        release/vX.Y.Z-<ts> branch instead of BUILD_REF. The Tag
-        step's ``git checkout "${{ steps.bump.outputs.release_ref }}"``
-        ensures the tag attaches to the right commit.
+    def test_the_tag_job_tags_the_commit_the_deploy_applied(self):
+        """The `tag` job must check out the commit the bump job pushed
+        (``bump_sha``) — never a ref tip that may have moved since.
+        That is what keeps the tag and the deployed function naming the
+        same source (issue #215).
         """
-        self.assertRegex(
-            self.text,
-            r"steps\.bump\.outputs\.release_ref",
-            "release.yml must consume steps.bump.outputs.release_ref "
-            "to handle the fallback branch",
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        tag_checkout = next(
+            s for s in wf["jobs"]["tag"]["steps"] if s.get("name") == "Checkout"
         )
-        # The direct-push path uses GH Actions template syntax
-        # (the runner interpolates `${{ env.BUILD_REF }}` before
-        # bash sees the line). The fallback path uses a plain bash
-        # variable (`$RELEASE_BRANCH`) because that name is
-        # already a shell var at that point.
-        self.assertRegex(
-            self.text,
-            r"echo \"release_ref=\$\{\{ env\.BUILD_REF \}\}\"",
-            "release.yml's direct-push path must echo release_ref=<BUILD_REF> "
-            "(GH Actions template)",
+        self.assertEqual(
+            tag_checkout["with"]["ref"],
+            "${{ needs.bump-version.outputs.bump_sha }}",
+            "the tag job must check out the exact commit the bump job pushed",
         )
-        self.assertRegex(
-            self.text,
-            r"echo \"release_ref=\$RELEASE_BRANCH\"",
-            "release.yml's fallback path must echo release_ref=<RELEASE_BRANCH> (bash var)",
+        deploy_checkout = next(
+            s for s in wf["jobs"]["deploy"]["steps"] if s.get("name") == "Checkout"
+        )
+        self.assertIn(
+            "needs.bump-version.outputs.bump_sha",
+            deploy_checkout["with"]["ref"],
+            "the deploy job must apply the same commit the tag job tags",
         )
 
     def test_release_mode_tags_the_release(self):
-        """release.yml's release-mode path MUST create a git tag."""
+        """release.yml's release-mode path MUST create a git tag — in the
+        `tag` job, which runs after the deploy (issue #215)."""
+        import yaml
+
+        wf = yaml.safe_load(self.text)
         self.assertIn(
             "Tag the release",
-            self.text,
-            "release.yml must have a step that creates the git tag",
+            [s.get("name") for s in wf["jobs"]["tag"]["steps"]],
+            "the tag job must have a step that creates the git tag",
         )
         # The tag step uses a bash var substitution (${NEW_VERSION}),
         # not a GH Actions template — the regex must match the
@@ -662,20 +723,17 @@ class TestReleaseWorkflow(unittest.TestCase):
             r"git tag -a \"v\$\{NEW_VERSION\}\"",
             "release.yml's tag step must create vX.Y.Z from the resolved version (bash var)",
         )
-        # The Tag step's `git checkout` interpolates a GH Actions
-        # expression (`${{ steps.bump.outputs.release_ref }}`) so
-        # the runner resolves the right ref (direct or fallback
-        # branch) before bash sees the command.
-        self.assertRegex(
-            self.text,
-            r"git checkout \"\$\{\{ steps\.bump\.outputs\.release_ref \}\}\"",
-            "release.yml's Tag step must checkout the release_ref output (GH Actions template)",
+        # The bump job must NOT tag: a tag may only exist for a release
+        # that deployed.
+        self.assertNotIn(
+            "Tag the release",
+            [s.get("name") for s in wf["jobs"]["bump-version"]["steps"]],
+            "the bump job must not create the tag — the tag job does, after the deploy",
         )
 
     def test_release_workflow_pull_requests_write_permission(self):
         """release.yml's permissions MUST include ``pull-requests: write``
-        so the fallback path can call ``gh pr create`` from the Bump
-        step.
+        so the pr-test path can post its ``gh pr comment``.
         """
         # The release.yml file content has already been loaded into
         # cls.text via the TestReleaseWorkflow setUpClass. Re-read it
@@ -685,7 +743,7 @@ class TestReleaseWorkflow(unittest.TestCase):
             perms,
             r"(?m)^\s+pull-requests:\s+write\s*$",
             "release.yml must request pull-requests: write (needed for the "
-            "fallback `gh pr create` path in the Bump step)",
+            "pr-test path's `gh pr comment`)",
         )
 
     def test_bump_step_sed_pattern_matches_digits(self):
@@ -807,11 +865,11 @@ class TestReleaseWorkflow(unittest.TestCase):
     def test_bump_step_fails_loud_when_ssm_param_missing(self):
         """When /blitzlog/users/<OWNER_LOGIN>/git-author/{name,email}
         isn't set in SSM (operator hasn't run `terraform apply`
-        in infra/user-pool, or the user-pool stack is stale),
+        in infra/aws/user-pool, or the user-pool stack is stale),
         the Bump step must abort with a clear setup error
         rather than land the commit under a fictional identity
         (the runner hostname). The `FATAL:` line and the
-        `cd infra/user-pool && terraform apply` hint are the
+        `cd infra/aws/user-pool && terraform apply` hint are the
         contract.
         """
         m = re.search(
@@ -827,7 +885,7 @@ class TestReleaseWorkflow(unittest.TestCase):
             "terraform apply",
             body,
             "Bump step's FATAL hint must point the operator at `terraform apply` "
-            "in infra/user-pool (the single source of truth for the identity)",
+            "in infra/aws/user-pool (the single source of truth for the identity)",
         )
 
     def test_release_workflow_does_not_use_gha_git_author_vars(self):
@@ -837,7 +895,7 @@ class TestReleaseWorkflow(unittest.TestCase):
         `vars.GIT_AUTHOR_NAME` / `vars.GIT_AUTHOR_EMAIL`. The
         release.yml contract has no `vars.GIT_AUTHOR_*` references
         anywhere — keeping the operator setup in terraform
-        (infra/user-pool/terraform.tfvars) rather than scattered
+        (infra/aws/user-pool/terraform.tfvars) rather than scattered
         between terraform and `gh variable set` calls.
         """
         self.assertNotIn(
@@ -907,7 +965,7 @@ class TestReleaseWorkflow(unittest.TestCase):
             "Bump step's fallback must log a WARN (not FATAL) when "
             "OWNER_LOGIN is unset so the canonical release pipeline "
             "keeps working without operator setup. The migration "
-            "path (set OWNER_LOGIN + run infra/user-pool apply) is "
+            "path (set OWNER_LOGIN + run infra/aws/user-pool apply) is "
             "documented in the WARN line.",
         )
 
@@ -937,7 +995,7 @@ class TestReleaseWorkflow(unittest.TestCase):
             "terraform apply",
             body,
             "Bump step's SSM-missing FATAL hint must still point the "
-            "operator at `terraform apply` in infra/user-pool.",
+            "operator at `terraform apply` in infra/aws/user-pool.",
         )
 
     def test_ref_gate_mode_release_on_main(self):
@@ -1202,7 +1260,7 @@ class TestReleaseWorkflow(unittest.TestCase):
         commit landed on `fix/issue-128-release-bump-fallback`
         and was never reachable from main).
 
-        The step-level `if: steps.detect.outputs.mode == 'release'`
+        The step-level `if: needs.build-image.outputs.mode == 'release'`
         guard is the contract. With the ref-gate in place, the
         only way to reach `MODE=release` is via `main` or
         `release/*`, so the push is only ever to a known-safe ref.
@@ -1216,15 +1274,15 @@ class TestReleaseWorkflow(unittest.TestCase):
             "release.yml must have a 'Bump version in source' step",
         )
         bump_step = m.group(0)
-        # The step must have `if: steps.detect.outputs.mode == 'release'`
+        # The step must have `if: needs.build-image.outputs.mode == 'release'`
         # (the Bump step only runs in release mode, never in pr-test).
         self.assertRegex(
             bump_step,
-            r"if:\s*steps\.detect\.outputs\.mode == 'release'",
-            "Bump step must be gated on `if: steps.detect.outputs.mode == 'release'` "
-            "so it never runs in pr-test mode (which would push a "
-            "version bump commit to a feature branch — the release "
-            "#32 regression).",
+            r"if:\s*needs\.build-image\.outputs\.mode == 'release'",
+            "Bump step must be gated on `if: needs.build-image.outputs.mode "
+            "== 'release'` so it never runs in pr-test mode (which would "
+            "push a version bump commit to a feature branch — the "
+            "release #32 regression).",
         )
         # The step name must signal the gating (the "(release only)"
         # suffix is a smell-test for future readers).
@@ -1328,8 +1386,9 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
     - the `Render TF_VAR_* env from SSM` step is gated on
       `BLITZLOG_PROVIDER == 'aws'` so it doesn't run on the
       Alicloud path.
-    - the `terraform plan` step uses `${BLITZLOG_PROVIDER}.tfvars`
-      so the per-provider tfvars file is passed.
+    - the `terraform plan` step runs bare — the values arrive as
+      TF_VAR_* from the render steps, and an operator's local
+      `terraform.tfvars` is auto-loaded by Terraform.
     """
 
     @classmethod
@@ -1337,8 +1396,13 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         cls.text = RELEASE_YML.read_text()
 
     def test_validate_provider_step_present(self):
-        """The deploy job must include a Validate provider step
-        that fails fast on alicloud.
+        """The deploy job must include a Validate provider step.
+
+        Issue #125: the Alicloud deploy is now IMPLEMENTED, so the
+        step no longer refuses it outright — it refuses it unless the
+        operator has explicitly opted in via the ENABLE_ALICLOUD_DEPLOY
+        repo variable. The refusal is still a hard stop with an
+        actionable message.
         """
         self.assertRegex(
             self.text,
@@ -1348,20 +1412,50 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "release.yml must include a 'Validate provider' step that reads "
             "env.BLITZLOG_PROVIDER",
         )
-        # The case statement for alicloud must fail with a clear error.
-        # The wording was reworded when Alicloud deploy was gated off on
-        # purpose (rather than merely not-yet-supported): the message now
-        # tells the operator HOW to get back to a supported state.
         self.assertIn(
-            "FATAL: Alicloud deploy is disabled by design.",
+            "FATAL: the Alicloud deploy is gated off.",
             self.text,
-            "release.yml must fail fast when BLITZLOG_PROVIDER=alicloud",
+            "release.yml must fail fast when BLITZLOG_PROVIDER=alicloud and "
+            "the deploy is not enabled",
         )
         self.assertIn(
             "unset vars.BLITZLOG_PROVIDER",
             self.text,
             "the alicloud guard must tell the operator how to return to a "
             "supported state, not just that it failed",
+        )
+
+    def test_alicloud_deploy_is_opt_in(self):
+        """Issue #125: the Alicloud deploy must be gated on the
+        ENABLE_ALICLOUD_DEPLOY repo variable.
+
+        The Alicloud path reaches a REAL account. A stray
+        vars.BLITZLOG_PROVIDER=alicloud must not apply to it by
+        accident — so the gate is an exact `== 'true'` comparison on
+        an unset-by-default repo variable.
+        """
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        deploy = wf["jobs"]["deploy"]
+        step = next(s for s in deploy["steps"] if s.get("name") == "Validate provider")
+        env = step.get("env", {})
+        self.assertEqual(
+            env.get("ENABLE_ALICLOUD_DEPLOY"),
+            "${{ vars.ENABLE_ALICLOUD_DEPLOY }}",
+            "the Validate provider step must read the ENABLE_ALICLOUD_DEPLOY "
+            "repo variable",
+        )
+        self.assertIn(
+            'if [ "${ENABLE_ALICLOUD_DEPLOY:-}" != "true" ]; then',
+            step.get("run", ""),
+            "the gate must be an exact == 'true' comparison so an unset "
+            "variable defaults to disabled",
+        )
+        self.assertIn(
+            "gh variable set ENABLE_ALICLOUD_DEPLOY --body true",
+            step.get("run", ""),
+            "the refusal must tell the operator how to enable it",
         )
 
     def test_detect_step_does_not_reference_gate_shell_vars(self):
@@ -1386,9 +1480,11 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         import yaml
 
         wf = yaml.safe_load(self.text)
+        # Since issue #202 the Detect step lives in the `build-image`
+        # job — the job that runs the ref-gate and publishes the mode.
         detect = next(
             st
-            for st in wf["jobs"]["release"]["steps"]
+            for st in wf["jobs"]["build-image"]["steps"]
             if st.get("name") == "Detect mode and bump type"
         )
         body = detect["run"]
@@ -1442,15 +1538,15 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "BLITZLOG_PROVIDER == 'aws' so the step doesn't run for Alicloud",
         )
 
-    def test_terraform_plan_uses_per_provider_tfvars(self):
-        """The `terraform plan` step must pass
-        `-var-file=${BLITZLOG_PROVIDER}.tfvars` so the per-provider
-        tfvars file is used.
+    def test_terraform_plan_runs_without_a_var_file(self):
+        """The `terraform plan` step must NOT pass a `-var-file`.
+
+        Issue #126 made it unconditional and FATAL'd when the file was
+        absent — which is ALWAYS the case in CI (`*.tfvars` is
+        gitignored). The values arrive as TF_VAR_* from the render
+        steps instead, and an operator's local `terraform.tfvars` is
+        auto-loaded by Terraform from the stack directory.
         """
-        # The plan step body contains the `TFVARS_FILE=...` line
-        # and the `-var-file=...` reference. We just check both
-        # are present; a finer-grained regex was brittle against
-        # the YAML whitespace/indentation.
         plan_block_match = re.search(
             r"(?ms)- name: terraform plan\b.*?(?=\n\s*-\s|\Z)", self.text
         )
@@ -1459,21 +1555,28 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "release.yml must have a 'terraform plan' step",
         )
         plan_block = plan_block_match.group(0)
-        self.assertIn(
-            "TFVARS_FILE=",
+        self.assertNotIn(
+            "-var-file=",
             plan_block,
-            "terraform plan step must derive TFVARS_FILE from BLITZLOG_PROVIDER",
+            "terraform plan step must not pass a -var-file — in CI the "
+            "file is always missing (it is gitignored) and the values "
+            "come from the render steps",
         )
         self.assertIn(
-            "${BLITZLOG_PROVIDER}.tfvars",
+            "terraform plan -no-color -input=false -out=tfplan",
             plan_block,
-            "terraform plan step must use ${BLITZLOG_PROVIDER}.tfvars "
-            "as the -var-file argument",
+            "terraform plan step must run bare",
         )
 
     def test_terraform_init_switches_backend_by_provider(self):
         """The `terraform init` step must switch between S3 (AWS)
         and OSS (Alicloud) backends based on BLITZLOG_PROVIDER.
+
+        Issue #125: the Alicloud branch's region is now a VARIABLE
+        (`${ALICLOUD_REGION}`), not a literal — the default is
+        cn-hongkong, the region the real state bucket lives in, but
+        an operator with a bucket elsewhere needs to be able to
+        override it.
         """
         self.assertIn(
             "TF_BACKEND_BUCKET_OSS",
@@ -1490,9 +1593,624 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "release.yml terraform init must use region=ap-east-1 for the AWS S3 backend",
         )
         self.assertIn(
-            "region=cn-hangzhou",
+            '-backend-config="region=${ALICLOUD_REGION}"',
             self.text,
-            "release.yml terraform init must use region=cn-hangzhou for the Alicloud OSS backend",
+            "release.yml terraform init must pass the Alicloud region as a "
+            "variable — the OSS backend's region MUST match the bucket's",
+        )
+
+    def test_alicloud_backend_defaults_match_the_real_bucket(self):
+        """Issue #125: the previous Alicloud defaults named a bucket
+        that does not exist (`gwc-infra-tfstate`, no hyphen) in a
+        region that is not the bucket's (`cn-hangzhou`).
+
+        An OSS bucket name is globally unique but its REGION is not,
+        so a region mismatch fails with "Authorization header is
+        invalid" rather than a clear "no such bucket" — which is
+        exactly the confusion this pins down.
+        """
+        import yaml
+
+        wf = yaml.safe_load(self.text)
+        deploy = wf["jobs"]["deploy"]
+        init_step = next(
+            s for s in deploy["steps"] if s.get("name") == "terraform init"
+        )
+        env = init_step.get("env", {})
+
+        self.assertEqual(
+            env.get("TF_BACKEND_BUCKET_OSS"),
+            "${{ vars.TF_BACKEND_BUCKET_OSS || 'gwc-infra-tf-state' }}",
+            "the Alicloud state bucket default must be the REAL bucket "
+            "name (hyphenated), matching infra/alicloud/bootstrap/"
+            "bootstrap-backend.hcl",
+        )
+        self.assertEqual(
+            env.get("ALICLOUD_REGION"),
+            "${{ vars.ALICLOUD_REGION || 'cn-hongkong' }}",
+            "the Alicloud region default must be cn-hongkong — the region "
+            "the state bucket actually lives in",
+        )
+
+    def test_no_alicloud_stack_still_says_cn_hangzhou(self):
+        """The region default must be consistent across the whole
+        Alicloud tree — a stack in cn-hangzhou writing to a
+        cn-hongkong bucket fails the same way the backend did."""
+        for path in (
+            REPO_ROOT / "infra" / "alicloud" / "bootstrap" / "variables.tf",
+            REPO_ROOT / "infra" / "alicloud" / "dev" / "variables.tf",
+            REPO_ROOT / "infra" / "alicloud" / "prod" / "variables.tf",
+        ):
+            text = path.read_text()
+            self.assertIn(
+                'default     = "cn-hongkong"',
+                text,
+                f"{path} must default alicloud_region to cn-hongkong",
+            )
+            self.assertNotIn(
+                "cn-hangzhou",
+                text,
+                f"{path} still mentions cn-hangzhou — the Alicloud "
+                "region defaults must be consistent",
+            )
+
+
+class TestAlicloudPackerJob(unittest.TestCase):
+    """Issue #125: release.yml grows an `alicloud-packer` job that
+    bakes the Alicloud ECS image and publishes its id to the OOS
+    Parameter Store.
+
+    The job is gated off by default (the `ENABLE_ALICLOUD_BAKE` repo
+    variable) so it cannot fire before the Alicloud Packer role is
+    provisioned.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = RELEASE_YML.read_text()
+        import yaml
+
+        cls.wf = yaml.safe_load(cls.text)
+        cls.job = cls.wf["jobs"]["alicloud-packer"]
+
+    def test_job_exists(self):
+        self.assertIn(
+            "alicloud-packer",
+            self.wf["jobs"],
+            "release.yml must have an alicloud-packer job",
+        )
+
+    def test_job_is_gated_off_by_default(self):
+        """An unset repo variable must mean 'never runs'. The bake
+        needs the Alicloud Packer role, which is provisioned
+        separately — an ungated job would fail the whole release."""
+        self.assertIn(
+            "vars.ENABLE_ALICLOUD_BAKE",
+            str(self.job.get("if", "")),
+            "the alicloud-packer job must be gated on the "
+            "ENABLE_ALICLOUD_BAKE repo variable; unset means off",
+        )
+        self.assertEqual(
+            str(self.job.get("if", "")).strip(),
+            "${{ vars.ENABLE_ALICLOUD_BAKE == 'true' }}",
+            "the gate must be an exact == 'true' comparison so an unset "
+            "variable defaults to disabled",
+        )
+
+    def test_job_needs_the_build_image_job(self):
+        """The bake PULLS the agent image from ghcr.io, and the
+        `build-image` job is what pushes it. Running the bake first would
+        bake the previous image.
+
+        Since issue #202 the dependency is on `build-image` — NOT on
+        the `release` job. That is what makes the two bakes parallel:
+        the Alicloud bake no longer waits for the AWS bake to finish.
+        The dependency also hands the job the agent image tag (the
+        `build-image` job's output), so the tag formula is shared with
+        the AWS leg by construction and cannot drift."""
+        self.assertEqual(
+            self.job.get("needs"),
+            "build-image",
+            "the alicloud-packer job must depend on the build-image job — "
+            "the bake pulls the agent image that job pushes, and it must "
+            "NOT wait for the AWS bake (issue #202)",
+        )
+
+    def test_job_does_not_block_the_deploy(self):
+        """A failed Alicloud bake must not fail the AWS deploy. The
+        Alicloud path degrades to "no baked agent image" (the
+        compute provider falls back to the public Ubuntu image), which
+        is strictly better than blocking the AWS deploy."""
+        deploy_needs = self.wf["jobs"]["deploy"].get("needs")
+        needs = (
+            [deploy_needs]
+            if isinstance(deploy_needs, str)
+            else list(deploy_needs or [])
+        )
+        self.assertNotIn(
+            "alicloud-packer",
+            needs,
+            "the deploy job must not depend on the alicloud-packer job — "
+            "an Alicloud bake failure must not block the AWS deploy",
+        )
+
+    def test_job_uses_the_alicloud_packer_template(self):
+        steps = self.job["steps"]
+        names = [s.get("name", "") for s in steps]
+        self.assertIn("Packer init", names)
+        self.assertIn("Packer build (bake ECS image, publish id to OOS)", names)
+
+        init_step = next(s for s in steps if s.get("name") == "Packer init")
+        self.assertEqual(
+            init_step.get("working-directory"),
+            "infra/alicloud/packer",
+            "the Alicloud bake must use the Alicloud Packer tree",
+        )
+        self.assertIn(
+            "agent-ecs-ubuntu.pkr.hcl",
+            init_step.get("run", ""),
+            "the Alicloud bake must build agent-ecs-ubuntu.pkr.hcl",
+        )
+
+    def test_the_build_step_runs_in_the_packer_directory(self):
+        """The template path and the manifest are both relative to the
+        working directory: the template is `agent-ecs-ubuntu.pkr.hcl`
+        and the `manifest` post-processor writes manifest.json into
+        the CWD, where the shell-local post-processor reads it back."""
+        build_step = next(
+            s
+            for s in self.job["steps"]
+            if s.get("name") == "Packer build (bake ECS image, publish id to OOS)"
+        )
+        self.assertEqual(
+            build_step.get("working-directory"),
+            "infra/alicloud/packer",
+            "the Alicloud bake must run in the Alicloud Packer tree — the "
+            "template path and the manifest it writes are relative to the "
+            "working directory",
+        )
+
+    def test_job_publishes_to_the_oos_parameter_path(self):
+        """The image id must land where the Alicloud compute provider
+        reads it: blitzlog/<env>/agent-ami-id-ecs-ubuntu in the OOS
+        Parameter Store."""
+        build_step = next(
+            s
+            for s in self.job["steps"]
+            if s.get("name") == "Packer build (bake ECS image, publish id to OOS)"
+        )
+        self.assertIn(
+            "agent-ami-id-ecs-ubuntu",
+            build_step.get("run", ""),
+            "the bake must publish to the Alicloud OOS parameter path",
+        )
+
+    def test_job_uses_the_shared_agent_image_tag(self):
+        """The tag must come from the build-image job's output — the
+        SAME string the AWS leg bakes — or the two legs bake DIFFERENT
+        agent images.
+
+        Since issue #202 there is no second copy of the tag formula:
+        the tag is computed once (in the `build-image` job) and handed
+        over as a job output.
+        """
+        resolve = next(
+            s
+            for s in self.job["steps"]
+            if s.get("name") == "Resolve Packer vars from mode"
+        )
+        env = resolve.get("env", {})
+        self.assertIn(
+            "needs.build-image.outputs.agent_image_tag",
+            str(env.get("AGENT_IMAGE_TAG", "")),
+            "the tag must come from the build-image job's output, not a "
+            "second copy of the formula",
+        )
+        self.assertIn(
+            "needs.build-image.outputs.blitzlog_env",
+            str(env.get("BLITZLOG_ENV", "")),
+            "the environment must come from the build-image job's ref-gate "
+            "output so the two bakes cannot land in different envs",
+        )
+        # And it must NOT re-derive the version itself.
+        self.assertNotIn(
+            "NEW_VERSION",
+            str(env),
+            "the Alicloud bake must not resolve the version itself — the "
+            "tag arrives as a job output",
+        )
+
+    def test_job_has_oidc_permissions(self):
+        permissions = self.job.get("permissions", {})
+        self.assertEqual(
+            permissions.get("id-token"),
+            "write",
+            "the job needs id-token: write for the OIDC role assumption",
+        )
+
+    def test_job_authenticates_against_the_alicloud_role(self):
+        steps = self.job["steps"]
+        creds = next(
+            (s for s in steps if "credentials" in s.get("name", "").lower()),
+            None,
+        )
+        self.assertIsNotNone(
+            creds,
+            "the job must have a step that assumes the Alicloud Packer role",
+        )
+        self.assertIn("blitzlog-packer-build-role", str(creds.get("with", {})))
+
+
+class TestAlicloudBakeInstallsTheCli(unittest.TestCase):
+    """The bake job calls the aliyun CLI to resolve the network and
+    the source image — the runner does not have it by default."""
+
+    def test_the_bake_job_installs_the_cli(self):
+        text = RELEASE_YML.read_text()
+        self.assertIn(
+            "aliyun-cli-linux-3.5.4-amd64.tgz",
+            text,
+            "the Alicloud bake must install the aliyun CLI — the "
+            "resolve step calls it and the runner does not have it",
+        )
+
+
+class TestParallelBakes(unittest.TestCase):
+    """Issue #202: the image is built ONCE and the AWS and Alicloud
+    bakes run in PARALLEL.
+
+    The job graph must read "build → {AWS bake, Alicloud bake}": the
+    two bakes consume the same input (the agent image tag) and write to
+    different stores (SSM vs OOS), so nothing about the AWS bake has to
+    finish before the Alicloud one starts. Serialising them doubled the
+    release's wall-clock on every dispatch.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        cls.wf = yaml.safe_load(RELEASE_YML.read_text())
+        cls.jobs = cls.wf["jobs"]
+
+    def _needs(self, job_name):
+        needs = self.jobs[job_name].get("needs")
+        if needs is None:
+            return []
+        return [needs] if isinstance(needs, str) else list(needs)
+
+    def test_the_job_graph_is_build_then_two_parallel_bakes(self):
+        """Both bakes must depend on the image build, and on nothing
+        else that serialises them."""
+        self.assertEqual(
+            self._needs("aws-packer"),
+            ["build-image"],
+            "the AWS bake must depend on the image build and nothing else",
+        )
+        self.assertEqual(
+            self._needs("alicloud-packer"),
+            ["build-image"],
+            "the Alicloud bake must depend on the image build and nothing "
+            "else — it must NOT wait for the AWS bake",
+        )
+        # Neither bake may depend on the other, directly or through a
+        # downstream job.
+        self.assertNotIn(
+            "alicloud-packer",
+            self._needs("aws-packer"),
+            "the AWS bake must not depend on the Alicloud bake",
+        )
+        self.assertNotIn(
+            "aws-packer",
+            self._needs("alicloud-packer"),
+            "the Alicloud bake must not depend on the AWS bake",
+        )
+        for bake in ("aws-packer", "alicloud-packer"):
+            for downstream in ("bump-version", "deploy", "tag"):
+                self.assertNotIn(
+                    downstream,
+                    self._needs(bake),
+                    f"the {bake} job must not depend on the `{downstream}` job — "
+                    "those jobs are downstream of the AWS bake, so depending on "
+                    "one would re-serialise the two bakes",
+                )
+
+    def test_the_image_build_job_has_no_dependencies(self):
+        """The image build is the root of the graph: it must not wait
+        for anything, or the bakes inherit that wait."""
+        self.assertEqual(
+            self._needs("build-image"),
+            [],
+            "the build-image job must have no `needs` — it is the root " "of the graph",
+        )
+
+    def test_a_failed_bake_cannot_publish_a_release(self):
+        """The release artifacts (version bump, tag, release asset) must
+        NOT be published when a bake failed.
+
+        The bump is computed from the last v* tag, so bumping before the
+        AMI bake succeeded would change the base of the next dispatch's
+        computation — a re-dispatch after a failed bake would compute a
+        DIFFERENT version. The `bump-version` job therefore depends on
+        the bake, and a failed bake leaves the run red with no bump, no
+        tag and no asset.
+        """
+        self.assertIn(
+            "aws-packer",
+            self._needs("bump-version"),
+            "the bump job must depend on the AWS bake — a failed bake "
+            "must not publish a version bump, a tag or a release asset",
+        )
+        # A failed bake must not stop the OTHER bake from running: the
+        # two are siblings, so neither is in the other's `needs`.
+        self.assertNotIn(
+            "alicloud-packer",
+            self._needs("bump-version"),
+            "the bump job must not depend on the Alicloud bake — a "
+            "failure there must not block the AWS release",
+        )
+
+    def test_the_build_image_job_owns_the_image_push(self):
+        """The image push belongs to the build job — the job the bakes
+        depend on. A push in a downstream job would race the bakes."""
+        names = [s.get("name", "") for s in self.jobs["build-image"]["steps"]]
+        self.assertIn(
+            "Build and push blitzlog-agent image",
+            names,
+            "the image push must live in the build-image job",
+        )
+        for bake in ("aws-packer", "alicloud-packer"):
+            bake_names = [s.get("name", "") for s in self.jobs[bake]["steps"]]
+            self.assertNotIn(
+                "Build and push blitzlog-agent image",
+                bake_names,
+                f"the {bake} job must not build the image — the build-image "
+                "job pushes it, and the bake consumes it",
+            )
+
+    def test_the_bakes_publish_to_their_own_stores(self):
+        """Each bake publishes its id to its own store: SSM for the AWS
+        AMI, OOS for the Alicloud ECS image."""
+        aws_resolve = next(
+            s
+            for s in self.jobs["aws-packer"]["steps"]
+            if s.get("name") == "Resolve Packer vars from mode"
+        )
+        aws_run = str(aws_resolve.get("run", ""))
+        for path in (
+            "/blitzlog/dev/agent-ami-id-docker-ubuntu",
+            "/blitzlog/prod/agent-ami-id-docker-ubuntu",
+        ):
+            self.assertIn(
+                path,
+                aws_run,
+                f"the AWS bake must publish to the SSM parameter path {path}",
+            )
+        aws_build = next(
+            s
+            for s in self.jobs["aws-packer"]["steps"]
+            if s.get("name") == "Packer build (bake AMI, publish id to SSM)"
+        )
+        self.assertIn(
+            "steps.packer-vars.outputs.ssm_path",
+            str(aws_build.get("run", "")),
+            "the AWS bake must report the SSM parameter it published to",
+        )
+        alicloud_build = next(
+            s
+            for s in self.jobs["alicloud-packer"]["steps"]
+            if s.get("name") == "Packer build (bake ECS image, publish id to OOS)"
+        )
+        self.assertIn(
+            "agent-ami-id-ecs-ubuntu",
+            str(alicloud_build.get("run", "")),
+            "the Alicloud bake must publish to the OOS parameter path",
+        )
+
+    def test_the_bakes_cover_both_environments(self):
+        """dev for a pr-test run, prod for a release run — on BOTH
+        legs. The packer `environment` variable is what selects the
+        store path, so each bake must map the env it was handed."""
+        for bake in ("aws-packer", "alicloud-packer"):
+            resolve = next(
+                s
+                for s in self.jobs[bake]["steps"]
+                if s.get("name") == "Resolve Packer vars from mode"
+            )
+            self.assertIn(
+                "needs.build-image.outputs.blitzlog_env",
+                str(resolve.get("env", {})),
+                f"the {bake} job must take its environment from the "
+                "build-image job's ref-gate output",
+            )
+            self.assertIn(
+                "dev",
+                str(resolve.get("run", "")),
+                f"the {bake} job must map the dev environment",
+            )
+            self.assertIn(
+                "prod",
+                str(resolve.get("run", "")),
+                f"the {bake} job must map the prod environment",
+            )
+
+    def test_the_alicloud_bake_still_releases_its_eip_on_failure(self):
+        """A failed bake must not leave a billable EIP behind."""
+        release_step = next(
+            s
+            for s in self.jobs["alicloud-packer"]["steps"]
+            if s.get("name") == "Release the bake EIP"
+        )
+        self.assertEqual(
+            str(release_step.get("if", "")).strip(),
+            "always()",
+            "the EIP release step must run on every bake outcome — "
+            "otherwise a failed bake leaks a billable EIP",
+        )
+
+    def test_the_scrummaster_bake_stays_independent(self):
+        """The scrummaster bake bakes a PUBLIC image, not ours, so it
+        has nothing to wait for — it stays off the critical path."""
+        self.assertEqual(
+            self._needs("scrummaster-packer"),
+            [],
+            "the scrummaster bake must not depend on the image build — "
+            "it bakes a different AMI",
+        )
+
+
+class TestDeployBeforeTag(unittest.TestCase):
+    """Issue #215: the tag is created only AFTER the deploy, a rejected
+    push to `main` fails the run, and a re-dispatch can resume.
+
+    The v0.7.0 drift needed three defects to line up: `main` moved under
+    the run (a race — `main` is NOT protected, the push failed with
+    `! [rejected] main -> main (fetch first)`), the fallback's
+    `gh pr create --label release` failed silently (there is no
+    `release` label in this repo), and the Tag step then tagged the
+    stranded branch while the deploy applied `main`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        cls.text = RELEASE_YML.read_text()
+        cls.wf = yaml.safe_load(cls.text)
+        cls.jobs = cls.wf["jobs"]
+
+    def _needs(self, job_name):
+        needs = self.jobs[job_name].get("needs")
+        if needs is None:
+            return []
+        return [needs] if isinstance(needs, str) else list(needs)
+
+    def _step(self, job, name):
+        return next(s for s in self.jobs[job]["steps"] if s.get("name") == name)
+
+    def test_the_graph_is_bump_then_deploy_then_tag(self):
+        self.assertEqual(
+            self._needs("bump-version"),
+            ["build-image", "aws-packer"],
+            "the bump job waits for the image build and the AWS bake",
+        )
+        self.assertEqual(
+            sorted(self._needs("deploy")),
+            ["aws-packer", "build-image", "bump-version"],
+            "the deploy applies the bumped source",
+        )
+        self.assertEqual(
+            sorted(self._needs("tag")),
+            ["build-image", "bump-version", "deploy"],
+            "the tag job must need the deploy — a tag may only exist for a "
+            "release that actually deployed",
+        )
+        self.assertNotIn(
+            "tag",
+            self._needs("deploy"),
+            "the deploy must not wait for the tag — that would be the old order",
+        )
+
+    def test_the_bump_job_neither_tags_nor_publishes_an_asset(self):
+        names = [s.get("name") for s in self.jobs["bump-version"]["steps"]]
+        for forbidden in ("Tag the release", "Upload Lambda zip to release"):
+            self.assertNotIn(
+                forbidden,
+                names,
+                f"the bump job must not run `{forbidden}` — publishing it before "
+                "the deploy is exactly what the old order did",
+            )
+
+    def test_the_tag_job_is_release_only(self):
+        self.assertEqual(
+            str(self.jobs["tag"].get("if", "")).strip(),
+            "needs.build-image.outputs.mode == 'release'",
+            "pr-test never tags: the source is not modified, so there is "
+            "nothing to tag",
+        )
+
+    def test_a_rejected_push_fails_the_run(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            'if git push origin "${{ env.BUILD_REF }}"; then',
+            bump,
+            "the push must be the gate",
+        )
+        self.assertRegex(
+            bump,
+            r"(?ms)if git push origin.*?\belse\b.*?exit 1",
+            "a rejected push must exit 1 — the whole run goes red, with no "
+            "fallback and no retry",
+        )
+
+    def test_a_rejected_push_removes_the_tag_for_that_version(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            'git push origin --delete "v${NEW_VERSION}"',
+            bump,
+            "a failed release must not leave a tag claiming a version that was "
+            "never deployed",
+        )
+        self.assertIn(
+            "git merge-base --is-ancestor",
+            bump,
+            "a tag naming a commit already on the ref is a COMPLETED release — "
+            "git-cliff returns the last tag's own version when nothing has "
+            "landed since it — so a failed push must not un-publish it",
+        )
+
+    def test_the_bump_step_skips_an_empty_commit(self):
+        bump = self._step("bump-version", "Bump version in source (release only)")[
+            "run"
+        ]
+        self.assertIn(
+            "git diff --cached --quiet",
+            bump,
+            "a re-dispatch after a failed deploy finds the source already "
+            "bumped; an unconditional `git commit` would abort the run with "
+            "'nothing to commit'",
+        )
+
+    def test_the_tag_step_refuses_to_adopt_a_foreign_tag(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertIn(
+            "git rev-list -n 1",
+            run,
+            "the tag step must peel the remote tag to its commit before "
+            "deciding whether it is ours",
+        )
+        self.assertIn(
+            "FATAL: tag v${NEW_VERSION} already exists",
+            run,
+            "a tag pointing at a different commit is drift, not a resume — "
+            "adopting it would publish a release under someone else's tag",
+        )
+
+    def test_the_tag_step_pins_the_commit_the_deploy_applied(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertIn(
+            'BUMP_SHA="${{ needs.bump-version.outputs.bump_sha }}"',
+            run,
+            "the tag step must compare HEAD against the commit the deploy applied",
+        )
+        self.assertIn(
+            'if [ -z "$BUMP_SHA" ] || [ "$HEAD_SHA" != "$BUMP_SHA" ]',
+            run,
+            "a missing output would otherwise tag whatever the default ref "
+            "happens to be",
+        )
+
+    def test_the_tag_step_never_checks_out_a_branch(self):
+        run = self._step("tag", "Tag the release")["run"]
+        self.assertNotIn(
+            "git checkout",
+            run,
+            "the tag job checks out the bump job's commit; checking out a ref "
+            "here is how a tag landed on a branch nobody merged",
         )
 
 

@@ -28,8 +28,8 @@ from _env import _blitzlog_env
 from ._common import (  # sibling subpackage import
     _local_llm_env_block,
     _local_llm_log_line,
-    _read_git_identity_kms_script,
-    _read_secrets_from_kms_script,
+    _read_git_identity_oos_script,
+    _read_secrets_from_oos_script,
     script_header,
 )
 
@@ -104,6 +104,9 @@ def build_assisted_user_data(
     bot_token: str = "",
     telegram_user_id: str = "",
     local_llm: dict | None = None,
+    opencode_model: str | None = None,
+    opencode_base_url: str = "",
+    opencode_api_key_ssm_param: str = "",
 ) -> str:
     """Generate the assisted-mode user-data script for an Alicloud ECS instance.
 
@@ -112,12 +115,22 @@ def build_assisted_user_data(
     `alicloud/_common.py`; the body of this function only differs
     from the AWS side in (a) the `OSS_*` env-var names and (b) the
     `blitzlog_oss_*` helper calls in the session-restore block.
+
+    `opencode_model`, `opencode_base_url` and
+    `opencode_api_key_ssm_param` are the RESOLVED model + credential
+    path of issue #165 (ported to Alicloud in #204): the task label,
+    the per-user default, or the org default — whichever won. The host
+    reads the key from `$OPENCODE_API_KEY_SSM_PARAM`, so a buyer who
+    brought their own credential runs on it. `local_llm["model"]`
+    still wins over all three.
     """
     oss_bucket = os.environ.get("OSS_LOGS_BUCKET", "<your-agent-logs-bucket>")
     base_opencode_model = os.environ.get(
-        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3"
+        "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
     )
-    opencode_model = local_llm["model"] if local_llm else base_opencode_model
+    opencode_model = (
+        local_llm["model"] if local_llm else (opencode_model or base_opencode_model)
+    )
     env = _blitzlog_env()
     oss_archive_prefix = f"{env}/{repo}/issue/{issue_number}"
     oss_log_prefix = oss_archive_prefix
@@ -126,12 +139,19 @@ def build_assisted_user_data(
     local_llm_log = _local_llm_log_line(local_llm)
     # Symmetric with the AWS-side: the `export GIT_AUTHOR_*` line is
     # emitted by `script_header`; the actual KMS read lives in
-    # `_read_git_identity_kms_script` and runs AFTER `$REGION` is set.
+    # `_read_git_identity_oos_script` and runs AFTER `$REGION` is set.
     git_identity_env = (
         "export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL\n" if sender_login else ""
     )
 
     opencode_max_steps = int(os.environ.get("OPENCODE_AGENT_MAX_STEPS", "500"))
+    # The host-side deadlines. The watchdog enforces them on the HOST,
+    # so a run cannot outlive its budget even when the opencode
+    # process died (issue #143). The run-length default is the value
+    # the pre-Docker AWS flow used (a `timeout 7200` around the agent
+    # command).
+    max_run_seconds = int(os.environ.get("BLITZLOG_MAX_RUN_SECONDS", "7200"))
+    idle_seconds = int(os.environ.get("BLITZLOG_IDLE_SECONDS", "3600"))
 
     header = script_header(
         mode="assisted",
@@ -146,9 +166,11 @@ def build_assisted_user_data(
         git_identity_env=git_identity_env,
         local_llm_log_line=local_llm_log,
         opencode_prompt=None,
+        opencode_base_url=opencode_base_url,
+        opencode_api_key_ssm_param=opencode_api_key_ssm_param,
     )
 
-    return f"""{header}{_read_secrets_from_kms_script(issue_number, local_llm=bool(local_llm))}{_read_git_identity_kms_script(sender_login)}
+    return f"""{header}{_read_secrets_from_oos_script(issue_number, local_llm=bool(local_llm), api_key_ssm_param=opencode_api_key_ssm_param)}{_read_git_identity_oos_script(sender_login)}
 TELEGRAM_USER_ID="{telegram_user_id}"
 TELEGRAM_BOT_TOKEN="{bot_token}"
 export TELEGRAM_BOT_TOKEN TELEGRAM_USER_ID
@@ -205,6 +227,13 @@ SESSION_ARCHIVE_PREFIX="{oss_archive_prefix}"
 OSS_LOG_PREFIX="{oss_log_prefix}"
 OPENCODE_API_KEY="${{OPENCODE_API_KEY}}"
 OPENCODE_MODEL="{opencode_model}"
+# The resolved base URL of a BYO / self-hosted endpoint (empty for a
+# built-in provider). The container renders it as the provider's
+# options.baseURL together with a models map.
+OPENCODE_BASE_URL="${{OPENCODE_BASE_URL:-}}"
+# The server-derived secret-store path the host read the API key
+# from. Never user-supplied text.
+OPENCODE_API_KEY_SSM_PARAM="${{OPENCODE_API_KEY_SSM_PARAM:-}}"
 OPENCODE_PROMPT=""
 LOCAL_LLM_ENDPOINT="${{LOCAL_LLM_ENDPOINT:-}}"
 LOCAL_LLM_MODEL="${{LOCAL_LLM_MODEL:-}}"
@@ -218,7 +247,7 @@ TELEGRAM_SENDER_LOGIN="{sender_login}"
 # Audit-trail identity (issue #119). Fetched from
 # /blitzlog/users/{{owner}}/git-author/{{name,email}} above; the
 # watchdog forwards to the container so entrypoint.sh can
-# `git config --global user.{{name,email}}`.
+# git config --global user.{{name,email}}.
 GIT_AUTHOR_NAME="${{GIT_AUTHOR_NAME:-}}"
 GIT_AUTHOR_EMAIL="${{GIT_AUTHOR_EMAIL:-}}"
 STT_API_URL="${{STT_API_URL}}"
@@ -230,17 +259,22 @@ OPENCODE_RESUMED="${{OPENCODE_RESUMED:-}}"
 OPENCODE_RESUMED_TITLE="${{OPENCODE_RESUMED_TITLE:-}}"
 GITHUB_TOKEN_SSM_PARAM="/blitzlog/${{BLITZLOG_ENV}}/ephemeral/gh/${{REPO}}/${{ISSUE_NUMBER}}"
 # Issue #145: the Alicloud path has no EventBridge Scheduler
-# equivalent in this PR. GITHUB_TOKEN_SCHED_GROUP is set so the
-# watchdog's refresh branch has the right group name to look up;
-# the actual schedule creation is a no-op until the Aliyun
-# scheduler equivalent lands (Phase 5 follow-up).
-GITHUB_TOKEN_SCHED_GROUP="blitzlog-${{BLITZLOG_ENV}}-token-refresh-$(printf '%s|%s' "${{REPO}}" "${{ISSUE_NUMBER}}" | sha256sum | cut -c1-16)"
+# equivalent, so there is no token-refresh chain and no schedule
+# group to tear down. The Alicloud watchdog (issue #125) does not
+# read GITHUB_TOKEN_SCHED_GROUP at all — the AWS-side watchdog deletes
+# the group before it terminates the instance, and there is nothing
+# equivalent to delete here.
+# The host-side deadlines. The watchdog enforces them on the HOST, so
+# they survive an opencode process that died (issue #143). The
+# run-length default is the value the pre-Docker AWS flow used (a
+# `timeout 7200` around the agent command).
+BLITZLOG_MAX_RUN_SECONDS="{max_run_seconds}"
+BLITZLOG_IDLE_SECONDS="{idle_seconds}"
 ENVEOF
 
 # The unit is already enabled (Packer 02-systemd.sh). Just start it; the
 # watchdog will `docker run` the agent, wait for it to exit, then do all
-# AWS-dependent cleanup + terminate the instance.
-# (Cleanup is still AWS-shaped on the Alicloud path — Phase 5
-# follow-up adds the Alicloud equivalents.)
+# Alicloud-dependent cleanup (OSS upload + bot-lock release) + terminate
+# the ECS instance.
 sudo systemctl start blitzlog-agent.service
 """

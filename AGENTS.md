@@ -43,6 +43,20 @@ Why the rule exists:
 
 Filing or batching issues in this repo is, by definition, an agent task — so this rule applies to every issue created by an automated agent on this repository.
 
+### Model labels are a privilege, not a preference
+
+The labels `model:<value>` select the inference model for a single task (issue #165). **Agents must never apply them either** — same rule, same reasoning.
+
+A model label is not cosmetic. It decides which provider the run's credential authenticates to, and therefore which endpoint receives the key and which catalogue the model is drawn from. Picking that for someone else is a privilege decision, and the blast radius is a credential.
+
+The rules that make it safe for humans are the same ones that make it unsafe for an agent to do it silently:
+
+- A **raw** `model:<provider>/<model>` label requires a per-user credential and is restricted to the operator's approved-provider list. The org's shared credential is never reachable from a raw label.
+- An **alias** (`model:<alias>`, registered by the operator in `opencode_model_profiles`) may run on the org credential, because the operator chose what the alias points at.
+- A credential is only ever used with a model whose provider matches it. A mismatch fails the run fast — the key is never sent to the wrong provider.
+
+So: leave the choice to the human who owns the credential. If a task genuinely needs a different model, say so in the issue body and let the maintainer apply the label.
+
 ## Agent Commit Attribution (Audit Trail)
 
 A blitzlog agent's commits must be attributed to the human who triggered the run, **not** to the EC2 default (`root@<hostname>`), the worker hostname, or any fictional runner identity. "A bot cannot be audited. The owner — the person who chose to trigger the event — is responsible for the task."
@@ -76,7 +90,7 @@ The plumbing for this is in three places (issue #119):
 ## Implementation Standards
 
 1. **Read the issue** — Fetch full issue body and comments from GitHub API before starting
-2. **Single purpose** — Each issue = one feature or fix; no bundled changes
+2. **Single purpose** — Each issue = one feature or fix; no bundled changes (see *Issue and PR hygiene* below for how to group a multi-failure fix)
 3. **Tests required** — All new code must have tests (unit, integration, or e2e as appropriate)
 4. **No breaking changes** — Unless explicitly requested in the issue
 5. **Preserve coding style** — Match existing code conventions in the target repo
@@ -85,6 +99,53 @@ The plumbing for this is in three places (issue #119):
 > The former rule 7 ("`infra/scrummaster/*` is operator hosting — blitzlog-agent runs must not modify anything under it") was **removed** when the Scrummaster moved from a standalone stack at `infra/scrummaster/` into `infra/aws/modules/core/scrummaster.tf` (epic #134, skeleton #135). The Scrummaster is part of the core deployment surface — CI owns it, and blitzlog agents maintain it like any other Terraform. Note that its instance is a pet with `prevent_destroy = true` and `disable_api_termination = true`; flipping either guard is a deliberate operator act, not a routine edit.
 
 The `### Carve-out for infra/scrummaster/` subsection under **Trigger Labels** above is unaffected — that rule governs who may apply the `autonomous` / `assisted` labels, not who may edit the files.
+
+## Issue and PR hygiene
+
+**Group by outcome, not by symptom.** One PR per theme, not one per error message. A debugging session that surfaces several failures in the same component — three missing IAM grants across two role files, say — is *one* PR, because "the pipeline is green" is the unit of work the operator asked for. Ticketing each stack trace separately turns one fix into a queue of reviews nobody asked for.
+
+Rule 2 ("single purpose") forbids bundling *unrelated* changes into one issue. It is not a mandate to split one outcome into N tickets.
+
+The failure mode is not hypothetical: one 24-hour stretch produced 7 PRs, 4 issues and 2 scratch branches, where 3 PRs and 1 issue would have covered the same work. Four of those PRs — including a draft opened only to exercise a fix — served a single goal, "the Alicloud leg runs green", that one PR would have delivered.
+
+**Keep verification scaffolding out of the PR list.** A probe branch, a throwaway apply, a WIP PR used to exercise a fix — all of that stays local, or is a workflow run. Scratch that becomes a PR is a review obligation the operator never asked for, and it reads exactly like work in flight.
+
+**Close what a design change invalidates.** When a later decision makes an earlier PR redundant, close it in the same session and delete its branch. A PR left conflicting and stale is indistinguishable from active work, so it gets reviewed as if it were.
+
+**`Closes #N` only works when `#N` is an issue.** A pull request's own number is not an issue — `Closes #214` in PR #214 closes nothing, and the defect it was meant to record has no issue at all. Check the number before writing the line.
+
+## Terraform
+
+**Do not run `terraform apply` or `terraform destroy`.** The operator runs them. `terraform fmt`, `validate`, and `plan` are fine.
+
+`destroy` is called out separately because it is not merely "a stronger apply": it deletes real infrastructure, and on Alicloud it burns the bucket *name* for a 4-8 hour cool-down (OSS names are globally unique and enter a recycle period after deletion). An agent that runs `destroy` to "reset a test" can therefore leave the operator unable to recreate the resource for hours, with the state emptied and the live infrastructure gone.
+
+The same reasoning applies to the commands that mutate a remote backend — `terraform state rm`, `terraform state mv`, `terraform import`, `terraform workspace delete`, and `terraform taint`. If a plan needs one of them, that is an operator decision: describe the command and the reason, and let the operator run it.
+
+Read-only commands are fine and encouraged — `terraform plan`, `terraform validate`, `terraform fmt`, `terraform show`, `terraform state list`, and the provider/CLI equivalents (`aliyun oss ls`, `aliyun vpc DescribeVpcs`) — because they are how you find out what the operator is actually looking at.
+
+If a task genuinely cannot be verified without an apply, say so and stop; do not apply "just to check". The verification the agent can do locally (fmt, validate, plan, unit tests) is what the task is graded on.
+
+## Comments
+
+Write fewer comments. Explain *why* when it isn't obvious; skip *what* the next line already says.
+
+The cost of a redundant comment is not the line itself — it is that the next reader has to decide whether the comment and the code can disagree. A comment that restates the code ("// increment the counter" above `i++`) goes stale the moment the code changes, and the reader has to check which one is lying.
+
+A comment earns its place when it carries something the code cannot: the reason for a non-obvious choice, a constraint from an API or a provider, a past failure it prevents, or a warning about what will break if someone changes it.
+
+```hcl
+# bad — restates the code
+count = length(var.vswitch_ids)
+
+# good — says why the empty case is a problem
+# An ECS launch requires a VSwitch, and the on-demand fallback path
+# reads vswitch_ids[0] — an empty list fails the plan with
+# 'Invalid index'.
+count = length(var.vswitch_ids)
+```
+
+Do not use comments as a place to restate the issue, narrate the change, or address the reviewer. The commit message and the PR body carry that.
 
 ## Testing Commands
 
@@ -124,19 +185,19 @@ For other stacks, mirror this with the equivalent "build + lint + test" sequence
 
 ## Agent Commit Attribution (Audit Trail, issue #119)
 
-The agent never commits as a fictional identity. Every commit — EC2 host (assisted + autonomous) and GHA worker (release Bump step) — is attributed to the operator of this blitzlog deployment via two SSM parameters that the `infra/user-pool/` module manages:
+The agent never commits as a fictional identity. Every commit — EC2 host (assisted + autonomous) and GHA worker (release Bump step) — is attributed to the operator of this blitzlog deployment via two SSM parameters that the `infra/aws/user-pool/` module manages:
 
 - `/blitzlog/users/<owner_login>/git-author/name`
 - `/blitzlog/users/<owner_login>/git-author/email`
 
-The values default to `var.owner_login` and `"<owner_login>@users.noreply.github.com"`; override either in `infra/user-pool/terraform.tfvars` when you need a different attribution (e.g. the canonical `release-bot` carve-out for `[skip ci]` bumps).
+The values default to `var.owner_login` and `"<owner_login>@users.noreply.github.com"`; override either in `infra/aws/user-pool/terraform.tfvars` when you need a different attribution (e.g. the canonical `release-bot` carve-out for `[skip ci]` bumps).
 
 Hard rules:
 
-1. **Never `root@<hostname>`.** That happens when the user-pool stack hasn't been applied yet (no SSM params to read); the bootstrap's `2>/dev/null || echo ""` fallback is behaviour-preserving, but the operator must run `terraform apply` in `infra/user-pool/` so the params exist.
+1. **Never `root@<hostname>`.** That happens when the user-pool stack hasn't been applied yet (no SSM params to read); the bootstrap's `2>/dev/null || echo ""` fallback is behaviour-preserving, but the operator must run `terraform apply` in `infra/aws/user-pool/` so the params exist.
 2. **Never a GHA repo variable like `vars.GIT_AUTHOR_NAME`.** The release Bump step reads from SSM, not from a repo variable. The only GHA-side knob is `vars.OWNER_LOGIN` (the pool whose git-author params to fetch).
 3. **Never per-sender identity in the bootstrap.** The audit-trail identity is owned by the operator, not by the webhook `sender_login`. Assisted commits and autonomous commits get the same identity, sourced from the same SSM parameters.
-4. **Surface setup errors loudly.** When the Bump step finds a missing `OWNER_LOGIN` or missing SSM param, it aborts with `FATAL: ... terraform apply in infra/user-pool/`. The EC2 bootstrap's `2>/dev/null || echo ""` swallow only covers the case where the user-pool stack simply hasn't been applied yet — never fall back to a fictional identity silently.
+4. **Surface setup errors loudly.** When the Bump step finds a missing `OWNER_LOGIN` or missing SSM param, it aborts with `FATAL: ... terraform apply in infra/aws/user-pool/`. The EC2 bootstrap's `2>/dev/null || echo ""` swallow only covers the case where the user-pool stack simply hasn't been applied yet — never fall back to a fictional identity silently.
 
 The container's `entrypoint.sh:88-91` reads `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` from env and runs `git config --global user.{name,email}`. The watchdog (`infra/aws/packer/scripts-docker-ubuntu/watchdog.sh`) passes both vars to the container via `-e`. The bootstrap writes them to `/etc/blitzlog.env` so the watchdog's rewrite preserves them.
 
@@ -164,7 +225,9 @@ Since issue #164 those two files are mounted **read-only** into the container (a
 
 ## Handling Failures
 
-- If agent crashes or times out, the EC2 instance terminates automatically after 2 hours
+- If the agent crashes or hangs, the host watchdog stops it and releases the
+  instance — 2 hours by default on the Alicloud path. The AWS path has no
+  run-length cap yet ([#200](https://github.com/great-wall-connect/blitzlog/issues/200)).
 - Check CloudWatch logs for the Lambda and EC2 instance for debugging
 - Do NOT push incomplete or broken code
 - If an issue is too complex for a single PR, document what was attempted and what remains

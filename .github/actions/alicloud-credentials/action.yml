@@ -1,0 +1,118 @@
+name: "Alicloud credentials"
+description: >
+  Install the `aliyun` CLI and authenticate it against an Alicloud RAM
+  role via GitHub OIDC. Assumes the role with the OIDC provider
+  `blitzlog`, then exports the STS credentials to $GITHUB_ENV (for the
+  Packer plugin and the terraform provider) and writes the CLI's
+  profile file (the CLI authenticates ONLY from a profile — it ignores
+  the ALIBABA_CLOUD_* environment variables).
+
+inputs:
+  account-id:
+    description: "The Alicloud account id (the numeric id in the RAM ARNs)."
+    required: true
+  role-name:
+    description: "Name of the RAM role to assume, e.g. blitzlog-packer-build-role."
+    required: true
+  region:
+    description: "Region id, e.g. cn-hongkong."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install aliyun CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        # The aliyun CLI is NOT on the GitHub runner image (the
+        # ubuntu-24.04/26.04 x64 and arm64 image readmes list no
+        # aliyun tool).
+        #
+        # Pinned, not "latest": the bake job, the cleanup workflow and
+        # the baked host image all install the same version, so the
+        # places that run the CLI cannot drift apart. The previously
+        # pinned 3.0.6 is a December-2018 build — it has no
+        # ALIBABA_CLOUD_* credential chain and predates the OOS
+        # Parameter Store API.
+        case "$(uname -m)" in
+          x86_64) CLI_ARCH=amd64 ;;
+          aarch64|arm64) CLI_ARCH=arm64 ;;
+          *) echo "FATAL: unsupported runner architecture $(uname -m)" >&2; exit 1 ;;
+        esac
+        cd /tmp
+        curl -fsSL -o aliyun-cli.tgz \
+          "https://aliyuncli.alicdn.com/aliyun-cli-linux-3.5.4-${CLI_ARCH}.tgz"
+        tar -xzf aliyun-cli.tgz
+        sudo mv aliyun /usr/local/bin/aliyun
+        sudo chmod +x /usr/local/bin/aliyun
+        rm -f aliyun-cli.tgz
+        aliyun version
+
+    - name: Assume the Alicloud RAM role (OIDC)
+      id: assume
+      uses: aliyun/configure-aliyun-credentials-action@v1
+      with:
+        oidc-provider-arn: acs:ram::${{ inputs.account-id }}:oidc-provider/blitzlog
+        role-to-assume: acs:ram::${{ inputs.account-id }}:role/${{ inputs.role-name }}
+        audience: sts.aliyuncs.com
+
+    - name: Export Alicloud credentials
+      shell: bash
+      env:
+        ALIYUN_ACCESS_KEY_ID: ${{ steps.assume.outputs.aliyun-access-key-id }}
+        ALIYUN_ACCESS_KEY_SECRET: ${{ steps.assume.outputs.aliyun-access-key-secret }}
+        ALIYUN_SECURITY_TOKEN: ${{ steps.assume.outputs.aliyun-security-token }}
+        ALICLOUD_REGION: ${{ inputs.region }}
+        ALICLOUD_ROLE_NAME: ${{ inputs.role-name }}
+      run: |
+        set -euo pipefail
+        if [ -z "${ALIYUN_ACCESS_KEY_ID:-}" ]; then
+          echo "FATAL: the Alicloud OIDC step produced no credentials." >&2
+          echo "  Check that vars.ALICLOUD_ACCOUNT_ID is set and that the" >&2
+          echo "  Alicloud OIDC provider + ${ALICLOUD_ROLE_NAME} exist." >&2
+          exit 1
+        fi
+        {
+          echo "ALIBABA_CLOUD_ACCESS_KEY_ID=${ALIYUN_ACCESS_KEY_ID}"
+          echo "ALIBABA_CLOUD_ACCESS_KEY_SECRET=${ALIYUN_ACCESS_KEY_SECRET}"
+          echo "ALIBABA_CLOUD_SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
+          # The Packer alicloud plugin reads the access key from
+          # ALICLOUD_ACCESS_KEY / ALICLOUD_SECRET_KEY, and the STS
+          # token from SECURITY_TOKEN (not ALICLOUD_SECURITY_TOKEN).
+          echo "ALICLOUD_ACCESS_KEY=${ALIYUN_ACCESS_KEY_ID}"
+          echo "ALICLOUD_SECRET_KEY=${ALIYUN_ACCESS_KEY_SECRET}"
+          echo "SECURITY_TOKEN=${ALIYUN_SECURITY_TOKEN}"
+          echo "ALIBABA_CLOUD_REGION=${ALICLOUD_REGION}"
+          echo "ALICLOUD_REGION=${ALICLOUD_REGION}"
+        } >> "$GITHUB_ENV"
+
+        # The aliyun CLI does NOT read the ALIBABA_CLOUD_*
+        # environment variables for authentication — it needs a profile
+        # file, and for STS credentials that profile must be in
+        # "StsToken" mode (an "AK" profile drops the token and the API
+        # rejects the request with MissingSecurityToken).
+        mkdir -p "$HOME/.aliyun"
+        ALIYUN_ACCESS_KEY_ID="$ALIYUN_ACCESS_KEY_ID" \
+        ALIYUN_ACCESS_KEY_SECRET="$ALIYUN_ACCESS_KEY_SECRET" \
+        ALIYUN_SECURITY_TOKEN="$ALIYUN_SECURITY_TOKEN" \
+        ALICLOUD_REGION="$ALICLOUD_REGION" \
+        python3 - <<'PY'
+        import json
+        import os
+        profile = {
+            "name": "default",
+            "mode": "StsToken",
+            "access_key_id": os.environ["ALIYUN_ACCESS_KEY_ID"],
+            "access_key_secret": os.environ["ALIYUN_ACCESS_KEY_SECRET"],
+            "sts_token": os.environ["ALIYUN_SECURITY_TOKEN"],
+            "region_id": os.environ["ALICLOUD_REGION"],
+            "output_format": "json",
+            "language": "en",
+        }
+        path = os.path.expanduser("~/.aliyun/config.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"current": "default", "profiles": [profile], "meta_path": ""}, fh)
+        os.chmod(path, 0o600)
+        PY

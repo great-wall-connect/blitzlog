@@ -116,7 +116,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
             os.environ,
             {
                 "S3_LOGS_BUCKET": "test-bucket",
-                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
             },
         ):
             user_data = build_autonomous_user_data("owner/repo", 42)
@@ -128,7 +128,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
             os.environ,
             {
                 "S3_LOGS_BUCKET": "test-bucket",
-                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3",
+                "OPENCODE_MODEL": "minimax-coding-plan/MiniMax-M3.1-Flash",
             },
         ):
             user_data = build_autonomous_user_data("owner/repo", 42)
@@ -142,7 +142,7 @@ class TestAutonomousModelAndDiagnostics(unittest.TestCase):
     def test_default_opencode_model_is_minimax(self):
         with patch.dict(os.environ, {"S3_LOGS_BUCKET": "test-bucket"}, clear=True):
             self.assertIn(
-                "minimax-coding-plan/MiniMax-M3",
+                "minimax-coding-plan/MiniMax-M3.1-Flash",
                 build_autonomous_user_data("owner/repo", 1),
             )
 
@@ -225,6 +225,34 @@ class TestAutonomousEnvFileQuoting(unittest.TestCase):
                 self.assertTrue(
                     value.startswith(('"', "'")),
                     f"unquoted shell expansion in /etc/blitzlog.env heredoc: {line!r}",
+                )
+
+    def test_blitzlog_env_heredoc_has_no_command_substitution(self):
+        """The heredoc is UNQUOTED (`<<ENVEOF`), so the shell expands
+        it at write time: backticks and `$(...)` are COMMAND
+        SUBSTITUTION, not text.
+
+        A comment that mentions `options.baseURL` in backticks would
+        therefore run `options.baseURL` as a command while the
+        bootstrap writes the file — polluting the boot log with
+        "command not found" and, in the worst case, executing
+        something. Only the intended `${VAR}` expansions may appear.
+        """
+        script = self._render_with_prompt()
+        heredoc = _extract_blitzlog_env_heredoc(script)
+        for lineno, raw_line in enumerate(heredoc.splitlines(), start=1):
+            if "`" in raw_line:
+                self.fail(
+                    f"backtick in the /etc/blitzlog.env heredoc at line {lineno}: "
+                    f"{raw_line!r} — the heredoc is unquoted, so a backtick "
+                    f"is a command substitution"
+                )
+            # The one intentional command substitution is the
+            # schedule-group hash (`$(printf ... | sha256sum | cut ...)`).
+            if "$(" in raw_line and "$(printf" not in raw_line:
+                self.fail(
+                    f"command substitution in the /etc/blitzlog.env heredoc at "
+                    f"line {lineno}: {raw_line!r}"
                 )
 
     def test_blitzlog_env_passes_bash_n(self):

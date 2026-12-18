@@ -36,8 +36,24 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 
-import boto3
-from _env import ephemeral_token_ssm_param, logger
+try:
+    # The AWS-only SDK. The Alicloud bundle does not ship boto3, so
+    # the import is optional: a hard `import boto3` made the whole
+    # handler unimportable there (`ModuleNotFoundError: No module
+    # named 'boto3'`) and every invocation answered 502. Only the
+    # AWS-only paths below (EventBridge Scheduler token refresh)
+    # touch it.
+    import boto3
+except ImportError:  # pragma: no cover - the Alicloud bundle
+    boto3 = None
+
+from _env import (
+    ephemeral_token_ssm_param,
+    is_valid_login,
+    logger,
+    opencode_api_key_param,
+)
+from _errors import BotoCoreError, ClientError
 from _version import get_version
 from auth import (
     get_github_app_token,
@@ -48,10 +64,16 @@ from bot_pool import (
     _update_lock_instance_id,
     acquire_bot_token,
     get_local_llm_config,
+    get_opencode_profile,
     get_telegram_user_id,
 )
-from botocore.exceptions import BotoCoreError, ClientError
 from ec2 import launch_ec2_spot_instance
+from model_select import (
+    ModelSelectionError,
+    load_allowed_providers,
+    load_model_profiles,
+    resolve_selection,
+)
 from provider import get_secrets
 
 # Issue #126: scripts.{assisted,autonomous} now live under
@@ -158,6 +180,46 @@ def extract_event_data(payload: dict) -> dict | None:
     }
 
 
+def _normalize_event(event):
+    """Return the event in the shape the rest of the handler expects.
+
+    AWS hands the handler the API Gateway proxy event: a dict with
+    `body` / `headers` / `isBase64Encoded`.
+
+    Function Compute delivers the request as BYTES, and in two
+    different shapes:
+
+      * an HTTP trigger wraps it in FC's own event envelope —
+        `{"version": "v1", "rawPath": "/", "headers": {...},
+        "body": "<the raw body>", "isBase64Encoded": false}`;
+      * an event invocation (what the API Gateway's `FCEvent`
+        backend does) delivers the bare body and NO headers at all.
+
+    Normalising here keeps the GitHub signature check working on
+    both clouds. The bare-body case has no `X-Hub-Signature-256`,
+    so the signature check fails closed — which is the only safe
+    reading of a request that arrives without its headers.
+    """
+    if isinstance(event, dict):
+        return event
+    if not isinstance(event, (bytes, bytearray, str)):
+        return event
+    raw = event if isinstance(event, str) else event.decode("utf-8", "replace")
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"body": raw, "headers": {}, "isBase64Encoded": False}
+    if isinstance(parsed, dict) and "headers" in parsed and "rawPath" in parsed:
+        return {
+            "body": parsed.get("body", ""),
+            "headers": parsed.get("headers", {}),
+            "isBase64Encoded": parsed.get("isBase64Encoded", False),
+            "httpMethod": parsed.get("method"),
+            "path": parsed.get("rawPath"),
+        }
+    return {"body": raw, "headers": {}, "isBase64Encoded": False}
+
+
 def lambda_handler(event, context):
     logger.info("Lambda invoked")
 
@@ -171,6 +233,8 @@ def lambda_handler(event, context):
     # header.
     if isinstance(event, dict) and event.get("action") == "refresh":
         return _handle_refresh(event)
+
+    event = _normalize_event(event)
 
     raw_body = event.get("body", "")
     logger.info("isBase64Encoded: %s", event.get("isBase64Encoded", False))
@@ -229,6 +293,17 @@ def lambda_handler(event, context):
     repo_full_name = event_data["repo_full_name"]
     sender_login = event_data.get("sender_login", "")
     sender_id = event_data.get("sender_id", "")
+
+    # The login is interpolated into secret-store paths and into the
+    # EC2 user-data bash script, so it is validated before it reaches
+    # either. GitHub only sends valid logins; this is defence in
+    # depth against a forged webhook payload.
+    if sender_login and not is_valid_login(sender_login):
+        logger.error("Rejecting request: invalid sender login %r", sender_login)
+        return {
+            "statusCode": 400,
+            "body": json.dumps({"error": "Invalid sender login"}),
+        }
 
     try:
         github_token = get_github_app_token(repo_full_name)
@@ -293,7 +368,83 @@ def lambda_handler(event, context):
             )
             local_llm = None
 
+    # --- Model + credential resolution (issue #165) -----------------------
+    #
+    # Three levels of model selection (task label > per-user default >
+    # org default) and two levels of credential (per-user > org), bound
+    # by the rule that a credential is only ever used with a model
+    # whose provider matches.
+    #
+    # The local LLM keeps its current TOP precedence — it wins outright
+    # and the chain below does not apply, so existing local-LLM users
+    # see no behaviour change.
+    #
+    # A resolution failure is a CONFIGURATION failure, not a transient
+    # one: fail the webhook fast with an explicit message and launch
+    # nothing. A spot instance that boots with a mismatched
+    # model/credential pair would burn money to deliver the same
+    # message from inside the container.
+    selection = None
+    if not local_llm:
+        user_profile = None
+        if sender_login:
+            try:
+                user_profile = get_opencode_profile(sender_login)
+            except Exception as e:  # noqa: BLE001
+                # The per-user profile is an OPTIONAL enrichment: a
+                # read failure means "no per-user model / no per-user
+                # credential", and the run proceeds on the org default
+                # model + org credential. Failing the webhook here
+                # would take the whole deployment down for one
+                # unreadable parameter.
+                logger.warning(
+                    "Failed to read the opencode profile for %s: %s", sender_login, e
+                )
+                user_profile = None
+        try:
+            selection = resolve_selection(
+                labels=labels,
+                org_model=os.environ.get(
+                    "OPENCODE_MODEL", "minimax-coding-plan/MiniMax-M3.1-Flash"
+                ),
+                org_credential_provider=os.environ.get("OPENCODE_API_KEY_PROVIDER", ""),
+                org_credential_path=opencode_api_key_param(),
+                user_profile=user_profile,
+                user_credential_path=opencode_api_key_param(sender_login),
+                profiles=load_model_profiles(),
+                allowed_providers=load_allowed_providers(),
+                user_login=sender_login,
+            )
+        except ModelSelectionError as e:
+            logger.error(
+                "Model/credential resolution failed for %s#%s: %s",
+                repo_full_name,
+                issue_number,
+                e,
+            )
+            return {
+                "statusCode": 422,
+                "body": json.dumps({"error": str(e)}),
+            }
+        for warning in selection.warnings:
+            logger.warning("Model selection: %s", warning)
+        logger.info(
+            "Resolved model=%s provider=%s source=%s credential=%s",
+            selection.model,
+            selection.provider,
+            selection.source,
+            selection.credential_path,
+        )
+
     def _builder(repo, issue_number, sender_login="", sender_id=""):
+        kwargs = {
+            "local_llm": local_llm,
+            "opencode_model": selection.model if selection else None,
+            "opencode_base_url": selection.base_url if selection else "",
+            "opencode_api_key_ssm_param": (
+                selection.credential_path if selection else ""
+            ),
+        }
         if mode == "assisted":
             return builder(
                 repo,
@@ -303,9 +454,9 @@ def lambda_handler(event, context):
                 bot_name=bot_name,
                 bot_token=bot_token,
                 telegram_user_id=telegram_user_id,
-                local_llm=local_llm,
+                **kwargs,
             )
-        return builder(repo, issue_number, sender_login, sender_id, local_llm=local_llm)
+        return builder(repo, issue_number, sender_login, sender_id, **kwargs)
 
     try:
         instance_id = launch_ec2_spot_instance(

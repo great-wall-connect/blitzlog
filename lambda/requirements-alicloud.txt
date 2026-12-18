@@ -208,9 +208,9 @@ alibabacloud-darabonba-signature-util==0.0.4 \
 alibabacloud-darabonba-string==0.0.4 \
     --hash=sha256:ec6614c0448dadcbc5e466485838a1f8cfdd911135bea739e20b14511270c6f7
     # via alibabacloud-gateway-pop
-alibabacloud-ecs20140526==7.11.6 \
-    --hash=sha256:90ea02717b7d54089174eca9b8c4b7ad5424732fec06373b54388d5e13c1642a \
-    --hash=sha256:c4efe08b3ea18fdade8ba63f4f3ca634d22c6d2775da6d0722998d237e7c36a9
+alibabacloud-ecs20140526==7.12.0 \
+    --hash=sha256:17cc34b683abcc0c39c461b7aa3c181882c0c998571422916c97c56bb41d3d85 \
+    --hash=sha256:839b803a369ba62d727ca0fdc8ccb1a53e1a2606b4311120aa2f32c603d263dc
     # via -r lambda/requirements-alicloud.in
 alibabacloud-endpoint-util==0.0.4 \
     --hash=sha256:a593eb8ddd8168d5dc2216cd33111b144f9189fcd6e9ca20e48f358a739bbf90
@@ -218,16 +218,16 @@ alibabacloud-endpoint-util==0.0.4 \
 alibabacloud-gateway-pop==0.1.3 \
     --hash=sha256:6314f92885d5ddc449716952beabbe9704e3469655a270703397955283676769 \
     --hash=sha256:ae4998fb374f015c93a5728568fa19b53729d0b19a1675e2c6eaae390e5f721a
-    # via alibabacloud-kms20160120
+    # via alibabacloud-ecs20140526
 alibabacloud-gateway-spi==0.0.4 \
     --hash=sha256:0d5256e95d8719da8ec9611b7ffbb12c2d26fdf7ce52c8f64e4e06350731e893 \
     --hash=sha256:73d6e20d65b54eed26d89c19640d3a7572e18c45ecada627f806f5dbe8ed2130
     # via
     #   alibabacloud-gateway-pop
     #   alibabacloud-tea-openapi
-alibabacloud-kms20160120==3.3.1 \
-    --hash=sha256:14c59c4fc36541520e3637cfbd1b42eda90b83a0da4767713971ec6db7e3b699 \
-    --hash=sha256:741db9e271e1c8c9e1d05447b4fad5955675261c8658a96b5e250bb714b9e2ad
+alibabacloud-oos20190601==3.7.0 \
+    --hash=sha256:3ab99311b5402bd5f5433e0388d9ae6f0fff834aa3e8a99c7cea02310261f000 \
+    --hash=sha256:fa11209f8373b7fea3b5f1e6947c7f7069554d7aa43f1381dc97df2021483d63
     # via -r lambda/requirements-alicloud.in
 alibabacloud-openapi-util==0.2.4 \
     --hash=sha256:87022b9dcb7593a601f7a40ca698227ac3ccb776b58cb7b06b8dc7f510995c34 \
@@ -245,7 +245,7 @@ alibabacloud-tea-openapi==0.4.6 \
     --hash=sha256:dafc32401712f5b21c12dc3d05ba887a91ad156d9b49a7662279f9fd90526fb2
     # via
     #   alibabacloud-ecs20140526
-    #   alibabacloud-kms20160120
+    #   alibabacloud-oos20190601
 alibabacloud-tea-util==0.3.15 \
     --hash=sha256:79f78e596f6be03fb9565e34ac45420f3730e52888376cc9713bd07432a4c6cc \
     --hash=sha256:afb3dd8ad5cd2f93804258fbbac4360c050462100499269795ea055c1644e193
@@ -622,12 +622,13 @@ cryptography==50.0.2 \
     #   alibabacloud-openapi-util
     #   alibabacloud-tea-openapi
     #   aliyun-python-sdk-core
+    #   pyopenssl
 darabonba-core==1.0.9 \
     --hash=sha256:1026c965b4c2b48f89995eadad7ab780a03959812c8f8de4670eb44c48e5b179 \
     --hash=sha256:dafe9bc93639ddd9954322df72382b27f51078dbb41c045274a70e59dce57d80
     # via
     #   alibabacloud-ecs20140526
-    #   alibabacloud-kms20160120
+    #   alibabacloud-oos20190601
     #   alibabacloud-tea-openapi
 frozenlist==1.8.0 \
     --hash=sha256:0325024fe97f94c41c08872db482cf8ac4800d80e79222c6b0b7b162d5b13686 \
@@ -1130,6 +1131,10 @@ pyjwt==2.15.1 \
     --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193 \
     --hash=sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8
     # via -r lambda/requirements.in
+pyopenssl==26.5.1 \
+    --hash=sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa \
+    --hash=sha256:4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c
+    # via -r lambda/requirements-alicloud.in
 requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
@@ -1146,8 +1151,10 @@ typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
     # via
+    #   -r lambda/requirements-alicloud.in
     #   aiohttp
     #   aiosignal
+    #   pyopenssl
 tzlocal==5.4.4 \
     --hash=sha256:8dbb8660838688a7b6ba4fed31d18dedf842afb4d47ca050d6d891c2c15f3be4 \
     --hash=sha256:aae09f0126a8a86fa736be266eb4a471380d26a0de3bc14844e7821fee3e2a15

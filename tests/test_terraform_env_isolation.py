@@ -8,7 +8,7 @@ infra/aws/modules/core/iam.tf and assert that:
 - ec2:TerminateInstances is gated on the matching Environment tag
 - Per-env ephemeral SSM params are env-scoped; per-user data (bot pool,
   local LLM config) is env-independent under /blitzlog/users/
-- The user-pool module lives at infra/user-pool/ and creates params under
+- The user-pool module lives at infra/aws/user-pool/ and creates params under
   /blitzlog/users/<login>/telegram/ (no env prefix)
 
 If a refactor accidentally grants cross-env SSM access (e.g. by widening
@@ -28,8 +28,8 @@ EC2_TF = REPO_ROOT / "infra" / "aws" / "modules" / "core" / "ec2.tf"
 ALERTING_TF = REPO_ROOT / "infra" / "aws" / "modules" / "core" / "alerting.tf"
 STORAGE_TF = REPO_ROOT / "infra" / "aws" / "modules" / "core" / "storage.tf"
 LOCALS_TF = REPO_ROOT / "infra" / "aws" / "modules" / "core" / "locals.tf"
-USER_POOL_MAIN = REPO_ROOT / "infra" / "user-pool" / "main.tf"
-USER_POOL_VARS = REPO_ROOT / "infra" / "user-pool" / "variables.tf"
+USER_POOL_MAIN = REPO_ROOT / "infra" / "aws" / "user-pool" / "main.tf"
+USER_POOL_VARS = REPO_ROOT / "infra" / "aws" / "user-pool" / "variables.tf"
 
 
 def _policy_body_for_role(role_resource_name: str, iam_tf: str) -> str:
@@ -238,9 +238,10 @@ class TestEnvNamespacing(unittest.TestCase):
             "TerminateInstances condition must reference var.environment",
         )
 
-    def test_user_pool_lives_under_infra_user_pool(self):
-        """The user-pool module must live at infra/user-pool/ (standalone) and
-        create SSM parameters under the env-independent /blitzlog/users/ namespace."""
+    def test_user_pool_lives_under_infra_aws_user_pool(self):
+        """The AWS user-pool module must live at infra/aws/user-pool/ (standalone)
+        and create SSM parameters under the env-independent /blitzlog/users/
+        namespace."""
         main_tf = USER_POOL_MAIN.read_text()
         vars_tf = USER_POOL_VARS.read_text()
         # No environment variable — user pool is shared across envs.
@@ -557,6 +558,150 @@ class TestEnvNamespacing(unittest.TestCase):
         )
 
 
+class TestModelSelectionTerraform(unittest.TestCase):
+    """Issue #165: the Terraform surface of the three-level model
+    selection.
+
+    - The org's model profiles + approved-provider list reach the
+      Lambda as JSON env vars (the SPOT_INSTANCE_TYPES_JSON precedent).
+    - The EC2 agent role can read the per-user credential namespace.
+    - The user-pool creates the per-user model + credential under the
+      env-independent /blitzlog/users/<login>/opencode/ namespace.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.iam_tf = IAM_TF.read_text()
+        cls.lambda_tf = LAMBDA_TF.read_text()
+        cls.variables_tf = (
+            REPO_ROOT / "infra" / "aws" / "modules" / "core" / "variables.tf"
+        ).read_text()
+        cls.user_pool_main = USER_POOL_MAIN.read_text()
+        cls.user_pool_vars = USER_POOL_VARS.read_text()
+
+    def test_ec2_agent_policy_can_read_user_opencode_credential(self):
+        """The host resolves the buyer's own credential from
+        /blitzlog/users/<login>/opencode/api-key — the EC2 agent role
+        must be able to read it."""
+        body = _policy_body_for_role("ec2_agent_policy", self.iam_tf)
+        self.assertIn(
+            "arn:aws:ssm:*:*:parameter/blitzlog/users/*/opencode/*",
+            body,
+            "EC2 agent policy must allow ssm:GetParameter on "
+            "/blitzlog/users/*/opencode/* (issue #165)",
+        )
+
+    def test_lambda_role_can_read_the_user_opencode_namespace(self):
+        """The Lambda reads the per-user model + credential metadata
+        (never the key material) — the existing users/* grant covers
+        it, but the grant must not have been narrowed."""
+        body = _policy_body_for_role("lambda_policy", self.iam_tf)
+        self.assertIn(
+            "arn:aws:ssm:*:*:parameter/blitzlog/users/*",
+            body,
+            "Lambda policy must allow ssm:GetParameter on /blitzlog/users/*",
+        )
+
+    def test_lambda_wires_the_model_selection_env_vars(self):
+        for env_var, source in (
+            ("OPENCODE_MODEL_PROFILES", "jsonencode(var.opencode_model_profiles)"),
+            (
+                "OPENCODE_ALLOWED_PROVIDERS",
+                "jsonencode(var.opencode_allowed_providers)",
+            ),
+            ("OPENCODE_API_KEY_PROVIDER", "var.opencode_api_key_provider"),
+        ):
+            self.assertIn(
+                env_var,
+                self.lambda_tf,
+                f"lambda.tf must pass {env_var} to the Lambda (issue #165)",
+            )
+            self.assertIn(
+                source,
+                self.lambda_tf,
+                f"{env_var} must be wired from {source}",
+            )
+
+    def test_core_module_declares_the_model_selection_variables(self):
+        for name in (
+            "opencode_model_profiles",
+            "opencode_allowed_providers",
+            "opencode_api_key_provider",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.variables_tf,
+                f"core variables.tf must declare {name} (issue #165)",
+            )
+
+    def test_model_profiles_use_optional_attributes(self):
+        """The profile shape is {model, base_url?, provider?} — the
+        optional() form needs Terraform >= 1.3, so the module's
+        required_version has to allow it."""
+        self.assertIn("optional(string)", self.variables_tf)
+        main_tf = (
+            REPO_ROOT / "infra" / "aws" / "modules" / "core" / "main.tf"
+        ).read_text()
+        self.assertIn('required_version = ">= 1.3"', main_tf)
+
+    def test_both_env_layers_pass_the_model_selection_variables(self):
+        for layer in ("prod", "dev"):
+            layer_main = (REPO_ROOT / "infra" / "aws" / layer / "main.tf").read_text()
+            layer_vars = (
+                REPO_ROOT / "infra" / "aws" / layer / "variables.tf"
+            ).read_text()
+            for name in (
+                "opencode_model_profiles",
+                "opencode_allowed_providers",
+                "opencode_api_key_provider",
+            ):
+                self.assertRegex(
+                    layer_main,
+                    rf"{name}\s*=\s*var\.{name}",
+                    f"infra/aws/{layer}/main.tf must pass {name} to the core module",
+                )
+                self.assertIn(
+                    f'variable "{name}"',
+                    layer_vars,
+                    f"infra/aws/{layer}/variables.tf must declare {name}",
+                )
+
+    def test_user_pool_creates_the_opencode_namespace(self):
+        for name in (
+            "opencode_model",
+            "opencode_api_key",
+            "opencode_api_key_provider",
+            "opencode_base_url",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.user_pool_vars,
+                f"infra/aws/user-pool/variables.tf must declare {name} (issue #165)",
+            )
+        self.assertIn(
+            '"/blitzlog/users/${var.owner_login}/opencode/${each.value}"',
+            self.user_pool_main,
+            "the user-pool must create the params under "
+            "/blitzlog/users/<login>/opencode/",
+        )
+
+    def test_user_opencode_namespace_is_env_independent(self):
+        """The per-user namespace must carry no env prefix — a buyer
+        has one model and one credential, not one per env."""
+        self.assertNotIn(
+            "/blitzlog/${", self.user_pool_main.split("opencode")[1][:2000]
+        )
+
+    def test_only_the_credential_is_a_secure_string(self):
+        """The model id, the provider name and the base URL are
+        configuration; only the key is a secret."""
+        self.assertIn(
+            'opencode_secure_keys = ["api-key"]',
+            self.user_pool_main,
+            "only the api-key parameter may be a SecureString",
+        )
+
+
 class TestAlicloudProviderDispatch(unittest.TestCase):
     """Static analysis tests for the Alicloud Terraform split (issue #126).
 
@@ -593,7 +738,6 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "apigateway.tf": "infra/aws/modules/core/apigateway.tf",
             "oss.tf": "infra/aws/modules/core/storage.tf",
             "mns.tf": "infra/aws/modules/core/alerting.tf",
-            "kms.tf": "infra/aws/modules/core/iam.tf",
             "variables.tf": "infra/aws/modules/core/variables.tf",
             "outputs.tf": "infra/aws/modules/core/outputs.tf",
             "locals.tf": "infra/aws/modules/core/locals.tf",
@@ -613,6 +757,27 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
                 f"{filename} must reference its AWS analogue ({aws_analogue}) "
                 f"in the top-of-file comment block, so a reader knows the mapping.",
             )
+
+    def test_the_cmk_lives_in_the_bootstrap_stack(self):
+        """The CMK that encrypts the OOS parameters is owned by the
+        bootstrap stack.
+
+        It cannot live in the per-env module: the CI deploy role is
+        created by the bootstrap, and a role cannot be granted access
+        to a key that does not exist yet — so a CMK created by the
+        per-env stack could only ever be reached through a wildcard
+        grant on `key/*`.
+        """
+        path = self.ALICLOUD_BOOTSTRAP / "kms.tf"
+        self.assertTrue(
+            path.exists(),
+            f"{path} must exist — the bootstrap stack owns the CMK",
+        )
+        self.assertIn(
+            'resource "alicloud_kms_key" "secrets"',
+            path.read_text(),
+            "the bootstrap stack must create the CMK",
+        )
 
     def test_alicloud_dev_prod_have_no_count_gated_module(self):
         """The per-cloud directory layout removes the need for
@@ -652,20 +817,19 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
     def test_alicloud_dev_prod_terraform_tfvars_example_exists(self):
         """The per-env tfvars.example must exist for the operator to copy from.
 
-        The release workflow's `terraform plan` step requires
-        `<provider>.tfvars` to exist (it fails fast if not). The
-        operator copies the `.tfvars.example` to the actual tfvars
-        file. Same convention as the AWS path.
+        The operator copies `terraform.tfvars.example` to
+        `terraform.tfvars` — the name Terraform auto-loads from the
+        stack directory. Same convention as the AWS path.
         """
         for layer_dir, env in (
             (self.ALICLOUD_DEV, "dev"),
             (self.ALICLOUD_PROD, "prod"),
         ):
-            example = layer_dir / "alicloud.tfvars.example"
+            example = layer_dir / "terraform.tfvars.example"
             self.assertTrue(
                 example.exists(),
-                f"infra/alicloud/{env}/alicloud.tfvars.example must exist "
-                f"as the template the operator copies to alicloud.tfvars",
+                f"infra/alicloud/{env}/terraform.tfvars.example must exist "
+                f"as the template the operator copies to terraform.tfvars",
             )
 
     def test_alicloud_bootstrap_exists(self):
@@ -714,9 +878,12 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
                     break
             i += 1
         block = fc[start : i + 1]
-        self.assertIn(
-            'BLITZLOG_PROVIDER     = "alicloud"',
+        # Whitespace-insensitive: `terraform fmt` realigns the `=`
+        # in the block, so pinning the exact padding would break on
+        # a reformat that changes nothing semantic.
+        self.assertRegex(
             block,
+            r'BLITZLOG_PROVIDER\s*=\s*"alicloud"',
             f'environment_variables must set BLITZLOG_PROVIDER = "alicloud"; got:\n{block}',
         )
 
@@ -790,15 +957,18 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "deploy job working-directory must use the provider prefix",
         )
 
-    def test_release_workflow_refuses_alicloud_deploy(self):
-        """No workflow may apply Alicloud resources — deliberately, not by omission.
+    def test_release_workflow_gates_alicloud_deploy(self):
+        """No workflow may apply Alicloud resources by accident.
 
-        The Alicloud tree ships and validates in CI so the aws/alicloud
-        segmentation is visible to contributors, but nothing may reach a
-        real Alicloud account until the per-cloud structure is on main. The
-        deploy job's `Validate provider` step is a hard stop: an operator who
-        sets `vars.BLITZLOG_PROVIDER=alicloud` gets a loud, actionable message
-        rather than a partial apply.
+        Issue #125: the Alicloud deploy is now IMPLEMENTED (deploy
+        role, OSS backend wiring, KMS-backed TF_VAR render), so the
+        deploy job's `Validate provider` step no longer refuses it
+        outright — it refuses it unless the operator has explicitly
+        opted in via the ENABLE_ALICLOUD_DEPLOY repo variable.
+
+        The opt-in matters because the Alicloud path reaches a REAL
+        account: a stray `vars.BLITZLOG_PROVIDER=alicloud` must not
+        apply to it by accident.
 
         `terraform-apply-dev.yml` needs no such guard because it is
         hardcoded to `infra/aws/dev` — it cannot reach an Alicloud stack at all.
@@ -807,7 +977,7 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         deploy_idx = text.find("deploy:\n")
         body = text[deploy_idx:]
         self.assertIn(
-            "FATAL: Alicloud deploy is disabled by design.",
+            "FATAL: the Alicloud deploy is gated off.",
             body,
             "the deploy job must refuse BLITZLOG_PROVIDER=alicloud with an "
             "actionable message",
@@ -819,68 +989,64 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "BLITZLOG_PROVIDER must default to 'aws' so the common path "
             "never touches the guard",
         )
+        # And the Alicloud path must be opt-in, not opt-out.
+        self.assertIn(
+            "ENABLE_ALICLOUD_DEPLOY",
+            body,
+            "the Alicloud deploy must be gated on the ENABLE_ALICLOUD_DEPLOY "
+            "repo variable — it reaches a real account",
+        )
 
-    def test_aws_plan_uses_ssm_env_not_a_tfvars_file(self):
-        """The AWS plan must NOT require a `-var-file`.
+    def test_plan_uses_store_env_not_a_tfvars_file(self):
+        """Neither plan branch may require a `-var-file`.
 
-        Every AWS variable arrives as `TF_VAR_*` from the "Render TF_VAR_*
-        env from SSM" step, so the plan needs no tfvars file. And
-        `<provider>.tfvars` is gitignored (see .gitignore's `*.tfvars`), so
-        it can never exist in a fresh CI checkout.
+        Every variable arrives as `TF_VAR_*` from the "Render TF_VAR_*
+        env from SSM" (AWS) / "from OOS" (Alicloud) step, so the plan
+        needs no tfvars file. And `*.tfvars` is gitignored (see
+        .gitignore's `*.tfvars`), so it can never exist in a fresh CI
+        checkout.
 
         #126 made `-var-file` unconditional with a FATAL when absent, which
         failed the AWS deploy with "FATAL: aws.tfvars not found" on the
         first release run — even though SSM had already supplied every
-        variable. The AWS branch must call `terraform plan` bare, exactly
-        as the pre-#126 workflow did.
+        variable. The Alicloud branch grew the same shape in #125 and had
+        the same flaw. The plan step must call `terraform plan` bare on
+        both paths; an operator's local `terraform.tfvars` is auto-loaded
+        by Terraform from the stack directory.
         """
         text = self.RELEASE_YML.read_text()
         deploy_idx = text.find("deploy:\n")
         body = text[deploy_idx:]
-
-        # The AWS branch must plan without -var-file.
-        self.assertRegex(
-            body,
-            r'if\s+\[\s*"\$\{BLITZLOG_PROVIDER\}"\s*=\s*"aws"\s*\];\s*then\s*\n\s*'
-            r"terraform plan -no-color -input=false -out=tfplan",
-            "the AWS branch of the plan step must run `terraform plan` with "
-            "no -var-file — the SSM render already supplied every variable",
-        )
-
-    def test_alicloud_plan_requires_its_tfvars_file(self):
-        """The Alicloud branch must still require `-var-file`.
-
-        There is no SSM-backed `TF_VAR_*` render for Alicloud yet (Phase 5),
-        so the operator's `alicloud.tfvars` is the source of config. Keeping
-        the FATAL there preserves that path's ergonomics without touching
-        the AWS one.
-        """
-        text = self.RELEASE_YML.read_text()
-        deploy_idx = text.find("deploy:\n")
-        body = text[deploy_idx:]
-        self.assertIn(
-            "${BLITZLOG_PROVIDER}.tfvars",
-            body,
-            "the plan step must still reference the per-provider tfvars file",
+        plan_match = re.search(r"(?ms)- name: terraform plan\b.*?(?=\n\s*-\s|\Z)", body)
+        self.assertIsNotNone(plan_match, "the deploy job must have a plan step")
+        plan_block = plan_match.group(0)
+        self.assertNotIn(
+            "-var-file=",
+            plan_block,
+            "the plan step must not pass a -var-file — in CI the file is "
+            "always missing (it is gitignored) and the values come from "
+            "the render steps",
         )
         self.assertIn(
-            '-var-file="${TFVARS_FILE}"',
-            body,
-            "the non-AWS branch must pass -var-file",
-        )
-        self.assertRegex(
-            body,
-            r"elif\s+\[\s*-f\s+\"\$\{TFVARS_FILE\}\"\s*\]",
-            "the non-AWS branch must test for the tfvars file before using it",
+            "terraform plan -no-color -input=false -out=tfplan",
+            plan_block,
+            "the plan step must run bare on both paths",
         )
 
     def test_release_workflow_picks_oss_backend_for_alicloud(self):
         """The `terraform init` step must switch backends based on
         `BLITZLOG_PROVIDER`. AWS uses S3 + ap-east-1; Alicloud uses
-        OSS + cn-hangzhou.
+        OSS + the Alicloud region.
 
         Without the switch, the Alicloud apply would try to
         initialise an S3 backend (wrong cloud).
+
+        Issue #125: the Alicloud region is now a VARIABLE, defaulting
+        to cn-hongkong — the region the real state bucket lives in.
+        The previous literal (`cn-hangzhou`) named a region that is
+        not the bucket's, which fails with "Authorization header is
+        invalid" rather than a clear "no such bucket": an OSS bucket
+        name is globally unique but its REGION is not.
         """
         text = self.RELEASE_YML.read_text()
         deploy_idx = text.find("deploy:\n")
@@ -891,9 +1057,15 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "terraform init step must reference TF_BACKEND_BUCKET_OSS for the Alicloud path",
         )
         self.assertIn(
-            "region=cn-hangzhou",
+            '-backend-config="region=${ALICLOUD_REGION}"',
             body,
-            "terraform init step must use cn-hangzhou as the OSS backend region",
+            "terraform init step must pass the Alicloud region as a variable",
+        )
+        self.assertIn(
+            "vars.ALICLOUD_REGION || 'cn-hongkong'",
+            body,
+            "the Alicloud region default must be cn-hongkong — the region "
+            "the state bucket actually lives in",
         )
 
     # ------------------------------------------------------------------
@@ -1062,8 +1234,8 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "ecs.tf must set security_group_name on alicloud_security_group",
         )
 
-        # kms.tf: key_state -> status
-        kms = code_lines(module_dir / "kms.tf")
+        # kms.tf: key_state -> status (the bootstrap owns the CMK)
+        kms = code_lines(self.ALICLOUD_BOOTSTRAP / "kms.tf")
         self.assertNotIn(
             'key_state              = "Enabled"',
             "\n".join(kms),
@@ -1178,9 +1350,11 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "filemd5 trigger must hash `${var.lambda_requirements}`",
         )
         self.assertIn(
-            "-r ${path.module}/../../../../lambda/${var.lambda_requirements}",
+            "-r /src/${var.lambda_requirements}",
             fc,
-            "pip install -r must read `${var.lambda_requirements}`",
+            "pip install -r must read `${var.lambda_requirements}` — the "
+            "bundle is built in a container, where the requirements file "
+            "is mounted at /src",
         )
 
     def test_apigateway_uses_fcv3(self):
@@ -1221,16 +1395,19 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         `oss:GetObject` on the function-code object key — without
         this the function cannot fetch its own zip on cold start.
 
-        The grant is scoped to `${bucket}/${fc_code_object_key}`
-        (exact path) to keep blast radius minimal.
+        The grant is scoped to this env's `fc-code/` prefix: the key
+        carries the code version (see `local.fc_code_object_key`), so
+        it is not one exact path any more, but the prefix still keeps
+        the blast radius to this env's own code.
         """
         ram = (self.ALICLOUD_MODULE / "ram.tf").read_text()
         self.assertIn(
-            "${local.agent_logs_bucket_arn}/${local.fc_code_object_key}",
+            "${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*",
             ram,
-            "ram.tf must grant oss:GetObject on the per-env FC code object key "
-            "(local.agent_logs_bucket_arn/local.fc_code_object_key). Without "
-            "this, alicloud_fcv3_function fails to fetch its own code at cold start.",
+            "ram.tf must grant oss:GetObject on the per-env FC code prefix "
+            "(${local.agent_logs_bucket_arn}/fc-code/${var.environment}/*). "
+            "Without this, alicloud_fcv3_function fails to fetch its own "
+            "code at cold start.",
         )
         self.assertIn(
             "oss:GetObject",
@@ -1238,18 +1415,129 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "ram.tf must grant oss:GetObject for the FC code download",
         )
 
-    def test_terraform_pinned_to_1_16_6(self):
+    def test_the_fc_code_key_carries_the_code_version(self):
+        """FC pulls the zip from OSS when the function's code
+        REFERENCE changes. A fixed key means the reference never
+        changes: the zip is re-uploaded in place and the function
+        keeps running the code it was created with.
+
+        That is not hypothetical — the base64 padding fix sat in the
+        repository and in OSS while the webhook kept answering
+        "GitHub App auth failed: Incorrect padding", because the
+        apply re-uploaded the zip under the same key and the
+        function's codeChecksum never moved.
+        """
+        locals_tf = (self.ALICLOUD_MODULE / "locals.tf").read_text()
+        self.assertIn(
+            'fc_code_object_key = "fc-code/${var.environment}/${local.lambda_code_version}/function.zip"',
+            locals_tf,
+            "the FC code key must carry the code version, or a code "
+            "change never reaches the running function",
+        )
+        self.assertIn(
+            "lambda_code_version = md5(",
+            locals_tf,
+            "the code version must be a hash of the bundle's sources",
+        )
+
+    def test_ecs_agent_policy_grants_put_object_for_its_own_env_prefix(self):
+        """Issue #125: the ECS agent role must allow `oss:PutObject`
+        on `${var.environment}/*`.
+
+        This is the RAM half of the log-upload contract: the upload
+        code (lambda/scripts/alicloud/{autonomous,assisted}.py)
+        prefixes keys with `$BLITZLOG_ENV/`, and this grant must match
+        that prefix. If a future refactor narrows the resource
+        pattern to e.g. a hard-coded `prod/*` literal, the upload
+        silently fails (swallowed by `|| true`).
+
+        The AWS-side analogue is the
+        `s3:PutObject` grant on
+        `${data.aws_s3_bucket.agent_logs.arn}/${var.environment}/*`
+        asserted by `TestEnvNamespacing`.
+        """
+        ram = (self.ALICLOUD_MODULE / "ram.tf").read_text()
+        self.assertIn(
+            "oss:PutObject",
+            ram,
+            "ecs_agent_policy must include oss:PutObject — without it, the "
+            "watchdog's `blitzlog_oss_put ... /var/log/backend-bootstrap.log "
+            "...` upload fails with AccessDenied and is silently swallowed "
+            "by `|| true`.",
+        )
+        self.assertIn(
+            "${local.agent_logs_bucket_arn}/${var.environment}/*",
+            ram,
+            "ecs_agent_policy must grant on "
+            "${local.agent_logs_bucket_arn}/${var.environment}/* — the "
+            "log-upload code prefixes keys with $BLITZLOG_ENV/, so this is "
+            "the path the runtime actually uses.",
+        )
+
+    def test_ecs_agent_policy_grants_delete_object_for_bot_pool_locks(self):
+        """Issue #125: the watchdog releases the bot-pool lock with
+        `blitzlog_oss_rm` when the agent container exits.
+
+        Without `oss:DeleteObject` the lock is never released and the
+        same bot can never be picked up by the next run — a deadlock
+        that is invisible until the pool is exhausted.
+
+        The AWS-side analogue is the `s3:DeleteObject` grant on
+        `bot-pool-locks/*` in infra/aws/modules/core/iam.tf.
+        """
+        ram = (self.ALICLOUD_MODULE / "ram.tf").read_text()
+        self.assertIn(
+            "oss:DeleteObject",
+            ram,
+            "ecs_agent_policy must include oss:DeleteObject — the watchdog "
+            "releases the bot-pool lock with `blitzlog_oss_rm` and the "
+            "upload would fail with AccessDenied (swallowed by `|| true`).",
+        )
+        self.assertIn(
+            "${local.agent_logs_bucket_arn}/bot-pool-locks/*",
+            ram,
+            "the delete grant must be scoped to bot-pool-locks/* — the "
+            "AWS-side analogue grants s3:DeleteObject on exactly that path.",
+        )
+
+    def test_ecs_agent_policy_grants_list_objects_for_lock_probe(self):
+        """Issue #125: the assisted-mode bootstrap probes for a
+        previous session's metadata.json with `blitzlog_oss_ls`, and
+        the watchdog's lock release checks whether the lock object
+        still exists.
+
+        The AWS-side analogue is the `s3:ListBucket` grant with a
+        `bot-pool-locks/*` prefix condition.
+        """
+        ram = (self.ALICLOUD_MODULE / "ram.tf").read_text()
+        self.assertIn(
+            "oss:ListObjects",
+            ram,
+            "ecs_agent_policy must include oss:ListObjects — the "
+            "assisted-mode session-restore probe uses `blitzlog_oss_ls`.",
+        )
+        self.assertIn(
+            '"oss:prefix" = "bot-pool-locks/*"',
+            ram,
+            "the list grant must be scoped to the bot-pool-locks/* prefix, "
+            "matching the AWS-side s3:ListBucket condition.",
+        )
+
+    def test_terraform_pinned_to_1_17_1(self):
         """Every workflow that installs Terraform + mise.toml must
-        use the same version (1.16.6). A drift between them causes
+        use the same version (1.17.1). A drift between them causes
         `terraform init` to silently re-pick a different provider
         set on CI vs local.
+
+        Issue #191 bumped the pin from 1.16.6 to 1.17.1 so CI runs
+        the same Terraform that wrote the migrated state files.
         """
         # mise.toml
         mise_toml = (self.REPO_ROOT / "mise.toml").read_text()
         self.assertIn(
-            'terraform = "1.16.6"',
+            'terraform = "1.17.1"',
             mise_toml,
-            'mise.toml must pin terraform = "1.16.6"',
+            'mise.toml must pin terraform = "1.17.1"',
         )
 
         # workflows
@@ -1260,16 +1548,17 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
         ):
             text = (self.REPO_ROOT / wf_rel).read_text()
             self.assertIn(
-                "terraform_version: 1.16.6",
+                "terraform_version: 1.17.1",
                 text,
-                f"{wf_rel} must install terraform_version 1.16.6",
+                f"{wf_rel} must install terraform_version 1.17.1",
             )
-            # Old pin must be gone.
-            self.assertNotIn(
-                "terraform_version: 1.9.8",
-                text,
-                f"{wf_rel} must not still pin terraform 1.9.8",
-            )
+            # Old pins must be gone.
+            for stale in ("terraform_version: 1.9.8", "terraform_version: 1.16.6"):
+                self.assertNotIn(
+                    stale,
+                    text,
+                    f"{wf_rel} must not still pin {stale.split(': ')[1]}",
+                )
 
     def test_mise_tf_plan_points_at_real_dir(self):
         """The mise `tf-plan` / `tf-apply` tasks used to point at
@@ -1318,7 +1607,7 @@ class TestAwsProviderV6(unittest.TestCase):
     AWS_BOOTSTRAP = REPO_ROOT / "infra" / "aws" / "bootstrap"
     AWS_DEV = REPO_ROOT / "infra" / "aws" / "dev"
     AWS_PROD = REPO_ROOT / "infra" / "aws" / "prod"
-    USER_POOL = REPO_ROOT / "infra" / "user-pool"
+    USER_POOL = REPO_ROOT / "infra" / "aws" / "user-pool"
     SCRUMMASTER = REPO_ROOT / "infra" / "scrummaster"
     README = REPO_ROOT / "README.md"
 
@@ -1490,6 +1779,110 @@ class TestAwsProviderV6(unittest.TestCase):
             "- AWS provider ~> 6.0",
             self.README.read_text(),
             "README prerequisites must list the AWS provider 6.x series",
+        )
+
+
+class TestAlicloudModelSelectionTerraform(unittest.TestCase):
+    """Issue #204: the Alicloud tree carries the same three-level
+    model-selection surface as the AWS one — the org knobs reach the
+    function, both env layers pass them, the user pool creates the
+    per-user namespace, and the ECS agent role can read the per-user
+    credential the host resolves."""
+
+    @classmethod
+    def setUpClass(cls):
+        core = REPO_ROOT / "infra" / "alicloud" / "modules" / "core"
+        pool = REPO_ROOT / "infra" / "alicloud" / "user-pool"
+        cls.core_vars = (core / "variables.tf").read_text()
+        cls.fc_tf = (core / "function_compute.tf").read_text()
+        cls.ram_tf = (core / "ram.tf").read_text()
+        cls.dev_main = (
+            REPO_ROOT / "infra" / "alicloud" / "dev" / "main.tf"
+        ).read_text()
+        cls.prod_main = (
+            REPO_ROOT / "infra" / "alicloud" / "prod" / "main.tf"
+        ).read_text()
+        cls.pool_main = (pool / "main.tf").read_text()
+        cls.pool_vars = (pool / "variables.tf").read_text()
+
+    def test_core_module_declares_the_model_selection_variables(self):
+        for name in (
+            "opencode_model_profiles",
+            "opencode_allowed_providers",
+            "opencode_api_key_provider",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.core_vars,
+                f"the Alicloud core module must declare {name} (issue #204)",
+            )
+
+    def test_the_function_wires_the_model_selection_env_vars(self):
+        for env_var, source in (
+            ("OPENCODE_MODEL_PROFILES", "jsonencode(var.opencode_model_profiles)"),
+            (
+                "OPENCODE_ALLOWED_PROVIDERS",
+                "jsonencode(var.opencode_allowed_providers)",
+            ),
+            ("OPENCODE_API_KEY_PROVIDER", "var.opencode_api_key_provider"),
+        ):
+            self.assertIn(
+                env_var,
+                self.fc_tf,
+                f"function_compute.tf must pass {env_var} to the function "
+                "(issue #204)",
+            )
+            self.assertIn(
+                source,
+                self.fc_tf,
+                f"{env_var} must be wired from {source}",
+            )
+
+    def test_both_env_layers_pass_the_model_selection_variables(self):
+        for layer, text in (("dev", self.dev_main), ("prod", self.prod_main)):
+            for name in (
+                "opencode_model_profiles",
+                "opencode_allowed_providers",
+                "opencode_api_key_provider",
+            ):
+                self.assertRegex(
+                    text,
+                    rf"{name}\s*=\s*var\.{name}",
+                    f"infra/alicloud/{layer}/main.tf must pass {name} to the "
+                    "core module",
+                )
+
+    def test_the_user_pool_creates_the_opencode_namespace(self):
+        for name in (
+            "opencode_model",
+            "opencode_api_key",
+            "opencode_api_key_provider",
+            "opencode_base_url",
+        ):
+            self.assertIn(
+                f'variable "{name}"',
+                self.pool_vars,
+                f"the Alicloud user-pool must declare {name} (issue #204)",
+            )
+        self.assertIn(
+            'resource "alicloud_oos_secret_parameter" "opencode"',
+            self.pool_main,
+            "the Alicloud user-pool must create the per-user opencode " "namespace",
+        )
+        self.assertIn(
+            "${local.user_root}/opencode/${each.value}",
+            self.pool_main,
+            "the opencode parameters must land under "
+            "blitzlog/users/<login>/opencode/",
+        )
+
+    def test_the_agent_role_can_read_the_user_opencode_credential(self):
+        self.assertIn(
+            "blitzlog/users/*/opencode/*",
+            self.ram_tf,
+            "the ECS agent role must be able to read the per-user opencode "
+            "credential — the host resolves the buyer's own key from there "
+            "(issue #204)",
         )
 
 
