@@ -386,6 +386,34 @@ class TestAlicloudOidcSubjectIsNotDoubled(unittest.TestCase):
                 "local — it is what caused the doubled subject",
             )
 
+    def test_the_packer_role_trusts_the_ecs_service(self):
+        """The packer role's TRUST policy must let the ECS service
+        assume it.
+
+        The Alicloud bake attaches the packer role to the build
+        instance (the template's `ecs_ram_role_name`), and the ECS API
+        checks two things when a role is passed to an instance: the
+        caller may pass it (the `ram:PassRole` grant) AND the role's
+        trust policy allows the service to assume it. Without the
+        second, the launch fails with
+
+            ErrorCode: InvalidUser.PassRoleForbidden
+            Message: The RAM user does not have the privilege to pass
+                     a RAM role.
+
+        This is the mirror of the AWS side's
+        `Service = "ec2.amazonaws.com"` statement in
+        infra/aws/bootstrap/packer-role.tf.
+        """
+        self.assertIn(
+            'Service = ["ecs.aliyuncs.com"]',
+            self.packer,
+            "the Alicloud packer role's trust policy must allow the ECS "
+            "service to assume it — the bake attaches that role to the "
+            "build instance, and the ECS API refuses the launch with "
+            "InvalidUser.PassRoleForbidden otherwise",
+        )
+
     def test_the_subject_matches_the_real_claim(self):
         """Alicloud's RAM does not use the AWS condition keys for an
         OIDC token — the claims live under `oidc:aud` / `oidc:iss` /
@@ -504,6 +532,17 @@ class TestAlicloudDeployRoleExists(unittest.TestCase):
             "ram:CreateRole",
             "ram:AttachPolicy",
             "ram:PassRole",
+            # The provider reads the SLS project's POLICY before it
+            # does anything else with `alicloud_log_project`, so
+            # without this the plan fails with
+            # "GetProjectPolicy Failed!!! ... Unauthorized".
+            "log:GetProject*",
+            # ... and the logstore's metering mode on every refresh of
+            # `alicloud_log_store`.
+            "log:GetLogStore*",
+            # ... and the logstore's index, which has its own verbs.
+            "log:GetIndex",
+            "log:CreateIndex",
         ):
             self.assertIn(
                 action,
@@ -983,6 +1022,30 @@ class TestAlicloudBakeEipIsOwnedByTheBakeJob(unittest.TestCase):
             self.template,
             "the bake must pass the EIP to the builder — it is the "
             "instance's only public address",
+        )
+
+    def test_the_packer_role_can_write_the_oos_encrypted_parameter(self):
+        """An OOS encrypted parameter is a KMS secret
+        (`secret/oos/<parameter path>`), so the publish is a
+        PutSecretValue on that secret — the key grant alone leaves it
+        denied (run 50069444939: Kms.SecretFailed /
+        Forbidden.NoPermission)."""
+        for action in (
+            "kms:CreateSecret",
+            "kms:PutSecretValue",
+            "kms:GetSecretValue",
+            "kms:DescribeSecret",
+        ):
+            self.assertIn(
+                action,
+                self.policy,
+                f"the packer role must grant {action} — the OOS publish "
+                "writes the KMS secret behind the parameter, not the key",
+            )
+        self.assertIn(
+            "secret/oos/blitzlog/*",
+            self.policy,
+            "the KMS secret grant must be scoped to this project's OOS " "parameters",
         )
 
 
