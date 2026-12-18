@@ -22,9 +22,38 @@ oss2
 alibabacloud_oos20190601
 alibabacloud_ecs20140526
 
-# `cryptography` is capped at <44 by the SHARED requirements.in — the
-# Function Compute runtime's glibc is older than the build machine's,
-# so cryptography's manylinux_2_34 wheels (v44 and up) do not load
-# there. The cap is shared rather than per-cloud because the
-# development environment installs both bundles and pip cannot
-# satisfy two exact pins of the same package in one environment.
+# `cryptography` is bounded in the SHARED requirements.in, but the
+# reason the Alicloud bundle can carry a recent version at all is
+# the BUILD: it resolves wheels in a container whose glibc matches the
+# Function Compute runtime (see
+# infra/alicloud/modules/core/function_compute.tf), so pip picks the
+# manylinux_2_28 wheels the runtime can load instead of the newest
+# ones the build host would accept.
+#
+# `typing-extensions` is pinned explicitly rather than left to
+# aiohttp (which needs it transitively via oss2): aiohttp declares the
+# dependency only under `python_version < "3.13"`, so a lock compiled
+# by a newer Python drops the pin — and the runtime (python3.12)
+# needs it. Without the explicit line the lock is only correct when
+# compiled by the 3.12 toolchain, which is a property of the build
+# machine, not of the runtime.
+typing-extensions
+#
+# `pyOpenSSL` shadows the Function Compute runtime's PREINSTALLED
+# pyOpenSSL 23.x, and it has to: the runtime's copy reads the legacy
+# OpenSSL constants off cryptography's CFFI binding —
+# `cryptography.hazmat.bindings.openssl.binding.Binding().lib` — and
+# cryptography 49 dropped them with the OpenSSL 3 switch.
+#
+# The Alibaba SDK imports it on the way in: oss2 -> aliyunsdkcore ->
+# the vendored requests -> urllib3.contrib.pyopenssl ->
+# `import OpenSSL.SSL`. The runtime's pyOpenSSL 23.x then dies with
+#
+#   AttributeError: module 'lib' has no attribute 'GEN_EMAIL'
+#
+# which is not an ImportError, so the vendored requests' `except
+# ImportError: pass` does not catch it, the handler module fails to
+# initialize, and EVERY invocation answers 502. pyOpenSSL 26.x dropped
+# the legacy binding for cryptography >= 49, so shipping it here is
+# what makes cryptography 50 usable on the FC runtime.
+pyOpenSSL
