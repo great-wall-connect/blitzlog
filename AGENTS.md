@@ -90,7 +90,7 @@ The plumbing for this is in three places (issue #119):
 ## Implementation Standards
 
 1. **Read the issue** — Fetch full issue body and comments from GitHub API before starting
-2. **Single purpose** — Each issue = one feature or fix; no bundled changes
+2. **Single purpose** — Each issue = one feature or fix; no bundled changes (see *Issue and PR hygiene* below for how to group a multi-failure fix)
 3. **Tests required** — All new code must have tests (unit, integration, or e2e as appropriate)
 4. **No breaking changes** — Unless explicitly requested in the issue
 5. **Preserve coding style** — Match existing code conventions in the target repo
@@ -99,6 +99,20 @@ The plumbing for this is in three places (issue #119):
 > The former rule 7 ("`infra/scrummaster/*` is operator hosting — blitzlog-agent runs must not modify anything under it") was **removed** when the Scrummaster moved from a standalone stack at `infra/scrummaster/` into `infra/aws/modules/core/scrummaster.tf` (epic #134, skeleton #135). The Scrummaster is part of the core deployment surface — CI owns it, and blitzlog agents maintain it like any other Terraform. Note that its instance is a pet with `prevent_destroy = true` and `disable_api_termination = true`; flipping either guard is a deliberate operator act, not a routine edit.
 
 The `### Carve-out for infra/scrummaster/` subsection under **Trigger Labels** above is unaffected — that rule governs who may apply the `autonomous` / `assisted` labels, not who may edit the files.
+
+## Issue and PR hygiene
+
+**Group by outcome, not by symptom.** One PR per theme, not one per error message. A debugging session that surfaces several failures in the same component — three missing IAM grants across two role files, say — is *one* PR, because "the pipeline is green" is the unit of work the operator asked for. Ticketing each stack trace separately turns one fix into a queue of reviews nobody asked for.
+
+Rule 2 ("single purpose") forbids bundling *unrelated* changes into one issue. It is not a mandate to split one outcome into N tickets.
+
+The failure mode is not hypothetical: one 24-hour stretch produced 7 PRs, 4 issues and 2 scratch branches, where 3 PRs and 1 issue would have covered the same work. Four of those PRs — including a draft opened only to exercise a fix — served a single goal, "the Alicloud leg runs green", that one PR would have delivered.
+
+**Keep verification scaffolding out of the PR list.** A probe branch, a throwaway apply, a WIP PR used to exercise a fix — all of that stays local, or is a workflow run. Scratch that becomes a PR is a review obligation the operator never asked for, and it reads exactly like work in flight.
+
+**Close what a design change invalidates.** When a later decision makes an earlier PR redundant, close it in the same session and delete its branch. A PR left conflicting and stale is indistinguishable from active work, so it gets reviewed as if it were.
+
+**`Closes #N` only works when `#N` is an issue.** A pull request's own number is not an issue — `Closes #214` in PR #214 closes nothing, and the defect it was meant to record has no issue at all. Check the number before writing the line.
 
 ## Terraform
 
