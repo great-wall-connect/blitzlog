@@ -242,20 +242,65 @@ resource "alicloud_ram_policy" "packer_build" {
         ]
       },
       {
+        # The bake publishes the image id to the OOS Parameter Store,
+        # and that parameter is encrypted with the account's CMK — the
+        # same key the deploy role reads (published as the plain OOS
+        # parameter `blitzlog/shared/kms-key-id`). Writing it needs
+        # the KMS verbs on THAT key; without them the publish step
+        # fails with
+        #
+        #   ERROR: SDK.ServerError
+        #   ErrorCode: Kms.SecretFailed
+        #
+        # Scoped to the one key: the bake can use the secrets CMK and
+        # nothing else in the account's key space.
+        Sid    = "AllowKMSKeyUseForOOSPublish"
+        Effect = "Allow"
+        Action = [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:GenerateDataKey",
+          "kms:DescribeKey",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}",
+        ]
+      },
+      {
         # The build instance needs to attach its own RAM role.
         Sid    = "AllowPassRoleForPackerInstance"
         Effect = "Allow"
         Action = [
           "ram:PassRole",
         ]
-        # A RAM policy names a role `acs:ram:::role/<name>` — no
-        # region, no account id. That is the form the ECS API's
-        # PassRole check matches; the role's own `arn` attribute
-        # (`acs:ram::<account-id>:role/<name>`) is a different string.
-        Resource = [
-          "acs:ram:::role/${alicloud_ram_role.packer_build.role_name}",
-          alicloud_ram_role.packer_build.arn,
-        ]
+        # The wildcard, not a resource-scoped grant.
+        #
+        # A resource-scoped grant was tried first and the ECS API
+        # refused the launch anyway:
+        #
+        #   ErrorCode: InvalidUser.PassRoleForbidden
+        #   Message: The RAM user does not have the privilege to pass a
+        #            RAM role.
+        #
+        # The grant was on the role's own ARN
+        # (`acs:ram::<account-id>:role/blitzlog-packer-build-role`) plus
+        # the account-less form `acs:ram:::role/<name>` — and the
+        # account holds exactly that (verified against the account with
+        # `aliyun ram GetPolicy`), so the refusal was not drift. The
+        # documented grant for attaching an instance RAM role uses the
+        # wildcard:
+        #
+        #   https://help.aliyun.com/zh/ecs/user-guide/attach-an-instance-ram-role-to-an-ecs-instance
+        #
+        #   { "Effect": "Allow", "Action": "ram:PassRole", "Resource": "*" }
+        #
+        # The deploy role's own ram:PassRole grant uses the wildcard for
+        # the same reason.
+        #
+        # Blast radius: the packer role can pass a role that already
+        # exists — it holds no ram:CreateRole / ram:AttachPolicy, so it
+        # cannot mint one for itself.
+        Resource = ["*"]
       },
     ]
   })

@@ -303,6 +303,40 @@ resource "alicloud_ram_policy" "deploy" {
           "log:DeleteLogStore",
           "log:ListLogStores",
           "log:ListShards",
+          # The provider reads (and manages) the project's and the
+          # logstore's own sub-resources on every refresh, and each of
+          # those is a separate RAM verb:
+          #
+          #   log:GetProjectPolicy   (the project's policy)
+          #   log:GetLogStoreMeteringMode / log:GetLogStoreMultimodalConfiguration
+          #
+          # Without them `terraform plan` fails with
+          #   "GetProjectPolicy Failed!!! ... Unauthorized" /
+          #   "GetLogStoreMeteringMode Failed!!! ... Unauthorized".
+          #
+          # The families are granted with a wildcard rather than one
+          # verb at a time: the provider's surface for these two
+          # resources moves with every provider release, and a missing
+          # verb only shows up as a failed plan (and another CI round
+          # trip). The wildcards stop at the project / logstore
+          # boundary — the log-DATA verbs (log:PostLogs, log:GetLogs)
+          # are not covered, so the role cannot write or read the
+          # logs themselves.
+          #
+          # The blast radius is the same as the grants above: this
+          # role can already create and delete log projects and
+          # logstores outright, so managing their sub-resources cannot
+          # need a wider scope.
+          "log:GetProject*",
+          "log:SetProject*",
+          "log:UpdateProject*",
+          "log:DeleteProject*",
+          "log:ListProject*",
+          "log:GetLogStore*",
+          "log:SetLogStore*",
+          "log:UpdateLogStore*",
+          "log:DeleteLogStore*",
+          "log:ListLogStore*",
           # The provider reads a resource's tags on every refresh.
           "log:ListTagResources",
         ]
