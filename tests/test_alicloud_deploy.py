@@ -2076,5 +2076,63 @@ class TestAlicloudBundleIsBuiltForTheRuntimeGlibc(unittest.TestCase):
             )
 
 
+class TestAlicloudLockSurvivesANewerCompiler(unittest.TestCase):
+    """aiohttp declares typing-extensions only under
+    `python_version < "3.13"`, so a lock compiled by a newer Python
+    drops the pin — and the runtime (python3.12) needs it. CI installs
+    with --require-hashes, where an unpinned transitive requirement is
+    a hard error:
+
+        ERROR: In --require-hashes mode, all requirements must have
+        their versions pinned with ==. These do not:
+            typing_extensions>=4.4 ... (from aiohttp==3.14.5)
+
+    So the pin has to be in the lock whatever Python compiled it: the
+    dependency is declared explicitly rather than left to aiohttp's
+    marker.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lock = _read(ALICLOUD_REQUIREMENTS_TXT)
+        cls.manifest = _read(ALICLOUD_REQUIREMENTS_IN)
+
+    def test_the_lock_pins_typing_extensions(self):
+        self.assertIn(
+            "typing-extensions==",
+            self.lock,
+            "the Alicloud lock must pin typing-extensions — the runtime "
+            "is python3.12 and aiohttp needs it there, so a lock without "
+            "the pin fails the --require-hashes install outright",
+        )
+
+    def test_the_manifest_declares_typing_extensions_explicitly(self):
+        """The pin has to survive a compile by a Python that does not
+        need it — an explicit requirement does, aiohttp's marker does
+        not."""
+        self.assertRegex(
+            self.manifest,
+            r"(?m)^typing-extensions$",
+            "lambda/requirements-alicloud.in must declare typing-extensions "
+            "explicitly — as a transitive dependency it disappears from "
+            "any lock compiled by Python 3.13+",
+        )
+
+    def test_cryptography_is_not_capped_below_44(self):
+        """The Function Compute glibc floor used to be a version cap
+        (`cryptography<44`) in the shared requirements. It is enforced
+        by the bundle build now, so a cap below 44 would freeze the
+        dependency for no reason."""
+        shared = _read(SHARED_REQUIREMENTS_IN)
+        for cap in re.findall(r"(?m)^cryptography<\s*([\d.]+)", shared):
+            self.assertGreaterEqual(
+                tuple(int(part) for part in cap.split(".")),
+                (44,),
+                "the Function Compute glibc floor is enforced by the "
+                "bundle build (infra/alicloud/modules/core/"
+                "function_compute.tf), not by a version cap",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
