@@ -242,20 +242,94 @@ resource "alicloud_ram_policy" "packer_build" {
         ]
       },
       {
+        # The bake publishes the image id to the OOS Parameter Store,
+        # and that parameter is encrypted with the account's CMK — the
+        # same key the deploy role reads (published as the plain OOS
+        # parameter `blitzlog/shared/kms-key-id`).
+        #
+        # Necessary but NOT sufficient: the write is authorized against
+        # the KMS SECRET behind the parameter, not against the key. See
+        # AllowKMSSecretForOOSPublish below.
+        Sid    = "AllowKMSKeyUseForOOSPublish"
+        Effect = "Allow"
+        Action = [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:GenerateDataKey",
+          "kms:DescribeKey",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:key/${alicloud_kms_key.secrets.id}",
+        ]
+      },
+      {
+        # An OOS encrypted parameter is a KMS secret named
+        # `secret/oos/<parameter path>`, and writing one is a
+        # PutSecretValue on THAT secret. With only the key grant above
+        # applied, the publish step still failed (run 50069444939,
+        # 2026-12-17):
+        #
+        #   ERROR: SDK.ServerError
+        #   ErrorCode: Kms.SecretFailed
+        #   Message: Failed to operate kms secret. Code:
+        #            Forbidden.NoPermission, msg: This operation for
+        #            acs:kms:<region>:<account>:secret/oos/blitzlog/dev/
+        #            agent-ami-id-ecs-ubuntu is forbidden by permission
+        #            system.
+        #
+        # `kms:CreateSecret` cannot be name-scoped — the KMS action
+        # table puts it on the account's secret container — so this
+        # grant lets the bake create secrets in the region. It is
+        # needed because OOS creates the secret on a parameter's first
+        # write.
+        Sid    = "AllowKMSSecretForOOSPublish"
+        Effect = "Allow"
+        Action = [
+          "kms:CreateSecret",
+          "kms:PutSecretValue",
+          "kms:GetSecretValue",
+          "kms:DescribeSecret",
+        ]
+        Resource = [
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret",
+          "acs:kms:${var.alicloud_region}:${data.alicloud_account.current.id}:secret/oos/blitzlog/*",
+        ]
+      },
+      {
         # The build instance needs to attach its own RAM role.
         Sid    = "AllowPassRoleForPackerInstance"
         Effect = "Allow"
         Action = [
           "ram:PassRole",
         ]
-        # A RAM policy names a role `acs:ram:::role/<name>` — no
-        # region, no account id. That is the form the ECS API's
-        # PassRole check matches; the role's own `arn` attribute
-        # (`acs:ram::<account-id>:role/<name>`) is a different string.
-        Resource = [
-          "acs:ram:::role/${alicloud_ram_role.packer_build.role_name}",
-          alicloud_ram_role.packer_build.arn,
-        ]
+        # The wildcard, not a resource-scoped grant.
+        #
+        # A resource-scoped grant was tried first and the ECS API
+        # refused the launch anyway:
+        #
+        #   ErrorCode: InvalidUser.PassRoleForbidden
+        #   Message: The RAM user does not have the privilege to pass a
+        #            RAM role.
+        #
+        # The grant was on the role's own ARN
+        # (`acs:ram::<account-id>:role/blitzlog-packer-build-role`) plus
+        # the account-less form `acs:ram:::role/<name>` — and the
+        # account holds exactly that (verified against the account with
+        # `aliyun ram GetPolicy`), so the refusal was not drift. The
+        # documented grant for attaching an instance RAM role uses the
+        # wildcard:
+        #
+        #   https://help.aliyun.com/zh/ecs/user-guide/attach-an-instance-ram-role-to-an-ecs-instance
+        #
+        #   { "Effect": "Allow", "Action": "ram:PassRole", "Resource": "*" }
+        #
+        # The deploy role's own ram:PassRole grant uses the wildcard for
+        # the same reason.
+        #
+        # Blast radius: the packer role can pass a role that already
+        # exists — it holds no ram:CreateRole / ram:AttachPolicy, so it
+        # cannot mint one for itself.
+        Resource = ["*"]
       },
     ]
   })
