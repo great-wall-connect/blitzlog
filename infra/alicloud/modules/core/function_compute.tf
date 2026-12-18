@@ -97,93 +97,64 @@ resource "null_resource" "lambda_build" {
       # (e.g., cryptography's `_cffi_backend.cpython-312-*.so`) link against
       # the wrong Python ABI and fail to import at function runtime.
       #
-      PYTHON_BIN=""
-      if [ -d "$HOME/.local/share/mise/installs/python" ]; then
-        PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
-      fi
-      if [ -z "$PYTHON_BIN" ]; then
-        PYTHON_BIN="$(command -v python3.12 || true)"
-      fi
-      if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
-        echo "FATAL: Python 3.12 not found. Install via 'apt install python3.12' or 'mise install'." >&2
-        exit 1
-      fi
-      rm -rf ${path.module}/build ${path.module}/.build-venv
-      mkdir -p ${path.module}/build
+      # THE WHEELS MUST MATCH THE RUNTIME, NOT THE HOST — and for the
+      # Function Compute runtime that means the GLIBC FLOOR, not just the
+      # architecture. `pip install` resolves the newest wheel the BUILD
+      # HOST accepts: on a modern Linux host that is cryptography's
+      # manylinux_2_34 wheel, whose `_rust.abi3.so` needs GLIBC_2.34.
+      # The FC runtime's glibc is older, and the import dies with
+      #
+      #   ImportError: /code/cryptography/hazmat/bindings/_rust.abi3.so:
+      #   version `GLIBC_2.34' not found
+      #
+      # The requirement file's hash list covers every platform's wheel, so
+      # the install SUCCEEDS and the breakage only shows up as a function
+      # that 502s on every request. A macOS build host is the same failure
+      # one step earlier ("invalid ELF header" — the wheel is a Mach-O
+      # dylib).
+      #
+      # So the bundle is always built in a container whose glibc matches
+      # the runtime: `python:3.12-bullseye` is Debian 11 / glibc 2.31, and
+      # pip there resolves the manylinux_2_28 wheels — the newest ones the
+      # FC runtime can load. The image is deliberately NOT
+      # `python:3.12-slim` (Debian 12 / glibc 2.36), which would resolve
+      # the manylinux_2_34 wheel and reintroduce the failure above.
+      #
+      # Building in a container also makes the bundle independent of the
+      # build host: a macOS laptop and a CI runner produce the same wheels.
+      #
+      # Docker only accepts absolute bind-mount sources, and the local-exec
+      # runs in the root module's directory (where `path.module` is
+      # relative), so the paths are resolved to absolute ones first.
+      MODULE_ABS="$(cd "${path.module}" && pwd)"
+      REPO_ABS="$(cd "$${MODULE_ABS}/../../../../" && pwd)"
+      BUILD_ABS="$${MODULE_ABS}/build"
+      rm -rf "$${BUILD_ABS}"
+      mkdir -p "$${BUILD_ABS}"
       # Copy the whole lambda/ source dir as a package; the FC runtime
       # imports the handler as `lambda.handler.lambda_handler` (same
       # entrypoint as AWS Lambda).
-      cp -r ${path.module}/../../../../lambda ${path.module}/build/
+      cp -r "$${REPO_ABS}/lambda" "$${BUILD_ABS}/"
       # The bootstrap heredoc reads packages/whisper-stt-shim/server.py
       # via `lambda/_env.py::_load_shim_source()` which looks for the file
       # at `lambda/packages/whisper-stt-shim/server.py` inside the zip.
-      mkdir -p ${path.module}/build/lambda/packages/whisper-stt-shim
-      cp ${path.module}/../../../../packages/whisper-stt-shim/server.py \
-         ${path.module}/build/lambda/packages/whisper-stt-shim/
-      # THE WHEELS MUST MATCH THE RUNTIME, NOT THE HOST. The function
-      # runs on linux/x86_64 (the Lambda default architecture), and
-      # `pip install` picks the wheel for the PLATFORM IT RUNS ON — so a
-      # bundle built on a macOS laptop carries macOS wheels, and the
-      # Linux runtime then dies at import with
-      #
-      #   ImportError: /code/cryptography/hazmat/bindings/_rust.abi3.so:
-      #   invalid ELF header
-      #
-      # (the wheel is a Mach-O dylib). The requirement file's hash list
-      # covers every platform's wheel, so the install SUCCEEDS and the
-      # breakage only shows up as a function that 502s on every request.
-      #
-      # On Linux — every CI deploy — the host IS the target platform and
-      # the plain install below is right. Anywhere else the wheels are
-      # built in a container, so they are Linux ones whatever the host is.
-      if [ "$(uname -s)" != "Linux" ]; then
-        echo "Building the bundle's wheels for linux/amd64 in a container (host: $(uname -s)/$(uname -m))"
-        command -v docker >/dev/null 2>&1 || {
-          echo "FATAL: docker is required to build the bundle on a non-Linux host — the function runs on linux/x86_64, and a host-native build would package macOS wheels. Install Docker, or apply from a Linux machine / from CI." >&2
-          exit 1
-        }
-        # `--user` keeps the output owned by the operator: the next apply
-        # has to be able to delete it.
-        docker run --rm \
-          --platform linux/amd64 \
-          --user "$(id -u):$(id -g)" \
-          -e HOME=/tmp \
-          -v ${path.module}/../../../../lambda:/src:ro \
-          -v ${path.module}/build:/out \
-          python:3.12-slim \
-          pip install --no-cache-dir -r /src/${var.lambda_requirements} -t /out
-        rm -rf ${path.module}/.build-venv
-      else
-        # Python-resolution ladder: the project pins python = "3.12" in
-        # mise.toml, so the canonical interpreter is whatever mise
-        # installed at ~/.local/share/mise/installs/python/3.12.*. Prefer
-        # it over `command -v python3.12` because PATH is fragile — a bare
-        # `uv python install 3.12` (which produces a python without
-        # `ensurepip._bundled` AND whose venvs resolve their stdlib to
-        # `/install`) will shadow the mise interpreter and break the
-        # `python -m venv`. Order:
-        #   1. mise-managed python 3.12 (project canonical pin).
-        #   2. system python3.12 (apt install python3.12 — last resort).
-        #   3. fail loudly.
-        PYTHON_BIN=""
-        if [ -d "$HOME/.local/share/mise/installs/python" ]; then
-          PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
-        fi
-        if [ -z "$PYTHON_BIN" ]; then
-          PYTHON_BIN="$(command -v python3.12 || true)"
-        fi
-        if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
-          echo "FATAL: Python 3.12 not found. Install via 'mise install' or 'apt install python3.12'." >&2
-          exit 1
-        fi
-        # `--without-pip` skips ensurepip (which fails on bare pythons
-        # that don't ship the bundled wheel), then get-pip.py bootstraps pip
-        # from PyPI regardless of the interpreter's ensurepip state.
-        "$PYTHON_BIN" -m venv --without-pip ${path.module}/.build-venv
-        curl -sS https://bootstrap.pypa.io/get-pip.py | ${path.module}/.build-venv/bin/python3
-        ${path.module}/.build-venv/bin/pip install --no-cache-dir -r ${path.module}/../../../../lambda/${var.lambda_requirements} -t ${path.module}/build/
-        rm -rf ${path.module}/.build-venv
-      fi
+      mkdir -p "$${BUILD_ABS}/lambda/packages/whisper-stt-shim"
+      cp "$${REPO_ABS}/packages/whisper-stt-shim/server.py" \
+         "$${BUILD_ABS}/lambda/packages/whisper-stt-shim/"
+      command -v docker >/dev/null 2>&1 || {
+        echo "FATAL: docker is required to build the Alicloud bundle — the wheels have to be resolved against the Function Compute runtime's glibc, not the build host's. Install Docker, or apply from CI." >&2
+        exit 1
+      }
+      # `--user` keeps the output owned by the operator: the next apply
+      # has to be able to delete it.
+      docker run --rm \
+        --platform linux/amd64 \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp \
+        -v "$${REPO_ABS}/lambda:/src:ro" \
+        -v "$${BUILD_ABS}:/out" \
+        python:3.12-bullseye \
+        pip install --no-cache-dir -r /src/${var.lambda_requirements} -t /out
     EOT
   }
 }

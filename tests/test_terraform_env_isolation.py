@@ -1350,9 +1350,11 @@ class TestAlicloudProviderDispatch(unittest.TestCase):
             "filemd5 trigger must hash `${var.lambda_requirements}`",
         )
         self.assertIn(
-            "-r ${path.module}/../../../../lambda/${var.lambda_requirements}",
+            "-r /src/${var.lambda_requirements}",
             fc,
-            "pip install -r must read `${var.lambda_requirements}`",
+            "pip install -r must read `${var.lambda_requirements}` — the "
+            "bundle is built in a container, where the requirements file "
+            "is mounted at /src",
         )
 
     def test_apigateway_uses_fcv3(self):

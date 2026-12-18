@@ -99,12 +99,15 @@ jobs:
       # `infra/aws/modules/core/build/`, so we can't share artifacts
       # between the two jobs.
       #
-      # This command mirrors the local-exec in
-      # `infra/aws/modules/core/lambda.tf` and uses the same
-      # Python-resolution ladder (mise → system python3.12 → fail
-      # loudly) plus the same `--without-pip` + get-pip.py bootstrap
-      # so the build never depends on `ensurepip._bundled`. See the
-      # lambda.tf `local-exec` comment block for the rationale.
+      # This command mirrors the local-exec in the per-cloud core module
+      # (infra/aws/modules/core/lambda.tf, and
+      # infra/alicloud/modules/core/function_compute.tf for the Alicloud
+      # leg). The AWS leg uses the Python-resolution ladder (mise →
+      # system python3.12 → fail loudly) plus the same `--without-pip` +
+      # get-pip.py bootstrap so the build never depends on
+      # `ensurepip._bundled`; the Alicloud leg builds in a container
+      # instead, because its wheels have to match the Function Compute
+      # runtime's glibc rather than the runner's.
       - name: Pre-build Lambda bundle
         env:
           BLITZLOG_PROVIDER: ${{ env.BLITZLOG_PROVIDER }}
@@ -115,17 +118,6 @@ jobs:
           BUILD_DIR: ${{ env.BLITZLOG_PROVIDER == 'alicloud' && 'infra/alicloud/modules/core/build' || 'infra/aws/modules/core/build' }}
         run: |
           set -euo pipefail
-          PYTHON_BIN=""
-          if [ -d "$HOME/.local/share/mise/installs/python" ]; then
-            PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
-          fi
-          if [ -z "$PYTHON_BIN" ]; then
-            PYTHON_BIN="$(command -v python3.12 || true)"
-          fi
-          if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
-            echo "FATAL: Python 3.12 not found. Install via 'mise install' or 'apt install python3.12'." >&2
-            exit 1
-          fi
           MODULE_DIR="infra/${BLITZLOG_PROVIDER}/modules/core"
           BUILD_DIR="${MODULE_DIR}/build"
           VENV_DIR="${MODULE_DIR}/.build-venv"
@@ -134,16 +126,63 @@ jobs:
           cp -r lambda "$BUILD_DIR"/
           mkdir -p "$BUILD_DIR/lambda/packages/whisper-stt-shim"
           cp packages/whisper-stt-shim/server.py "$BUILD_DIR/lambda/packages/whisper-stt-shim/"
-          "$PYTHON_BIN" -m venv --without-pip "$VENV_DIR"
-          curl -sS https://bootstrap.pypa.io/get-pip.py | "$VENV_DIR/bin/python3"
-          # ${LAMBDA_REQUIREMENTS_FILE:-requirements-aws.txt} lets the
-          # Alicloud job flip this to requirements-alicloud.txt without
-          # touching the script body. The alibaba SDKs (oss2,
-          # alibabacloud_oos20190601, alibabacloud_ecs20140526) belong
-          # to requirements-alicloud.txt and are NOT shipped to the AWS
-          # deploy.
-          "$VENV_DIR/bin/pip" install --no-cache-dir -r "lambda/${LAMBDA_REQUIREMENTS_FILE:-requirements-aws.txt}" -t "$BUILD_DIR"
-          rm -rf "$VENV_DIR"
+          if [ "$BLITZLOG_PROVIDER" = "alicloud" ]; then
+            # The Alicloud bundle has to be built against the Function
+            # Compute runtime's glibc, not the runner's. `pip install`
+            # resolves the newest wheel the BUILD HOST accepts, and on a
+            # modern runner that is cryptography's manylinux_2_34 wheel,
+            # whose _rust.abi3.so needs GLIBC_2.34 — which the FC
+            # runtime does not have. The function then dies at import
+            # with "version `GLIBC_2.34' not found", and because the
+            # requirements file hashes every platform's wheel, the
+            # install itself succeeds and the breakage only shows up as
+            # a function that 502s on every request.
+            #
+            # python:3.12-bullseye is Debian 11 / glibc 2.31, so pip
+            # there resolves the manylinux_2_28 wheels — the newest ones
+            # the FC runtime can load. It is deliberately NOT
+            # python:3.12-slim (Debian 12 / glibc 2.36), which would
+            # resolve the manylinux_2_34 wheel and reintroduce the
+            # failure above. See
+            # infra/alicloud/modules/core/function_compute.tf.
+            command -v docker >/dev/null 2>&1 || {
+              echo "FATAL: docker is required to build the Alicloud bundle — the wheels must match the Function Compute runtime's glibc, not the runner's." >&2
+              exit 1
+            }
+            docker run --rm \
+              --platform linux/amd64 \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -v "$PWD/lambda:/src:ro" \
+              -v "$PWD/$BUILD_DIR:/out" \
+              python:3.12-bullseye \
+              pip install --no-cache-dir -r "/src/$LAMBDA_REQUIREMENTS_FILE" -t /out
+          else
+            PYTHON_BIN=""
+            if [ -d "$HOME/.local/share/mise/installs/python" ]; then
+              PYTHON_BIN="$(ls -d "$HOME/.local/share/mise/installs/python"/3.12.*/bin/python3 2>/dev/null | sort -V | tail -1)"
+            fi
+            if [ -z "$PYTHON_BIN" ]; then
+              PYTHON_BIN="$(command -v python3.12 || true)"
+            fi
+            if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+              echo "FATAL: Python 3.12 not found. Install via 'mise install' or 'apt install python3.12'." >&2
+              exit 1
+            fi
+            # `--without-pip` skips ensurepip (which fails on bare pythons
+            # that don't ship the bundled wheel), then get-pip.py bootstraps pip
+            # from PyPI regardless of the interpreter's ensurepip state.
+            "$PYTHON_BIN" -m venv --without-pip "$VENV_DIR"
+            curl -sS https://bootstrap.pypa.io/get-pip.py | "$VENV_DIR/bin/python3"
+            # ${LAMBDA_REQUIREMENTS_FILE:-requirements-aws.txt} lets the
+            # Alicloud job flip this to requirements-alicloud.txt without
+            # touching the script body. The alibaba SDKs (oss2,
+            # alibabacloud_oos20190601, alibabacloud_ecs20140526) belong
+            # to requirements-alicloud.txt and are NOT shipped to the AWS
+            # deploy.
+            "$VENV_DIR/bin/pip" install --no-cache-dir -r "lambda/${LAMBDA_REQUIREMENTS_FILE:-requirements-aws.txt}" -t "$BUILD_DIR"
+            rm -rf "$VENV_DIR"
+          fi
 
       - name: Install Terraform
         uses: hashicorp/setup-terraform@v4

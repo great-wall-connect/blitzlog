@@ -34,6 +34,18 @@ ALICLOUD_BOOTSTRAP = os.path.join(REPO_ROOT, "infra/alicloud/bootstrap")
 ALICLOUD_DEV = os.path.join(REPO_ROOT, "infra/alicloud/dev")
 ALICLOUD_PROD = os.path.join(REPO_ROOT, "infra/alicloud/prod")
 
+FUNCTION_COMPUTE_TF = os.path.join(
+    REPO_ROOT, "infra/alicloud/modules/core/function_compute.tf"
+)
+
+TERRAFORM_APPLY_DEV_YML = os.path.join(
+    REPO_ROOT, ".github/workflows/terraform-apply-dev.yml"
+)
+
+SHARED_REQUIREMENTS_IN = os.path.join(REPO_ROOT, "lambda/requirements.in")
+ALICLOUD_REQUIREMENTS_IN = os.path.join(REPO_ROOT, "lambda/requirements-alicloud.in")
+ALICLOUD_REQUIREMENTS_TXT = os.path.join(REPO_ROOT, "lambda/requirements-alicloud.txt")
+
 # The REAL values for the blitzlog Alicloud account. These are the
 # constants that must agree everywhere.
 STATE_BUCKET = "gwc-infra-tf-state"
@@ -1945,6 +1957,122 @@ class TestAlicloudFunctionLogging(unittest.TestCase):
                 self.deploy_role,
                 f"the CI deploy role must hold {action} — the per-env "
                 "stacks create the function's SLS project and logstore",
+            )
+
+
+class TestAlicloudBundleIsBuiltForTheRuntimeGlibc(unittest.TestCase):
+    """The Alicloud bundle's wheels must match the Function Compute
+    runtime's glibc — not the build host's.
+
+    `pip install` resolves the newest wheel the BUILD HOST accepts. On
+    a modern Linux host (CI runs on Ubuntu 26.04) that is
+    cryptography's manylinux_2_34 wheel, whose `_rust.abi3.so` needs
+    GLIBC_2.34; the FC runtime's glibc is older, and the function dies
+    at import with
+
+        ImportError: /code/cryptography/hazmat/bindings/_rust.abi3.so:
+        version `GLIBC_2.34' not found
+
+    The requirements file hashes every platform's wheel, so the install
+    SUCCEEDS and the breakage only shows up as a function that 502s on
+    every request. The build therefore has to resolve wheels in a
+    container whose glibc matches the runtime: `python:3.12-bullseye`
+    (Debian 11 / glibc 2.31) resolves the manylinux_2_28 wheels — the
+    newest ones the FC runtime can load.
+
+    `python:3.12-slim` is Debian 12 / glibc 2.36 and resolves the
+    manylinux_2_34 wheel: the exact failure this class exists to
+    prevent, in a place that looks like the fix.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.terraform = _read(FUNCTION_COMPUTE_TF)
+        cls.release = _read(RELEASE_YML)
+        cls.apply_dev = _read(TERRAFORM_APPLY_DEV_YML)
+
+    @staticmethod
+    def _commands(text):
+        """The text with its comment lines dropped.
+
+        The rationale for these choices is written in comments that
+        NAME the images they warn against, so the assertions below
+        have to look at what the build actually runs.
+        """
+        return "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("#")
+        )
+
+    def test_the_terraform_build_uses_the_bullseye_image(self):
+        self.assertIn(
+            "python:3.12-bullseye",
+            self._commands(self.terraform),
+            "the Alicloud bundle must be built in a container whose glibc "
+            "matches the Function Compute runtime's — bullseye is glibc "
+            "2.31, so pip resolves the manylinux_2_28 wheels the runtime "
+            "can load",
+        )
+
+    def test_the_terraform_build_does_not_use_a_modern_glibc_image(self):
+        self.assertNotIn(
+            "python:3.12-slim",
+            self._commands(self.terraform),
+            "python:3.12-slim is Debian 12 / glibc 2.36 — pip there "
+            "resolves cryptography's manylinux_2_34 wheel, which needs "
+            "GLIBC_2.34 and does not load on the Function Compute runtime",
+        )
+
+    def test_the_terraform_build_never_resolves_against_the_host(self):
+        """A host-native build resolves against the HOST's glibc, which
+        is exactly the thing that has to not happen. The container
+        branch is the only branch."""
+        commands = self._commands(self.terraform)
+        self.assertNotIn(
+            "uname -s",
+            commands,
+            "the bundle build must not branch on the host OS — every host "
+            "has to resolve wheels against the runtime's glibc",
+        )
+        self.assertNotIn(
+            "get-pip.py",
+            commands,
+            "the host-side pip bootstrap belonged to the host-native "
+            "build; the container brings its own pip",
+        )
+
+    def test_the_ci_prebuild_uses_the_bullseye_image(self):
+        for name, text in (
+            ("release.yml", self.release),
+            ("terraform-apply-dev.yml", self.apply_dev),
+        ):
+            commands = self._commands(text)
+            self.assertIn(
+                "python:3.12-bullseye",
+                commands,
+                f"{name}: the Alicloud pre-build must resolve wheels in "
+                "the bullseye container, not on the runner",
+            )
+            self.assertNotIn(
+                "python:3.12-slim",
+                commands,
+                f"{name}: python:3.12-slim is glibc 2.36 — it resolves "
+                "the manylinux_2_34 wheel that the Function Compute "
+                "runtime cannot load",
+            )
+
+    def test_the_ci_prebuild_branches_on_the_provider(self):
+        """The AWS bundle still builds on the host: the AWS Lambda
+        runtime is AL2023 (glibc 2.34), which is new enough for the
+        newest wheels. Only the Alicloud leg needs the container."""
+        for name, text in (
+            ("release.yml", self.release),
+            ("terraform-apply-dev.yml", self.apply_dev),
+        ):
+            self.assertIn(
+                'if [ "$BLITZLOG_PROVIDER" = "alicloud" ]; then',
+                self._commands(text),
+                f"{name}: the pre-build must pick the container build for "
+                "the Alicloud provider and the host build for AWS",
             )
 
 
