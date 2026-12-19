@@ -189,9 +189,12 @@ def test_poll_loop_rewrites_credential_files_when_ssm_value_changes(
         touch "{aws_shim}/new_marker"
         # Wait for the loop to land on the new value. Waiting on the
         # observable state (rather than sleeping a fixed amount) keeps
-        # the test deterministic when the machine is under load.
+        # the test deterministic when the machine is under load — and it
+        # has to be BOTH credential files: the loop writes them one after
+        # the other, and stopping it between the two writes would leave
+        # the second file on the old token (issue #224).
         for _ in $(seq 1 200); do
-            if grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null && grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
             sleep 0.05
         done
         # Stop the loop. We use `kill -0` to confirm the subshell is
@@ -487,9 +490,12 @@ def test_poll_loop_applies_a_held_back_token_once_it_becomes_usable(
         sleep 0.4
         # GitHub finishes granting access to the new token.
         touch "{ok_marker}"
-        # Wait for the token to be applied.
+        # Wait for the token to be applied — in BOTH credential files.
+        # The loop writes them one after the other, and stopping it
+        # between the two writes would leave the gh hosts file on the
+        # old token (issue #224).
         for _ in $(seq 1 200); do
-            if grep -q "ghp_token_v2_new" "{git_creds}"; then break; fi
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null && grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
             sleep 0.05
         done
         if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
@@ -540,8 +546,11 @@ def test_poll_loop_applies_the_token_unverified_when_no_repo_is_known(
             0.05
         sleep 0.3
         touch "{aws_shim}/new_marker"
+        # Wait for BOTH credential files. The loop writes them one after
+        # the other, and stopping it between the two writes would leave
+        # the second file on the old token (issue #224).
         for _ in $(seq 1 200); do
-            if grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null && grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
             sleep 0.05
         done
         if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
@@ -691,8 +700,11 @@ def test_poll_loop_does_not_report_a_change_when_the_token_is_unchanged(
         # Now simulate the Lambda's refresh: the shim starts returning
         # the new value once the marker exists.
         touch "{marker}"
+        # Wait for BOTH credential files. The loop writes them one after
+        # the other, and stopping it between the two writes would leave
+        # the second file on the old token (issue #224).
         for _ in $(seq 1 200); do
-            if grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null && grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
             sleep 0.05
         done
         if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
