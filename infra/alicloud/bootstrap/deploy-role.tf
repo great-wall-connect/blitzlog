@@ -93,6 +93,28 @@ resource "alicloud_ram_policy" "deploy" {
           # updates it when the function's code changes.
           "fc:GetTrigger",
           "fc:UpdateTrigger",
+          # ... and CREATES one when the stack declares a new trigger,
+          # and DELETES one when it is removed. The FC v3 API
+          # (fc:2023-03-30, which is what `alicloud_fcv3_trigger`
+          # calls) renamed the v1 verbs above: the v3 calls are
+          # `fc:CreateTrigger` / `fc:DeleteTrigger`, not
+          # `fc:CreateFunctionTrigger` / `fc:DeleteFunctionTrigger`.
+          #
+          # The missing create verb stayed invisible for as long as
+          # the stack declared only ONE trigger (the webhook): CI
+          # only ever MODIFIED it, and `fc:UpdateTrigger` was
+          # granted. The moment the stack declared a second trigger
+          # (issue #201's token-refresh timer), the apply failed
+          # with
+          #
+          #   403 AccessDenied: the caller is not authorized to
+          #   perform 'fc:CreateTrigger' on resource
+          #   'acs:fc:<region>:<account>:functions/<fn>/triggers/<name>'
+          #
+          # — and the dev stack was left without the trigger, so the
+          # token-refresh sweep never fired. Grant the v3 verbs too.
+          "fc:CreateTrigger",
+          "fc:DeleteTrigger",
           "apigateway:CreateApi",
           "apigateway:DeleteApi",
           "apigateway:ModifyApi",

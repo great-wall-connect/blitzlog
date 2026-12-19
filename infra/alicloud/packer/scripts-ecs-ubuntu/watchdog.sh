@@ -524,8 +524,11 @@ if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
         # Issue #164: hand the credential files to the container's uid. A
         # bind mount preserves the source's ownership, so a root-owned
         # 0600 file would be unreadable from inside a container that
-        # does not run as root. The poll loop's rewrites truncate these
-        # files in place, so the ownership survives every refresh.
+        # does not run as root. The poll loop REPLACES these files on
+        # every refresh (a rename, so a reader never sees a
+        # half-written token), and it copies this ownership onto the
+        # replacement — a renamed file is a new inode, so the
+        # ownership does not carry over by itself.
         chown -R "$BLITZLOG_CONTAINER_UID:$BLITZLOG_CONTAINER_GID" \
             /root/.git-credentials.d "/root/gh-config/${INSTANCE_ID}"
     fi

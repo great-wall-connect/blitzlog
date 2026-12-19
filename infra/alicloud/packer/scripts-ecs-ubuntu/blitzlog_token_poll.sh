@@ -20,8 +20,10 @@
 #
 # This library is sourced by watchdog.sh. The poll loop:
 #   * re-reads the OOS parameter every 5 min
-#   * if the value differs from the last seen value, rewrites the
-#     bind-mounted credential files in place
+#   * if the value differs from the last seen value, replaces the
+#     bind-mounted credential files atomically (a rename, not an
+#     in-place rewrite — see _bl_tokenpoll_commit) and announces the
+#     swap only once BOTH files hold the new token
 #   * logs the observed token's iat/exp, and says so LOUDLY when that
 #     token is expired or about to expire — the symptom of a dead
 #     refresh sweep (if the FC timer trigger stops firing, the value
@@ -41,9 +43,9 @@
 # (`aliyun oos GetSecretParameter`). The two CLIs differ in the flag
 # names, in the JSON envelope and in the credential chain, so the read
 # is the only part that could not be shared — the verification, the
-# logging and the credential-file rewrite are deliberately identical
-# to the AWS behaviour so an operator who knows one knows the other.
-#
+# logging and the credential-file swap are deliberately identical to
+# the AWS behaviour so an operator who knows one knows the other.
+
 # Public API — called by watchdog.sh:
 #   blitzlog_start_token_poll_loop <param_name> <region> <git_creds_path> <gh_hosts_yml_path> [poll_interval_seconds]
 #
@@ -63,8 +65,8 @@
 #   exercised from a unit test).
 #
 #   NOTE: this writes to STDOUT (via the caller's `log()`, which tees
-#   to the watchdog's log file and to stdout). That is deliberate —
-#   the watchdog's log file is where an operator looks. It is also why no
+#   to the watchdog's log file and to stdout). That is deliberate — the
+#   watchdog's log file is where an operator looks. It is also why no
 #   caller may wrap a function that logs in a `$(...)` command
 #   substitution: the captured stdout would swallow the log line into
 #   the captured value. See _bl_tokenpoll_sync_token below.
@@ -158,37 +160,166 @@ _bl_tokenpoll_token_usable() {
     [ "$code" = "200" ]
 }
 
-# _bl_tokenpoll_write_git_creds <token> <git_creds_path>
-#   Overwrite the git-credential-store file with the new token. The
-#   git credential helper re-reads the file on every `git push`, so
-#   this single in-place rewrite is enough — no in-container code
-#   changes, no inotify, no signals.
-_bl_tokenpoll_write_git_creds() {
-    local token="$1" path="$2"
-    mkdir -p "$(dirname "$path")"
-    printf 'https://x-access-token:%s@github.com\n' "$token" > "$path"
-    chmod 600 "$path"
+# _bl_tokenpoll_git_creds_content <token>
+#   The exact content of the git-credential-store file. Single-sourced
+#   so the format the container's credential helper parses cannot drift
+#   between the writers.
+_bl_tokenpoll_git_creds_content() {
+    printf 'https://x-access-token:%s@github.com\n' "$1"
 }
 
-# _bl_tokenpoll_write_gh_hosts_yml <token> <gh_hosts_yml_path>
-#   Overwrite the gh CLI hosts file with the new token. The format
-#   mirrors what `gh auth login --with-token --hostname github.com`
-#   produces. `gh` re-reads on every invocation, so the next `gh`
-#   command picks up the new token without a process restart.
+# _bl_tokenpoll_gh_hosts_content <token>
+#   The exact content of the gh CLI hosts file. The format mirrors
+#   what `gh auth login --with-token --hostname github.com` produces.
 #
 #   We deliberately write only `oauth_token` (not `user` /
 #   `git_protocol` / etc.); `gh` re-fetches the user lazily on the
 #   first API call, and the only field the agent ever consults is
 #   the token. If a future `gh` upgrade starts demanding a static
 #   `user` field, this is the line to extend.
+_bl_tokenpoll_gh_hosts_content() {
+    printf 'github.com:\n    oauth_token: %s\n    git_protocol: https\n' "$1"
+}
+
+# _bl_tokenpoll_stage_path <dest_path>
+#   Print the path of the staging file that replaces <dest_path>.
+#
+#   The staging file lives in the SAME directory as the destination so
+#   that the replacement is a rename(2) — atomic — rather than a copy,
+#   which is not. It is dot-prefixed so `ls` does not show it and the
+#   readers of these directories ignore it (`git credential-store`
+#   reads `github`, `gh` reads `hosts.yml`).
+_bl_tokenpoll_stage_path() {
+    local dest="$1"
+    printf '%s/.%s.blitzlog-tmp\n' "$(dirname "$dest")" "$(basename "$dest")"
+}
+
+# _bl_tokenpoll_stage <dest_path>
+#   Write the standard input into the staging file for <dest_path>.
+#   Returns non-zero if the staging file could not be written.
+_bl_tokenpoll_stage() {
+    local dest="$1" staged dir
+    staged="$(_bl_tokenpoll_stage_path "$dest")"
+    dir="$(dirname "$staged")"
+    mkdir -p "$dir" || return 1
+    # umask 077: the staged file holds the token, and it must not be
+    # world-readable — not even for the moment between this write and
+    # the chmod that _bl_tokenpoll_commit applies.
+    ( umask 077 && cat > "$staged" ) || return 1
+    return 0
+}
+
+# _bl_tokenpoll_commit <dest_path> [mode]
+#   Replace <dest_path> with its staging file, atomically.
+#
+#   WHY A RENAME AND NOT AN IN-PLACE WRITE. `printf > "$dest"`
+#   truncates the file and only then writes it, so a reader that
+#   opens the file in that window sees an EMPTY (or half-written)
+#   credential. The container reads these files on every `git push`
+#   and every `gh` call, and a read that lands in the window fails
+#   with "could not read Username for 'https://github.com'" — a
+#   failure the agent cannot explain, because the host log shows a
+#   perfectly healthy rotation (issue #227). `mv` within a directory
+#   is a rename(2): the reader sees either the whole old file or the
+#   whole new one, never a fragment.
+#
+#   THE TRAP. A renamed file is a NEW INODE, so the ownership and the
+#   mode of the file it replaces do NOT carry over — the staging file
+#   was created by root, and a root-owned 0600 credential file is
+#   unreadable from inside a container that does not run as root
+#   (issue #164): the token would stop working entirely. `chown
+#   --reference` copies the destination's owner across, and the mode
+#   is either copied too (no explicit mode) or set outright (the git
+#   credential file is always 0600).
+_bl_tokenpoll_commit() {
+    local dest="$1" mode="${2:-}" staged
+    staged="$(_bl_tokenpoll_stage_path "$dest")"
+    if [ ! -f "$staged" ]; then
+        _bl_tokenpoll_log "ERROR: the staging file for ${dest} is missing; the file was not replaced"
+        return 1
+    fi
+    if [ -e "$dest" ]; then
+        if ! chown --reference="$dest" "$staged"; then
+            _bl_tokenpoll_log "ERROR: could not copy the ownership of ${dest} onto the staging file (chown --reference needs GNU coreutils); the file was not replaced"
+            rm -f "$staged"
+            return 1
+        fi
+        if [ -z "$mode" ] && ! chmod --reference="$dest" "$staged"; then
+            # The staging file is 0600 and the container's uid owns it
+            # after the chown above, so it can always read it — not
+            # worth losing the rotation over.
+            _bl_tokenpoll_log "WARNING: could not copy the mode of ${dest} onto the staging file; keeping the staging file's own mode"
+        fi
+    fi
+    if [ -n "$mode" ]; then
+        if ! chmod "$mode" "$staged"; then
+            _bl_tokenpoll_log "ERROR: could not set mode ${mode} on the staging file for ${dest}; the file was not replaced"
+            rm -f "$staged"
+            return 1
+        fi
+    fi
+    if ! mv -f "$staged" "$dest"; then
+        _bl_tokenpoll_log "ERROR: could not replace ${dest} with its staging file"
+        rm -f "$staged"
+        return 1
+    fi
+    return 0
+}
+
+# _bl_tokenpoll_write_git_creds <token> <git_creds_path>
+#   Replace the git-credential-store file with <token>. The git
+#   credential helper re-reads the file on every `git push`, so this
+#   single replacement is enough — no in-container code changes, no
+#   inotify, no signals.
+_bl_tokenpoll_write_git_creds() {
+    local token="$1" path="$2"
+    _bl_tokenpoll_git_creds_content "$token" | _bl_tokenpoll_stage "$path" || return 1
+    _bl_tokenpoll_commit "$path" 600
+}
+
+# _bl_tokenpoll_write_gh_hosts_yml <token> <gh_hosts_yml_path>
+#   Replace the gh CLI hosts file with <token>. `gh` re-reads on every
+#   invocation, so the next `gh` command picks up the new token
+#   without a process restart.
 _bl_tokenpoll_write_gh_hosts_yml() {
     local token="$1" path="$2"
-    mkdir -p "$(dirname "$path")"
-    cat > "$path" <<EOF
-github.com:
-    oauth_token: ${token}
-    git_protocol: https
-EOF
+    _bl_tokenpoll_gh_hosts_content "$token" | _bl_tokenpoll_stage "$path" || return 1
+    _bl_tokenpoll_commit "$path"
+}
+
+# _bl_tokenpoll_swap_credentials <token> <git_creds_path> <gh_hosts_yml_path>
+#   Replace BOTH credential files with <token>, and only then let the
+#   caller say so.
+#
+#   WHY NOT JUST CALL THE TWO WRITERS. The two files are the
+#   container's ONLY view of the credential: `git push` reads the git
+#   credential file, `gh` reads the hosts file. POSIX cannot replace
+#   two files in one atomic step, so the contract offered here is:
+#
+#     * each file is replaced by a rename(2), so a reader sees the
+#       whole old file or the whole new one — never the empty or
+#       half-written file an in-place rewrite exposes it to;
+#     * both replacements happen back-to-back, so the window in which
+#       the two files disagree is two rename(2) calls rather than two
+#       truncate+write sequences;
+#     * the caller announces the swap only after this function
+#       returns, so an observer that reacts to the announcement — the
+#       operator reading the instance log, a test waiting for the
+#       swap — sees BOTH files holding the new token.
+#
+#   Both files are staged BEFORE the first replacement, so the only
+#   work between the two renames is the second rename.
+_bl_tokenpoll_swap_credentials() {
+    local token="$1" git_creds="$2" gh_hosts="$3"
+
+    _bl_tokenpoll_git_creds_content "$token" \
+        | _bl_tokenpoll_stage "$git_creds" || return 1
+    _bl_tokenpoll_gh_hosts_content "$token" \
+        | _bl_tokenpoll_stage "$gh_hosts" || return 1
+
+    _bl_tokenpoll_commit "$git_creds" 600 || return 1
+    _bl_tokenpoll_commit "$gh_hosts" || return 1
+    return 0
 }
 
 # _bl_tokenpoll_sync_token <current> <git_creds_path> <gh_hosts_yml_path> <repo>
@@ -202,20 +333,43 @@ EOF
 #   found". Swapping such a token in would take the agent's GitHub
 #   access away for as long as the grant takes to settle. Instead we
 #   hold it back and keep the PREVIOUS token — which is still valid,
-#   because the sweep mints its replacement before the current one
-#   expires (see REFRESH_HEADROOM_SECONDS in lambda/refresh_sweep.py)
-#   — and re-probe on every tick until the new token works.
+#   because the sweep mints its replacement 30 min before the current
+#   one expires (REFRESH_HEADROOM_SECONDS in lambda/refresh_sweep.py)
+#   — and re-probe on
+#   every tick until the new token works.
 #
-#   Side effects: writes the credential files when the token is
+#   Side effects: replaces the credential files when the token is
 #   usable; sets the GLOBALS BLITZLOG_TOKEN_APPLIED (the token now in
 #   the files) and BLITZLOG_TOKEN_PENDING (a token seen but not yet
 #   usable). Nothing is echoed on stdout.
 #
-#   WHY GLOBALS instead of echoing the value: the caller's `log()`
-#   writes to STDOUT, so a command substitution would capture the log
-#   line TOO — and the captured value could then never equal the
-#   token, which made the loop report a change on EVERY tick. A
-#   global has no such coupling: the log line goes to stdout, the
+#   The swap is atomic per file and announced only once both files
+#   hold the new token — see _bl_tokenpoll_swap_credentials. A failed
+#   swap leaves the previous token in place and returns 1, so the next
+#   tick retries it.
+#
+#   WHY GLOBALS instead of echoing the value: the previous shape was
+#
+#       last="$(_bl_tokenpoll_rewrite_if_changed "$current" "$last" ...)"
+#
+#   and the caller's `log()` writes to STDOUT, so the command
+#   substitution captured the log line TOO. `last` became
+#
+#       "[2026-10-26 12:03:04] Token change detected; ...\n<token>"
+#
+#   which can never equal `current` — so the loop concluded "the token
+#   changed" on EVERY tick, rewrote both credential files every 5
+#   minutes, and logged "Token change detected" every 5 minutes. The
+#   log was pure noise: it looked like a stream of rotations while the
+#   token in OOS never actually changed. The comment in the watchdog
+#   and in docs/WATCHDOG_TOKEN_REFRESH.md both promise that this line
+#   fires "exactly once (on the genuine rotation), not on every 5-min
+#   tick" — it did not, and no test caught it because the unit tests
+#   either omit `log()` (so the fallback writes to stderr) or define it
+#   as a file writer, while the real watchdog's `log()` writes to
+#   stdout.
+#
+#   A global has no such coupling: the log line goes to stdout, the
 #   remembered value goes to a variable.
 _bl_tokenpoll_sync_token() {
     local current="$1" git_creds="$2" gh_hosts="$3" repo="$4"
@@ -264,8 +418,20 @@ _bl_tokenpoll_sync_token() {
     else
         _bl_tokenpoll_log "Token change detected; rewriting credential files"
     fi
-    _bl_tokenpoll_write_git_creds "$current" "$git_creds"
-    _bl_tokenpoll_write_gh_hosts_yml "$current" "$gh_hosts"
+
+    if ! _bl_tokenpoll_swap_credentials "$current" "$git_creds" "$gh_hosts"; then
+        # The previous token stays in the files. It is still valid —
+        # the sweep mints the replacement 30 min before the current
+        # one expires — so the agent keeps working while the next
+        # tick retries the swap.
+        _bl_tokenpoll_log "ERROR: failed to rewrite the credential files; keeping the previous token and retrying on the next tick"
+        return 1
+    fi
+
+    # The announcement comes AFTER both files hold the new token: an
+    # observer that reacts to it sees a consistent pair, never one
+    # file on the new token and the other on the old one.
+    _bl_tokenpoll_log "Credential files updated: git credential + gh hosts now hold the new token"
     BLITZLOG_TOKEN_APPLIED="$current"
     BLITZLOG_TOKEN_PENDING=""
     return 0
@@ -277,20 +443,29 @@ _bl_tokenpoll_sync_token() {
 #
 #   The refresh sweep (issue #201) can die silently: if the FC timer
 #   trigger stops firing, the value in OOS simply stops changing, and
-#   the only symptom was this loop's log line. Logging the token's
-#   own expiry turns "the sweep is dead" into something an operator
-#   can see in the instance log.
+#   the only symptom was the poll loop's (always-firing) "Token change
+#   detected" line. That made a
+#   dead sweep indistinguishable from a healthy one in the instance
+#   log. Logging the token's own expiry turns "the sweep is dead" into
+#   something an operator can see in the instance log.
 #
 #   WHAT THIS DOES NOT SAY. The "the sweep is not refreshing it"
 #   wording used to be emitted whenever the observed token was within
 #   15 min of expiry — which, with the old 50-min rotation interval,
-#   was TRUE OF EVERY HEALTHY RUN. A warning that is always on is not
-#   a warning. The sweep mints its replacement with 30 min of
-#   headroom (REFRESH_HEADROOM_SECONDS), so "expiring soon" is
-#   genuinely anomalous and the branch below is a safety net rather
-#   than the normal state. The wording is deliberately factual: the
-#   poll loop cannot know whether the sweep is alive, only what the
-#   token in front of it says.
+#   was TRUE OF EVERY HEALTHY RUN: the token was minted 50 min before
+#   expiry and only lived 60 min, so the last 10 min of every cycle
+#   tripped the warning. It fired twice an hour on a perfectly healthy
+#   chain (observed at 06:40:54, 07:31:03, 08:21:10, 08:26:11 and
+#   09:16:19 on 2026-10-27) and told the agent and the operator that
+#   the chain was dead while it was rotating normally. A warning that
+#   is always on is not a warning.
+#
+#   The sweep mints its replacement with 30 min of headroom
+#   (REFRESH_HEADROOM_SECONDS in lambda/refresh_sweep.py), so
+#   "expiring soon" is genuinely anomalous and the "expiring soon"
+#   branch below is a safety net rather than the normal state. The
+#   wording is deliberately factual: the poll loop cannot know whether
+#   the sweep is alive, only what the token in front of it says.
 _bl_tokenpoll_log_token_state() {
     local token="${1:-}"
     local now="" exp="" iat=""
@@ -357,14 +532,19 @@ blitzlog_start_token_poll_loop() {
     declare -g BLITZLOG_TOKEN_POLL_PID
 
     (
-        # SIGTERM must be honoured PROMPTLY. A foreground
-        # `sleep "$poll_interval"` would defer the trapped signal
-        # until the sleep finished, so the watchdog's 100 ms grace
-        # period would always end in a SIGKILL. `sleep` in the
-        # background + `wait` fixes this: `wait` IS interruptible by
-        # a trapped signal, so the trap runs immediately. The trap
-        # also kills the sleep child, so the loop leaves no orphaned
-        # `sleep` behind.
+        # SIGTERM must be honoured PROMPTLY. The previous shape was
+        # `sleep "$poll_interval"` in the foreground: bash defers a
+        # trapped signal until the running foreground command returns,
+        # so the trap only fired once the 300 s sleep finished. The
+        # watchdog gives the loop a 100 ms grace period and then
+        # SIGKILLs it, so every teardown logged
+        #
+        #   Token refresh poll loop did not exit on SIGTERM; sending SIGKILL
+        #
+        # `sleep` in the background + `wait` fixes this: `wait` IS
+        # interruptible by a trapped signal, so the trap runs
+        # immediately. The trap also kills the sleep child, so the
+        # loop leaves no orphaned `sleep` behind.
         local sleep_pid=""
         trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM
 

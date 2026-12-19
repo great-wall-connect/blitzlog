@@ -137,6 +137,20 @@ def aliyun_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _run_library(snippet: str) -> subprocess.CompletedProcess:
+    """Run ``snippet`` in a bash subprocess with the library sourced.
+
+    No shim: these snippets drive the library's own helpers directly.
+    """
+    script = f"set -u\nsource {LIB}\n{snippet}\n"
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _run_bash(aliyun_shim: Path, snippet: str) -> subprocess.CompletedProcess:
     """Run ``snippet`` in a bash subprocess with the library sourced
     and the test's ``aliyun`` shim on PATH.
@@ -520,7 +534,7 @@ def test_poll_loop_applies_a_held_back_token_once_it_becomes_usable(
         touch "{ok_marker}"
         # Wait for the token to be applied.
         for _ in $(seq 1 200); do
-            if grep -q "ghp_token_v2_new" "{git_creds}"; then break; fi
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null && grep -q "ghp_token_v2_new" "{gh_hosts}" 2>/dev/null; then break; fi
             sleep 0.05
         done
         """) + _stop_loop("")
@@ -742,3 +756,445 @@ def test_the_ami_ships_the_library() -> None:
         "the systemd setup must install the poll library where the "
         "watchdog sources it"
     )
+
+
+def test_the_credential_files_are_replaced_not_rewritten(tmp_path: Path) -> None:
+    """The swap must REPLACE the credential files, not rewrite them in
+    place.
+
+    WHY. ``printf > "$file"`` truncates the file and only then writes
+    it, so a reader that opens the file in that window sees an EMPTY
+    (or half-written) credential. The container reads these files on
+    every ``git push`` and every ``gh`` call, so a read that lands in
+    the window fails with "could not read Username for
+    'https://github.com'" — a failure the agent cannot explain
+    (issue #227).
+
+    The replacement is a rename(2), so the file a reader has open is
+    either the whole old file or the whole new one. Two observable
+    fingerprints of that, both asserted below:
+
+      * the INODE changes — a rewrite keeps the inode, a replacement
+        does not;
+      * a reader that opened the file BEFORE the swap still reads a
+        complete credential afterwards (the old one), because its
+        file descriptor still points at the old inode.
+    """
+    git_creds = tmp_path / "git-creds" / "github"
+    gh_hosts = tmp_path / "gh-config" / "hosts.yml"
+    git_creds.parent.mkdir(parents=True)
+    gh_hosts.parent.mkdir(parents=True)
+    git_creds.write_text("https://x-access-token:ghp_token_v1_old@github.com\n")
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+
+    snippet = textwrap.dedent(f"""
+        # A reader that opens the credential file BEFORE the swap —
+        # this is what `git credential-store` does on every push.
+        exec 3< "{git_creds}"
+        stat -c '%i' "{git_creds}" > "{tmp_path}/before-git-inode"
+        stat -c '%i' "{gh_hosts}" > "{tmp_path}/before-gh-inode"
+        _bl_tokenpoll_swap_credentials "ghp_token_v2_new" "{git_creds}" "{gh_hosts}"
+        stat -c '%i' "{git_creds}" > "{tmp_path}/after-git-inode"
+        stat -c '%i' "{gh_hosts}" > "{tmp_path}/after-gh-inode"
+        # What the reader sees: the file it opened, whole.
+        cat <&3 > "{tmp_path}/reader-saw"
+        exec 3<&-
+        """)
+    result = _run_library(snippet)
+    assert (
+        result.returncode == 0
+    ), f"the swap failed: rc={result.returncode} stderr={result.stderr!r}"
+
+    before_git = (tmp_path / "before-git-inode").read_text().strip()
+    after_git = (tmp_path / "after-git-inode").read_text().strip()
+    before_gh = (tmp_path / "before-gh-inode").read_text().strip()
+    after_gh = (tmp_path / "after-gh-inode").read_text().strip()
+    assert before_git != after_git, (
+        "the git credential file was rewritten in place (same inode). A "
+        "reader that opens it while the write is in flight sees an empty "
+        "or half-written credential, and the container's `git push` fails "
+        "with 'could not read Username' — for no reason the agent can see "
+        "(issue #227). The file must be REPLACED (a rename), not rewritten."
+    )
+    assert before_gh != after_gh, (
+        "the gh hosts file was rewritten in place (same inode); it must "
+        "be replaced by a rename, like the git credential file (issue #227)."
+    )
+
+    # The reader that had the file open before the swap still reads a
+    # complete credential — never an empty or half-written one.
+    reader_saw = (tmp_path / "reader-saw").read_text()
+    assert reader_saw == "https://x-access-token:ghp_token_v1_old@github.com\n", (
+        "a reader that opened the credential file before the swap must "
+        "still read a complete credential afterwards; it read "
+        f"{reader_saw!r}"
+    )
+
+    # And the new token is what a reader that opens the file NOW sees.
+    assert "ghp_token_v2_new" in git_creds.read_text()
+    assert "ghp_token_v2_new" in gh_hosts.read_text()
+
+
+def test_the_swap_keeps_the_owner_and_the_mode_of_the_file_it_replaces(
+    tmp_path: Path,
+) -> None:
+    """A renamed file is a NEW INODE, so the ownership and the mode of
+    the file it replaces do NOT carry over on their own.
+
+    THAT IS THE TRAP. The staging file is created by root, and the
+    host chowns both credential paths to the container's uid (issue
+    #164) — a bind mount preserves the source's ownership, so a
+    root-owned 0600 credential file would be UNREADABLE from inside a
+    container that does not run as root, and the token would stop
+    working entirely. `gh` would also lose the right to rewrite its
+    own config (issue #176).
+
+    So the swap has to carry the ownership across explicitly, and the
+    git credential file has to end up 0600 (the mode it has always
+    had).
+    """
+    git_creds = tmp_path / "git-creds" / "github"
+    gh_hosts = tmp_path / "gh-config" / "hosts.yml"
+    git_creds.parent.mkdir(parents=True)
+    gh_hosts.parent.mkdir(parents=True)
+    git_creds.write_text("https://x-access-token:ghp_token_v1_old@github.com\n")
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+    # The modes the watchdog's own setup produces: the git credential
+    # file is 0600, the gh hosts file is whatever `gh` left behind.
+    git_creds.chmod(0o600)
+    gh_hosts.chmod(0o640)
+
+    snippet = textwrap.dedent(f"""
+        stat -c '%u:%g' "{git_creds}" > "{tmp_path}/before-git-owner"
+        stat -c '%u:%g' "{gh_hosts}" > "{tmp_path}/before-gh-owner"
+        _bl_tokenpoll_swap_credentials "ghp_token_v2_new" "{git_creds}" "{gh_hosts}"
+        stat -c '%u:%g' "{git_creds}" > "{tmp_path}/after-git-owner"
+        stat -c '%u:%g' "{gh_hosts}" > "{tmp_path}/after-gh-owner"
+        stat -c '%a' "{git_creds}" > "{tmp_path}/after-git-mode"
+        stat -c '%a' "{gh_hosts}" > "{tmp_path}/after-gh-mode"
+        """)
+    result = _run_library(snippet)
+    assert (
+        result.returncode == 0
+    ), f"the swap failed: rc={result.returncode} stderr={result.stderr!r}"
+
+    assert (tmp_path / "after-git-owner").read_text().strip() == (
+        tmp_path / "before-git-owner"
+    ).read_text().strip(), (
+        "the git credential file changed owner. The container reads it "
+        "through a bind mount, which preserves the source's ownership — "
+        "a root-owned 0600 file is unreadable from inside the container "
+        "(issue #164), so the token would stop working entirely."
+    )
+    assert (tmp_path / "after-gh-owner").read_text().strip() == (
+        tmp_path / "before-gh-owner"
+    ).read_text().strip(), (
+        "the gh hosts file changed owner. `gh` rewrites its own config "
+        "on first use (issue #176), so it has to keep the ownership it "
+        "had."
+    )
+    assert (tmp_path / "after-git-mode").read_text().strip() == "600", (
+        "the git credential file must stay mode 0600 — it holds the " "token"
+    )
+    assert (
+        tmp_path / "after-gh-mode"
+    ).read_text().strip() == "640", (
+        "the gh hosts file must keep the mode of the file it replaced"
+    )
+
+
+def test_the_swap_leaves_no_staging_file_behind(tmp_path: Path) -> None:
+    """The staging file must not survive the swap.
+
+    It lives in the credential directory, which is bind-mounted into
+    the container, and it holds the token. A leftover would be a
+    credential file the container can see and the operator cannot
+    account for.
+    """
+    git_creds = tmp_path / "git-creds" / "github"
+    gh_hosts = tmp_path / "gh-config" / "hosts.yml"
+    git_creds.parent.mkdir(parents=True)
+    gh_hosts.parent.mkdir(parents=True)
+    git_creds.write_text("https://x-access-token:ghp_token_v1_old@github.com\n")
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+
+    snippet = textwrap.dedent(f"""
+        _bl_tokenpoll_swap_credentials "ghp_token_v2_new" "{git_creds}" "{gh_hosts}"
+        ls -A "{git_creds.parent}" > "{tmp_path}/git-dir"
+        ls -A "{gh_hosts.parent}" > "{tmp_path}/gh-dir"
+        """)
+    result = _run_library(snippet)
+    assert result.returncode == 0, result.stderr
+
+    assert (tmp_path / "git-dir").read_text().split() == ["github"], (
+        "the git credential directory holds more than the credential "
+        f"file: {(tmp_path / 'git-dir').read_text()!r}"
+    )
+    assert (tmp_path / "gh-dir").read_text().split() == ["hosts.yml"], (
+        "the gh config directory holds more than the hosts file: "
+        f"{(tmp_path / 'gh-dir').read_text()!r}"
+    )
+
+
+def test_the_commit_copies_the_ownership_before_it_replaces_the_file() -> None:
+    """Pin the ORDER of the two steps in `_bl_tokenpoll_commit`.
+
+    The ownership has to be copied onto the staging file BEFORE the
+    rename, because the rename is what makes the staging file the
+    credential file: after it, there is nothing left to fix the
+    ownership on (a `chown` on the new file would be a second window
+    in which the container cannot read the token).
+
+    This is a static check because the behaviour itself cannot be
+    observed from the test environment: the credential files are owned
+    by whoever runs the test, and the staging file is created by the
+    same user, so the ownership never differs — there is nothing for a
+    behavioural assertion to catch. In production the difference is
+    real (the host writes as root, the container reads as uid 1000).
+    """
+    src = LIB.read_text()
+    commit_start = src.index("_bl_tokenpoll_commit() {")
+    commit_end = src.index("\n}", commit_start)
+    body = src[commit_start:commit_end]
+
+    chown_at = body.find("chown --reference")
+    mv_at = body.find("mv -f")
+    assert chown_at != -1, (
+        "_bl_tokenpoll_commit must copy the ownership of the file it "
+        "replaces onto the staging file (`chown --reference`). A renamed "
+        "file is a new inode: without it the credential file would be "
+        "root-owned, and the container — which does not run as root "
+        "(issue #164) — could not read the token."
+    )
+    assert mv_at != -1, (
+        "_bl_tokenpoll_commit must replace the file with a rename "
+        "(`mv`), not by truncating and rewriting it in place: an "
+        "in-place rewrite exposes an empty or half-written credential "
+        "to a reader that opens the file mid-write (issue #227)."
+    )
+    assert chown_at < mv_at, (
+        "the ownership must be copied onto the staging file BEFORE the "
+        "rename — after the rename the staging file IS the credential "
+        "file, and fixing its ownership afterwards would open a second "
+        "window in which the container cannot read the token."
+    )
+
+
+def test_the_swap_is_announced_only_after_both_files_hold_the_new_token(
+    aliyun_shim: Path,
+) -> None:
+    """The loop must not announce a swap it has not finished.
+
+    The announcement is how an observer learns that the credential
+    changed: the operator reads it in the instance log, a test waits
+    for it. If it fires while only the first file has been replaced,
+    the observer can read a stale credential from the second file —
+    which is exactly the race issue #220 reported (the poll-loop test
+    asserted on the file the loop had not written yet).
+
+    The test snapshots BOTH credential files at the moment the
+    announcement is logged, and asserts that the snapshot already
+    holds the new token in both. Announcing before the swap would
+    snapshot the OLD token and fail here.
+    """
+    git_creds = aliyun_shim / "git-creds"
+    gh_hosts = aliyun_shim / "gh-hosts"
+    log_file = aliyun_shim / "watchdog.log"
+    snap_dir = aliyun_shim / "snapshot"
+    snap_dir.mkdir()
+
+    snippet = textwrap.dedent(f"""
+        LOG_FILE="{log_file}"
+        SNAP_DIR="{snap_dir}"
+        # The watchdog's log() writes to stdout AND tees to a file.
+        # This one also snapshots the two credential files at the
+        # moment the swap is announced: the snapshot IS the state an
+        # observer sees when the announcement arrives.
+        log() {{
+            printf '[%s] %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"
+            case "$1" in
+                *"Credential files updated"*)
+                    cp "{git_creds}" "$SNAP_DIR/git-creds"
+                    cp "{gh_hosts}" "$SNAP_DIR/gh-hosts"
+                    ;;
+            esac
+        }}
+        blitzlog_start_token_poll_loop \\
+            "blitzlog/prod/ephemeral/gh/example/owner/repo/145" \\
+            "cn-hongkong" \\
+            "{git_creds}" \\
+            "{gh_hosts}" \\
+            0.05
+        # The first tick INITIALISES the credential files (a fresh
+        # instance may not have them yet) and announces that. Wait for
+        # it, then clear the snapshot so the next one is the rotation.
+        for _ in $(seq 1 200); do
+            if [ -f "$SNAP_DIR/gh-hosts" ]; then break; fi
+            sleep 0.05
+        done
+        rm -f "$SNAP_DIR/git-creds" "$SNAP_DIR/gh-hosts"
+        # Now the rotation.
+        touch "{aliyun_shim}/new_marker"
+        for _ in $(seq 1 200); do
+            if [ -f "$SNAP_DIR/gh-hosts" ]; then break; fi
+            sleep 0.05
+        done
+        if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
+            kill "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                if ! kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then break; fi
+                sleep 0.02
+            done
+        fi
+        """)
+    result = _run_bash(aliyun_shim, snippet)
+    assert result.returncode == 0, result.stderr
+
+    assert (snap_dir / "gh-hosts").exists(), (
+        "the loop never announced the swap. The instance log must say "
+        "when BOTH credential files hold the new token — that is the "
+        f"signal an observer waits for: {result.stdout!r}"
+    )
+    assert "ghp_token_v2_new" in (snap_dir / "git-creds").read_text(), (
+        "the swap was announced while the git credential file still held "
+        "the old token. An observer that reacts to the announcement "
+        "would read a stale credential — the race issue #220 reported."
+    )
+    assert "ghp_token_v2_new" in (snap_dir / "gh-hosts").read_text(), (
+        "the swap was announced while the gh hosts file still held the "
+        "old token. An observer that reacts to the announcement would "
+        "read a stale credential — the race issue #220 reported."
+    )
+
+
+def test_a_reader_never_observes_a_half_written_credential_file(
+    aliyun_shim: Path,
+) -> None:
+    """A reader that opens the credential file while the swap happens
+    must see a COMPLETE credential — the old one or the new one, never
+    an empty or half-written file.
+
+    This is the symptom issue #227 describes: the container's
+    credential helper reads the file line by line, so an empty file
+    means no credential at all, and the agent's `git push` fails with
+    "could not read Username for 'https://github.com'" — a failure it
+    cannot explain, because the host log shows a healthy rotation.
+
+    The reader here is a tight loop, so its sensitivity is low (the
+    window it would have to hit is microseconds wide), but the
+    invariant it checks is absolute: with the swap implemented as a
+    rename, a reader can never observe a fragment.
+    """
+    git_creds = aliyun_shim / "git-creds"
+    gh_hosts = aliyun_shim / "gh-hosts"
+    torn_marker = aliyun_shim / "torn-read"
+    git_creds.write_text("https://x-access-token:ghp_token_v1_old@github.com\n")
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+
+    snippet = textwrap.dedent(f"""
+        # The reader: hammer the credential file and record anything
+        # that is not one of the two complete forms.
+        (
+            for _ in $(seq 1 2000); do
+                content="$(cat "{git_creds}" 2>/dev/null || true)"
+                case "$content" in
+                    "https://x-access-token:ghp_token_v1_old@github.com"|\\
+                    "https://x-access-token:ghp_token_v2_new@github.com")
+                        ;;
+                    *)
+                        printf '%s' "$content" > "{torn_marker}"
+                        break
+                        ;;
+                esac
+            done
+        ) &
+        READER_PID=$!
+        blitzlog_start_token_poll_loop \\
+            "blitzlog/prod/ephemeral/gh/example/owner/repo/145" \\
+            "cn-hongkong" \\
+            "{git_creds}" \\
+            "{gh_hosts}" \\
+            0.05
+        touch "{aliyun_shim}/new_marker"
+        # Wait for the rotation to land.
+        for _ in $(seq 1 200); do
+            if grep -q "ghp_token_v2_new" "{git_creds}" 2>/dev/null; then break; fi
+            sleep 0.05
+        done
+        wait "$READER_PID" 2>/dev/null || true
+        if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
+            kill "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                if ! kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then break; fi
+                sleep 0.02
+            done
+        fi
+        """)
+    result = _run_bash(aliyun_shim, snippet)
+    assert result.returncode == 0, result.stderr
+
+    assert not torn_marker.exists(), (
+        "a reader observed a half-written credential file: "
+        f"{torn_marker.read_text()!r}. The swap must replace the file "
+        "with a rename, not truncate it and write it in place."
+    )
+
+
+def test_a_failed_swap_leaves_the_credential_files_alone(tmp_path: Path) -> None:
+    """A swap that cannot stage one of the two files must not touch
+    EITHER of them, and it must fail loudly.
+
+    The token in the files is still valid when a swap fails — the
+    sweep mints the replacement 30 min before the current one expires
+    (REFRESH_HEADROOM_SECONDS in lambda/refresh_sweep.py) — so
+    the agent keeps working while the next tick retries. That only
+    holds if the failed swap leaves the files alone and if the loop
+    does not record the new token as applied.
+    """
+    # A regular file where a directory is expected: `mkdir -p` fails
+    # with ENOTDIR for every user, root included.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory\n")
+    git_creds = blocker / "github"  # cannot be staged
+    gh_hosts = tmp_path / "gh" / "hosts.yml"
+    gh_hosts.parent.mkdir(parents=True)
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+
+    snippet = textwrap.dedent(f"""
+        # The state the poll loop would hold: the old token is in the
+        # files.
+        BLITZLOG_TOKEN_APPLIED="ghp_token_v1_old"
+        BLITZLOG_TOKEN_PENDING=""
+        _bl_tokenpoll_sync_token "ghp_token_v2_new" "{git_creds}" "{gh_hosts}" ""
+        echo "rc=$?"
+        echo "applied=$BLITZLOG_TOKEN_APPLIED"
+        """)
+    result = _run_library(snippet)
+    assert result.returncode == 0, result.stderr
+    assert "rc=1" in result.stdout, (
+        f"the swap must fail when it cannot stage a file: "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert "applied=ghp_token_v1_old" in result.stdout, (
+        "a failed swap must not record the new token as applied — the "
+        "loop would never retry it, and the agent would keep the old "
+        f"token until it expired: stdout={result.stdout!r}"
+    )
+    assert "ERROR: failed to rewrite the credential files" in result.stderr, (
+        "a failed swap must be reported: the operator has to be able to "
+        f"see it in the instance log. stderr={result.stderr!r}"
+    )
+    # The gh hosts file was not touched: the swap stages BOTH files
+    # before it replaces either of them.
+    assert "ghp_token_v1_old" in gh_hosts.read_text()
+    assert "ghp_token_v2_new" not in gh_hosts.read_text()

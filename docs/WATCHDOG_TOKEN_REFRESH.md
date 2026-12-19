@@ -454,7 +454,7 @@ timer trigger.
        ┌───────────────────────────────┐
        │  blitzlog-agent ECS host      │  blitzlog_token_poll.sh
        └──────────┬────────────────────┘
-                  │ in-place rewrite of
+                  │ atomic replacement (a rename) of
                   │ /root/.git-credentials.d/github
                   │ /root/gh-config/<id>/hosts.yml
                   ▼
@@ -514,6 +514,7 @@ store is never more than an hour old.
 | The instance log says `ACTIONABLE: the token in OOS EXPIRED …` | The sweep is not running: the FC timer trigger is not firing (check the trigger's status in the FC console and the function's log), or the function cannot mint (GitHub rejected the App credentials). |
 | The instance log says `the token in OOS expires in …` on every tick | The sweep is running but not rotating this run: the run's ECS instance is gone (the sweep would then delete the parameter) or the mint keeps failing. |
 | The instance log says `not yet usable for git (probe=404)` | GitHub has not finished granting the new token access to the repository. The loop is holding it back and keeps the previous token. |
+| The instance log says `Token change detected` but not `Credential files updated` | The swap failed. The line right above it says why (the staging file could not be written, or the ownership could not be copied onto it). The previous token stays in the files and the next tick retries. |
 | The OOS parameter is missing but the agent still has a credential | The watchdog deleted the parameter at teardown (the normal path) — the agent's credential files are the last state the run had. |
 | The FC log shows `Refresh sweep finished: 0 re-minted, N still fresh` | Normal: the published tokens still have more than 30 min of life. |
 
@@ -526,7 +527,7 @@ store is never more than an hour old.
 | `lambda/handler.py` | Recognises the timer event and hands it to the sweep. |
 | `infra/alicloud/modules/core/function_compute.tf` | The FC timer trigger, and the build trigger that ships `refresh_sweep.py` in the bundle. |
 | `infra/alicloud/modules/core/ram.tf` | The `oos:GetSecretParametersByPath` grant the sweep lists the run parameters with. |
-| `infra/alicloud/packer/scripts-ecs-ubuntu/blitzlog_token_poll.sh` | The host-side poll loop (the OOS-reading twin of the AWS one). |
+| `infra/alicloud/packer/scripts-ecs-ubuntu/blitzlog_token_poll.sh` | The host-side poll loop (the OOS-reading twin of the AWS one: same verification gate, same atomic credential swap). |
 | `infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh` | Sources the library, starts the loop, stops it before the teardown delete. |
 | `tests/test_refresh_sweep.py` | The sweep's behaviour. |
 | `tests/test_watchdog_credential_poll_alicloud.py` | The poll loop's behaviour (the Alicloud twin of `tests/test_watchdog_credential_poll.py`). |
