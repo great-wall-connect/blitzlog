@@ -73,6 +73,30 @@ WATCHDOG_SELF_SET = frozenset(
     }
 )
 
+# Vars the watchdog sets in-script AFTER the env contract is checked, so
+# they must NOT appear in REQUIRED_ENV_VARS / OPTIONAL_ENV_VARS (the
+# pre-flight would report them as missing on every run).
+PREFLIGHT_SELF_SET = frozenset({"OPENCODE_SERVER_PASSWORD"})
+
+# Vars the HOST needs but never forwards to the container. The cleanup
+# reads them (the bot-pool lock is keyed by sender + bot name), so a
+# missing one still has to be reported — it just is not in COMMON_ARGS.
+PREFLIGHT_HOST_ONLY = frozenset({"TELEGRAM_SENDER_LOGIN"})
+
+
+def _extract_preflight_list(watchdog_src, name):
+    """Return the var names in the watchdog's `NAME=( ... )` array."""
+    match = re.search(
+        rf"^{name}=\(\s*\n(.*?)\n\)", watchdog_src, flags=re.DOTALL | re.MULTILINE
+    )
+    if not match:
+        raise AssertionError(f"could not find the {name}=( ... ) array in watchdog.sh")
+    return {
+        line.strip()
+        for line in match.group(1).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+
 
 def _read(path):
     with open(path, "r", encoding="utf-8") as fh:
@@ -118,13 +142,27 @@ def _extract_common_args(watchdog_src):
 
 
 def _varnames_in_args(args_block):
-    """Pull var names from `-e "VAR=$VAR"` lines. Skips lines without
-    an `$VAR` expansion (which would not trip `set -u` anyway)."""
+    """Pull var names from the `-e "VAR=$VAR"` / `-e "VAR=${VAR:-}"` lines.
+
+    Issue #222 turned every expansion in the arrays into `${VAR:-}`, so
+    the array can no longer abort the watchdog under `set -u`. The
+    source-level contract this test pins is unchanged — the var still
+    has to be DECLARED in the matching env file — so both spellings are
+    recognised here.
+
+    Skips lines without a `$VAR` expansion (which would not have tripped
+    `set -u` anyway) and the literal `-e "FOO=bar"` forms.
+    """
     names = set()
-    for m in re.finditer(r'-e\s+"([A-Z_][A-Z0-9_]*)=\$([A-Z_][A-Z0-9_]*)"', args_block):
-        lhs, rhs = m.group(1), m.group(2)
+    pattern = (
+        r'-e\s+"([A-Z_][A-Z0-9_]*)='
+        r"(?:\$([A-Z_][A-Z0-9_]*)|\$\{([A-Z_][A-Z0-9_]*):-\})"
+    )
+    for m in re.finditer(pattern, args_block):
+        lhs = m.group(1)
+        rhs = m.group(2) or m.group(3)
         if lhs != rhs:
-            # Defensive: this file only writes `-e "VAR=$VAR"` (same
+            # Defensive: these files only write `-e "VAR=$VAR"` (same
             # name on both sides). If somebody refactors to
             # `-e "FOO=$BAR"`, we'd miss it — but that pattern wouldn't
             # trip `set -u` for BAR either, so this test's scope is
@@ -325,6 +363,40 @@ class TestWatchdogEnvPinning(unittest.TestCase):
             "01-system.sh must install iptables explicitly (issue #175)",
         )
 
+    def test_preflight_covers_every_forwarded_var(self):
+        """Issue #222: the env contract that fails a start by NAME must
+        cover every var the watchdog forwards to the container.
+
+        The arrays use `${VAR:-}` now, so a var that is in neither
+        pre-flight list would silently reach the container as an empty
+        string with nothing in the log — the exact blind spot the
+        2026-12-19 run hit (a missing OPENCODE_BASE_URL killed the
+        watchdog with a bare `unbound variable`).
+        """
+        required = _extract_preflight_list(self.watchdog_src, "REQUIRED_ENV_VARS")
+        optional = _extract_preflight_list(self.watchdog_src, "OPTIONAL_ENV_VARS")
+        forwarded = self.unconditional | self.assisted_only
+
+        self.assertTrue(required, "REQUIRED_ENV_VARS must not be empty")
+        self.assertFalse(
+            required & optional,
+            "a var cannot be both required and optional: "
+            + ", ".join(sorted(required & optional)),
+        )
+        uncovered = forwarded - required - optional - PREFLIGHT_SELF_SET
+        self.assertFalse(
+            uncovered,
+            "vars are forwarded to the container but are in neither "
+            "REQUIRED_ENV_VARS nor OPTIONAL_ENV_VARS, so a bootstrap that "
+            "does not write them is never reported: " + ", ".join(sorted(uncovered)),
+        )
+        stale = (required | optional) - forwarded - PREFLIGHT_HOST_ONLY
+        self.assertFalse(
+            stale,
+            "the pre-flight lists vars the watchdog neither forwards nor "
+            "uses on the host: " + ", ".join(sorted(stale)),
+        )
+
 
 class TestAlicloudWatchdogEnvPinning(unittest.TestCase):
     """The Alicloud watchdog (issue #125) has the same `set -u`
@@ -459,6 +531,26 @@ class TestAlicloudWatchdogEnvPinning(unittest.TestCase):
             r"apt-get install[^\n]*\n(?:[^\n]*\\\n)*[^\n]*\biptables\b",
             "the Alicloud 01-system.sh must install iptables explicitly "
             "(issue #175)",
+        )
+
+    def test_preflight_covers_every_forwarded_var(self):
+        """The Alicloud twin of the AWS pre-flight coverage test."""
+        required = _extract_preflight_list(self.watchdog_src, "REQUIRED_ENV_VARS")
+        optional = _extract_preflight_list(self.watchdog_src, "OPTIONAL_ENV_VARS")
+        forwarded = self.unconditional | self.assisted_only
+
+        self.assertTrue(required, "REQUIRED_ENV_VARS must not be empty")
+        uncovered = forwarded - required - optional - PREFLIGHT_SELF_SET
+        self.assertFalse(
+            uncovered,
+            "vars are forwarded to the container but are in neither "
+            "REQUIRED_ENV_VARS nor OPTIONAL_ENV_VARS: " + ", ".join(sorted(uncovered)),
+        )
+        stale = (required | optional) - forwarded - PREFLIGHT_HOST_ONLY
+        self.assertFalse(
+            stale,
+            "the pre-flight lists vars the watchdog neither forwards nor "
+            "uses on the host: " + ", ".join(sorted(stale)),
         )
 
 

@@ -323,8 +323,11 @@ class TestWatchdogForwardsGitIdentityToContainer(unittest.TestCase):
     def test_watchdog_passes_git_author_to_container(self):
         with open("infra/aws/packer/scripts-docker-ubuntu/watchdog.sh") as f:
             watchdog = f.read()
-        self.assertIn('-e "GIT_AUTHOR_NAME=$GIT_AUTHOR_NAME"', watchdog)
-        self.assertIn('-e "GIT_AUTHOR_EMAIL=$GIT_AUTHOR_EMAIL"', watchdog)
+        # Issue #222 made every expansion in the `docker run` arrays
+        # `${VAR:-}` so a missing var can no longer abort the watchdog.
+        # The contract is unchanged: both vars must still be forwarded.
+        self.assertIn('-e "GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-}"', watchdog)
+        self.assertIn('-e "GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-}"', watchdog)
 
     def test_watchdog_no_longer_uses_legacy_git_user_names(self):
         # Issue #119 renamed the env vars from GIT_USER_NAME /
