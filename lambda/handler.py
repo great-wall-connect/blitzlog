@@ -24,6 +24,14 @@ Receives two flavours of invocation:
      realistic assisted run, with a hard upper bound so a buggy
      schedule can't accumulate indefinitely.
 
+  3. **Function Compute timer invocation** (issue #201) — the
+     Alicloud path has no per-run scheduler chain, so a timer
+     trigger fires the function with a timer event and the sweep in
+     `lambda/refresh_sweep.py` re-mints the installation token for
+     every live run. Same 1 h cap, same 5-min host poll loop, same
+     outcome — the token in the store is refreshed before it
+     expires.
+
 `extract_event_data` normalizes both EventBridge-style payloads
 (`{"detail": {...}}`) and direct webhook payloads (`{"action": ..., ...}`)
 into a flat dict that the rest of the pipeline consumes.
@@ -75,6 +83,7 @@ from model_select import (
     resolve_selection,
 )
 from provider import get_secrets
+from refresh_sweep import handle_refresh_sweep, is_refresh_sweep
 
 # Issue #126: scripts.{assisted,autonomous} now live under
 # `scripts.{aws,alicloud}/` and are dispatched by `scripts/__init__.py`
@@ -222,6 +231,17 @@ def _normalize_event(event):
 
 def lambda_handler(event, context):
     logger.info("Lambda invoked")
+
+    # Issue #201: the Alicloud refresh sweep. The Function Compute
+    # timer trigger fires the function with a timer event; the sweep
+    # re-mints the GitHub App installation token for every live run
+    # and overwrites it in the OOS Parameter Store, which the
+    # watchdog's poll loop then picks up.
+    #
+    # Detection: a timer event carries `triggerName` (and a
+    # `payload`), which no webhook payload does.
+    if is_refresh_sweep(event):
+        return handle_refresh_sweep(event)
 
     # Issue #145: direct EventBridge Scheduler invocation for token
     # refresh. Detection: when the scheduler targets the Lambda

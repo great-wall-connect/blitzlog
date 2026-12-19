@@ -241,6 +241,169 @@ def _oos_name(name: str) -> str:
     return name.lstrip("/")
 
 
+# ---------------------------------------------------------------------------
+# Issue #201 — the primitives the Alicloud token-refresh sweep needs
+# ---------------------------------------------------------------------------
+#
+# The sweep (lambda/refresh_sweep.py) walks the per-run token
+# parameters, works out which runs are still alive, re-mints the
+# GitHub App installation token for the ones that need it and
+# publishes it. Three of those steps are OOS/ECS calls that the
+# cross-cloud `SecretStore` interface does not model, so they live
+# here as module-level functions next to the client shims they use.
+#
+# They are NOT part of the base interface on purpose: the AWS side
+# re-mints through its EventBridge Scheduler chain (lambda/handler.py)
+# and never needs them.
+
+
+def list_secret_parameters(path: str) -> list[dict]:
+    """List the OOS Secret parameters under `path`.
+
+    Returns `[{"name": ..., "value": ...}]` with the FULL parameter
+    name. `AlicloudSecretStore.get_by_path` cannot be used for this:
+    it keys the result on the LAST path segment, and the sweep needs
+    the whole name — the run's repository and issue number are
+    encoded in it (`blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue>`).
+
+    The OOS API pages at 10 parameters per call (`MaxResults` is
+    capped), so the listing walks the pages. A deployment has a
+    handful of live runs at a time, so this is one or two calls.
+    """
+    from alibabacloud_oos20190601 import models as oos_models
+
+    client = _oos_client()
+    parameters: list[dict] = []
+    prefix = _oos_name(path).rstrip("/") + "/"
+    next_token = None
+    while True:
+        request = oos_models.GetSecretParametersByPathRequest(
+            # The API takes the path without a trailing slash; the
+            # client-side filter below uses the slash form.
+            path=_oos_name(path).rstrip("/"),
+            recursive=True,
+            with_decryption=True,
+            max_results=10,
+            next_token=next_token,
+        )
+        response = client.get_secret_parameters_by_path_with_options(
+            request,
+            _runtime_options(),
+        )
+        body = response.body
+        for parameter in body.parameters or []:
+            # The API matches on the path prefix; the client-side
+            # filter keeps the result to the parameters UNDER the
+            # path (the API also returns the path's own parameter,
+            # if any).
+            if not parameter.name.startswith(prefix):
+                continue
+            parameters.append({"name": parameter.name, "value": parameter.value or ""})
+        next_token = body.next_token
+        if not next_token:
+            break
+    return parameters
+
+
+def update_secret_parameter(name: str, value: str) -> bool:
+    """Overwrite an EXISTING Secret parameter. Returns True when the
+    value was written, False when the parameter does not exist.
+
+    WHY NOT `put`. `AlicloudSecretStore.put` creates the parameter
+    when it is missing. The refresh sweep must NOT do that: the
+    watchdog deletes the run's parameter at teardown, and a sweep
+    tick that lands between the delete and its own write would
+    re-create the parameter — a live GitHub App installation token
+    that outlives the run it belonged to. `UpdateSecretParameter`
+    on a missing parameter fails instead, which is the behaviour
+    the sweep wants.
+
+    The customer-managed CMK is fixed at creation time, so the
+    update re-uses the key the parameter already carries.
+    """
+    from alibabacloud_oos20190601 import models as oos_models
+    from Tea.exceptions import TeaException
+
+    request = oos_models.UpdateSecretParameterRequest(
+        name=_oos_name(name),
+        value=value,
+    )
+    try:
+        _oos_client().update_secret_parameter_with_options(
+            request,
+            _runtime_options(),
+        )
+        return True
+    except TeaException as e:
+        if _is_not_found(e):
+            return False
+        raise
+
+
+def delete_secret_parameter(name: str) -> bool:
+    """Delete a Secret parameter. Returns True when it was deleted,
+    False when it was already gone."""
+    from alibabacloud_oos20190601 import models as oos_models
+    from Tea.exceptions import TeaException
+
+    request = oos_models.DeleteSecretParameterRequest(
+        name=_oos_name(name),
+    )
+    try:
+        _oos_client().delete_secret_parameter_with_options(
+            request,
+            _runtime_options(),
+        )
+        return True
+    except TeaException as e:
+        if _is_not_found(e):
+            return False
+        raise
+
+
+#: The ECS instance states that mean "this instance is still the
+#: run's instance". A spot instance that is reclaimed leaves the ECS
+#: API entirely, and a stopped instance stays visible — both are
+#: "the run is over", while Pending/Starting/Running are not (the
+#: instance is still booting or serving).
+ALIVE_INSTANCE_STATUSES = ("Pending", "Starting", "Running")
+
+
+def describe_running_instances(tags: dict[str, str]) -> list[str]:
+    """Return the ids of the ECS instances that carry ALL of `tags`
+    and are still alive.
+
+    The agent instances carry the tags the launch spec sets
+    (`lambda/ec2.py::_build_launch_spec`): `Environment` (the env
+    name) and `Repo` / `Issue` (the run they serve). The refresh
+    sweep uses them to work out whether a run is still running —
+    see `lambda/refresh_sweep.py::_run_is_alive`.
+    """
+    from _env import _aliyun_region
+    from alibabacloud_ecs20140526 import models as ecs_models
+
+    request = ecs_models.DescribeInstancesRequest(
+        region_id=_aliyun_region(),
+        tag=[
+            ecs_models.DescribeInstancesRequestTag(key=key, value=value)
+            for key, value in tags.items()
+        ],
+        page_size=100,
+    )
+    response = _ecs_client().describe_instances_with_options(
+        request,
+        _runtime_options(),
+    )
+    instances = response.body.instances
+    if instances is None:
+        return []
+    return [
+        instance.instance_id
+        for instance in instances.instance or []
+        if instance.status in ALIVE_INSTANCE_STATUSES
+    ]
+
+
 class AlicloudSecretStore(SecretStore):
     """Aliyun OOS Parameter Store adapter. `name` arguments are
     passed through verbatim — the caller is responsible for
@@ -1098,4 +1261,8 @@ __all__ = [
     "_ecs_client",
     "_oos_client",
     "_oss_bucket",
+    "delete_secret_parameter",
+    "describe_running_instances",
+    "list_secret_parameters",
+    "update_secret_parameter",
 ]

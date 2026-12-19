@@ -211,6 +211,17 @@ build {
     destination = "/tmp/blitzlog-container-hardening.env"
   }
 
+  # 1c. Upload the host-side token-refresh poll loop (issue #201).
+  # Sourced by watchdog.sh at boot: it re-reads the OOS parameter the
+  # Function Compute refresh sweep writes and rewrites the
+  # bind-mounted credential files, so a run that outlives the GitHub
+  # App token's 1 h cap keeps a working credential. The final copy to
+  # /usr/local/bin/ is done by 02-systemd.sh.
+  provisioner "file" {
+    source      = "${path.root}/scripts-ecs-ubuntu/blitzlog_token_poll.sh"
+    destination = "/tmp/blitzlog-token-poll.sh"
+  }
+
   # 2. Bake the blitzlog-agent container image
   provisioner "shell" {
     environment_vars = [
