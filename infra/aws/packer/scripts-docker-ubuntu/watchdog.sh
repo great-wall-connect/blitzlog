@@ -17,16 +17,264 @@
 # host, which has the EC2 instance role.
 
 set -euo pipefail
+
+# Issue #222: `log()` is defined before anything that can fail, so the
+# env-file wait and the cleanup below report through the same channel
+# as the rest of the watchdog.
+LOG_FILE="/var/log/backend-bootstrap.log"
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"; }
+
+# Compute IMDSv2 token + region + instance id (host AWS creds via role).
+# Issue #222: this runs BEFORE anything that can fail, so every failure
+# path below — including "the bootstrap never wrote /etc/blitzlog.env" —
+# knows which instance it has to terminate instead of stranding it.
+TOKEN=$(curl -s -X PUT 'http://169.254.169.254/latest/api/token' \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
+    http://169.254.169.254/latest/meta-data/instance-id)
+REGION=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
+    http://169.254.169.254/latest/dynamic/instance-identity/document \
+    | python3 -c "import sys,json; print(json.load(sys.stdin)['region'])")
+export AWS_REGION="$REGION"
+
 # Packer-baked signature: identifies the single agent image loaded
 # into dockerd. /root/blitzlog.env is written by the Packer build
 # alongside the image save step, with chmod 400 root:root. We source
 # it BEFORE /etc/blitzlog.env so AGENT_IMAGE_REPO / AGENT_IMAGE_TAG
 # are available when we build the docker run command.
 source /root/blitzlog.env
-source /etc/blitzlog.env
+
 # Issue #123: single source of truth for host-side S3 calls. Falls
-# through to the caller's `log()` (defined below) for ERROR output.
+# through to the caller's `log()` (defined above) for ERROR output.
 source /usr/local/bin/blitzlog_uploader.sh
+
+# --- The cleanup, and the trap that guarantees it -------------------------
+#
+# Issue #222: the cleanup used to be plain top-level code at the end of
+# the script, so it ran only when the watchdog reached the bottom. A
+# `set -u` abort before `docker run` (2026-12-19, issue #201) therefore
+# uploaded no logs, left the Telegram bot-pool lock held, left the
+# per-issue SSM token and its refresh schedule group in place, and never
+# terminated the instance.
+#
+# It is a function invoked from an EXIT trap now, so EVERY exit runs it:
+# the normal path, a failed `docker run`, a `set -e`/`set -u` abort and
+# the env-file timeout below. The trap is armed before the env file is
+# read, and the body is defensive (`set +eu`) because the values it needs
+# may be exactly what a failed start left unset — the one step that must
+# always happen is the terminate at the end.
+CONTAINER_EXIT=0
+CLEANUP_DONE=0
+
+cleanup() {
+    # The normal path exits through this trap too, so run once.
+    if [ "$CLEANUP_DONE" -eq 1 ]; then
+        return 0
+    fi
+    CLEANUP_DONE=1
+
+    # Unset vars expand to empty, and a failing step must not abort the
+    # rest of the cleanup: the last step is the one that stops the
+    # instance from lingering.
+    set +eu
+
+    # Background helpers first. The token-refresh poll loop has to be
+    # dead BEFORE the SSM token and its schedule group are deleted
+    # below (see the order note there).
+    if [ -n "${WATCHER_PID:-}" ]; then
+        kill "$WATCHER_PID" 2>/dev/null || true
+        wait "$WATCHER_PID" 2>/dev/null || true
+    fi
+    if [ -n "${BLITZLOG_TOKEN_POLL_PID:-}" ]; then
+        log "Stopping token refresh poll loop (pid=${BLITZLOG_TOKEN_POLL_PID})"
+        kill "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
+        # 100 ms grace period. 5 ticks of 20 ms each is enough for the
+        # `trap 'exit 0' TERM` to fire even on a busy host; if the
+        # process is still alive after that, SIGTERM is being ignored
+        # and we escalate.
+        for _ in 1 2 3 4 5; do
+            if ! kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.02
+        done
+        if kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
+            log "Token refresh poll loop did not exit on SIGTERM; sending SIGKILL"
+            kill -9 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
+        fi
+    fi
+
+    # Stamp every object from this run with the same timestamp+instance
+    # prefix, so all files from one EC2 run sort together and never
+    # overwrite each other (or a previous run's files on the same issue).
+    RUN_TS=$(date -u +%Y%m%d_%H%M)
+    RUN_TAG="${RUN_TS}_i${INSTANCE_ID}"
+
+    # Defensive default for AMIs baked before S3_LOG_PREFIX was added to
+    # the bootstrap env file. Falls back to the legacy flat env/logs/
+    # path so a mid-deploy window (new lambda, old AMI) doesn't produce
+    # double-slash keys.
+    : "${S3_LOG_PREFIX:=${BLITZLOG_ENV}/logs}"
+
+    # Upload container + host logs to S3 (BOTH per user request).
+    for log in /var/log/blitzlog/*.log "$LOG_FILE"; do
+        [ -f "$log" ] || continue
+        log_name=$(basename "$log")
+        log "Uploading $log_name to S3"
+        blitzlog_s3_put "${S3_LOGS_BUCKET}" \
+            "${S3_LOG_PREFIX}/${RUN_TAG}_${log_name}" \
+            "$log" || true
+    done
+
+    # Upload session artifacts the container wrote to /workspace/.blitzlog/
+    for f in /workspace/.blitzlog/*; do
+        [ -f "$f" ] || continue
+        fname=$(basename "$f")
+        log "Uploading $fname to S3"
+        blitzlog_s3_put "${SESSION_ARCHIVE_BUCKET:-${S3_LOGS_BUCKET}}" \
+            "${SESSION_ARCHIVE_PREFIX}/${RUN_TAG}_${fname}" \
+            "$f" || true
+    done
+
+    # Release the bot pool lock (S3 delete) — required so the same bot can
+    # be picked up by the next agent run.
+    if [ -n "${TELEGRAM_BOT_NAME:-}" ] && [ -n "${TELEGRAM_SENDER_LOGIN:-}" ]; then
+        log "Releasing bot pool lock for ${TELEGRAM_SENDER_LOGIN}/${TELEGRAM_BOT_NAME}"
+        blitzlog_s3_rm "${S3_LOGS_BUCKET}" \
+            "bot-pool-locks/${TELEGRAM_SENDER_LOGIN}/${TELEGRAM_BOT_NAME}.json" \
+            2>/dev/null || true
+    fi
+
+    # Clean up container
+    sudo docker rm -f blitzlog-agent || true
+
+    # Clean up instance-owned AWS state BEFORE terminating this instance.
+    # Once terminate-instances runs, the instance is shutting down and
+    # subsequent AWS calls from this script may fail. Both cleanups are
+    # idempotent (the SSM delete is per-issue; the schedule group delete
+    # cascade-deletes every refresh-event schedule for this instance).
+    #
+    # ORDER MATTERS: the schedule group is deleted FIRST so the refresh
+    # chain cannot fire another iteration. The chain writes the token
+    # into SSM, so deleting the SSM parameter first would leave a window
+    # in which a firing iteration re-creates it — a zombie token that
+    # outlives the run.
+    #
+    # The group delete needs BOTH `scheduler:DeleteScheduleGroup` (on the
+    # group) and `scheduler:DeleteSchedule` (on each child schedule)
+    # because EventBridge Scheduler authorises the cascade against the
+    # schedules. The EC2 role carries both grants; without the second
+    # one the delete fails with AccessDenied and the group survives the
+    # run, which makes the NEXT run's first CreateSchedule collide with
+    # the leftover iter-0 (ConflictException) — no chain, and the agent's
+    # token dies 1 h after the launch-time mint.
+    log "Tearing down instance-owned AWS state"
+    if [ -n "${GITHUB_TOKEN_SCHED_GROUP:-}" ]; then
+        log "Deleting schedule group ${GITHUB_TOKEN_SCHED_GROUP} (cascade-deletes all chain events)"
+        if ! sched_out=$(aws scheduler delete-schedule-group \
+            --name "${GITHUB_TOKEN_SCHED_GROUP}" \
+            --region "$REGION" 2>&1); then
+            log "WARNING: failed to delete schedule group ${GITHUB_TOKEN_SCHED_GROUP}: ${sched_out}"
+            log "WARNING: the refresh chain may outlive this run. The next run's first CreateSchedule can collide with a leftover schedule (ConflictException) and the chain will not start."
+        fi
+    fi
+    if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
+        log "Deleting SSM token at ${GITHUB_TOKEN_SSM_PARAM}"
+        aws ssm delete-parameter \
+            --name "${GITHUB_TOKEN_SSM_PARAM}" \
+            --region "$REGION" 2>/dev/null || true
+    fi
+
+    # Terminate the EC2 instance
+    log "Terminating instance ${INSTANCE_ID}"
+    aws ec2 terminate-instances \
+        --instance-id "$INSTANCE_ID" \
+        --region "$REGION" || true
+}
+
+trap cleanup EXIT
+
+# --- The env file ---------------------------------------------------------
+#
+# Issue #222: the unit is `systemctl enable`d, so systemd starts the
+# watchdog at boot — possibly BEFORE the Lambda's bootstrap has written
+# /etc/blitzlog.env (the bootstrap writes it last, after the whisper
+# model and the session-restore probe). The old `source /etc/blitzlog.env`
+# then failed on a missing file and the unit died, leaving the bootstrap
+# to start the watchdog a second time. Wait for the file instead.
+ENV_FILE="/etc/blitzlog.env"
+ENV_FILE_WAIT_SECS="${BLITZLOG_ENV_FILE_WAIT_SECS:-300}"
+if [ ! -f "$ENV_FILE" ]; then
+    log "Waiting up to ${ENV_FILE_WAIT_SECS}s for ${ENV_FILE} (the bootstrap writes it last)"
+fi
+waited=0
+while [ ! -f "$ENV_FILE" ]; do
+    if [ "$waited" -ge "$ENV_FILE_WAIT_SECS" ]; then
+        log "ERROR: ${ENV_FILE} did not appear within ${ENV_FILE_WAIT_SECS}s — the bootstrap that writes it never ran, or died before reaching it."
+        log "ERROR: exiting through the cleanup, which terminates this instance. The bot-pool lock cannot be released without the env file."
+        exit 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+if [ "$waited" -gt 0 ]; then
+    log "Waited ${waited}s for ${ENV_FILE}"
+fi
+
+source "$ENV_FILE"
+
+# --- The env contract -----------------------------------------------------
+#
+# Issue #222: a var the bootstrap does not write used to abort the
+# watchdog at the COMMON_ARGS build with a bare `unbound variable` —
+# before `docker run`, so no agent, and before the cleanup, so the run
+# leaked the instance and the bot-pool lock. The required set fails HERE
+# and by name; everything else degrades to empty and is reported, so a
+# bootstrap and an AMI that disagree about an optional var cannot kill
+# the run.
+REQUIRED_ENV_VARS=(
+    MODE
+    ISSUE_NUMBER
+    REPO
+    BLITZLOG_ENV
+    S3_LOGS_BUCKET
+    OPENCODE_MODEL
+)
+OPTIONAL_ENV_VARS=(
+    OPENCODE_API_KEY
+    OPENCODE_PROMPT
+    OPENCODE_BASE_URL
+    OPENCODE_API_KEY_SSM_PARAM
+    LOCAL_LLM_ENDPOINT
+    LOCAL_LLM_MODEL
+    LOCAL_LLM_API_KEY
+    LOCAL_LLM_FALLBACK
+    TAILSCALE_AUTH_KEY
+    GIT_AUTHOR_NAME
+    GIT_AUTHOR_EMAIL
+    SESSION_ARCHIVE_BUCKET
+    SESSION_ARCHIVE_PREFIX
+    S3_LOG_PREFIX
+    STT_MODEL
+    STT_LANGUAGE
+    TELEGRAM_BOT_TOKEN
+    TELEGRAM_BOT_NAME
+    TELEGRAM_USER_ID
+    TELEGRAM_SENDER_LOGIN
+)
+
+for var in "${REQUIRED_ENV_VARS[@]}"; do
+    if [ -z "${!var:-}" ]; then
+        log "ERROR: ${ENV_FILE} does not define ${var} (or it is empty)."
+        log "ERROR: the file is written by the Lambda's bootstrap script — re-apply the Lambda (infra/aws/<env>) so the bootstrap and this AMI agree (issue #222)."
+        exit 1
+    fi
+done
+for var in "${OPTIONAL_ENV_VARS[@]}"; do
+    if [ -z "${!var+set}" ]; then
+        log "WARNING: ${ENV_FILE} does not define ${var}; the container gets an empty value."
+    fi
+done
 # Issue #145: 5-min background poll loop that re-reads
 # /blitzlog/<env>/ephemeral/github-token-<N> and rewrites the
 # bind-mounted credential files whenever the value changes (i.e. when
@@ -47,9 +295,6 @@ source /usr/local/bin/blitzlog_token_poll.sh
 # silently ran without its hardening flags would be far worse.
 source /usr/local/bin/container-hardening.env
 export HOME=/root
-
-LOG_FILE="/var/log/backend-bootstrap.log"
-log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"; }
 
 # Issue #164: expand the hardening contract into bash arrays we can
 # splat into `docker run`. `read -r -a` is a bashism, which is fine —
@@ -82,16 +327,6 @@ touch /workspace/.idle
 # /workspace/.idle on every start).
 chown -R "$BLITZLOG_CONTAINER_UID:$BLITZLOG_CONTAINER_GID" /workspace
 
-# Compute IMDSv2 token + region + instance id (host AWS creds via role)
-TOKEN=$(curl -s -X PUT 'http://169.254.169.254/latest/api/token' \
-    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
-INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
-    http://169.254.169.254/latest/meta-data/instance-id)
-REGION=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
-    http://169.254.169.254/latest/dynamic/instance-identity/document \
-    | python3 -c "import sys,json; print(json.load(sys.stdin)['region'])")
-export AWS_REGION="$REGION"
-
 # Write the env file the container reads (and that shutdown.sh sources).
 # Tailscale + local LLM env vars are passed through so the container
 # can join a Tailnet (if TAILSCALE_AUTH_KEY is set) and point opencode
@@ -111,7 +346,11 @@ OPENCODE_MODEL="${OPENCODE_MODEL}"
 OPENCODE_PROMPT="${OPENCODE_PROMPT:-}"
 # Issue #165: the resolved base URL of a BYO / self-hosted endpoint
 # (empty for a built-in provider). The container renders it as the
-# provider's `options.baseURL` together with a `models` map.
+# provider's options.baseURL together with a models map.
+#
+# Issue #222: no backticks in this heredoc body — it is UNQUOTED, so
+# bash would run a backticked span as a command (the "command not
+# found" pair this file used to emit at boot).
 OPENCODE_BASE_URL="${OPENCODE_BASE_URL:-}"
 # Issue #165: the server-derived secret-store path the HOST resolved
 # the API key from. The path is not a secret (the credential itself
@@ -140,8 +379,11 @@ TELEGRAM_SENDER_LOGIN="${TELEGRAM_SENDER_LOGIN:-}"
 # rewrite of /etc/blitzlog.env (which overwrites the bootstrap's
 # write) doesn't lose them. The container's entrypoint.sh
 # reads GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL and runs
-# `git config --global user.{name,email}` so agent commits
+# "git config --global user.{name,email}" so agent commits
 # are attributed to the operator, not root@<hostname>.
+#
+# Issue #222: that command used to be written with backticks, which
+# bash executed on the HOST every time this heredoc was expanded.
 GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-}"
 GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-}"
 STT_MODEL="${STT_MODEL:-base.en}"
@@ -211,35 +453,40 @@ mkdir -p /workspace
 chown -R "$BLITZLOG_CONTAINER_UID:$BLITZLOG_CONTAINER_GID" /var/log/blitzlog
 
 # Common env vars (passed to every container launch).
+#
+# Issue #222: every expansion is `${VAR:-}`, so the array can no longer
+# be the thing that kills the run. The required vars are checked by name
+# in the env contract above; the optional ones degrade to empty here and
+# are reported there.
 COMMON_ARGS=(
-    -e "MODE=$MODE"
-    -e "ISSUE_NUMBER=$ISSUE_NUMBER"
-    -e "REPO=$REPO"
-    -e "OPENCODE_MODEL=$OPENCODE_MODEL"
-    -e "OPENCODE_PROMPT=$OPENCODE_PROMPT"
-    -e "OPENCODE_API_KEY=$OPENCODE_API_KEY"
+    -e "MODE=${MODE:-}"
+    -e "ISSUE_NUMBER=${ISSUE_NUMBER:-}"
+    -e "REPO=${REPO:-}"
+    -e "OPENCODE_MODEL=${OPENCODE_MODEL:-}"
+    -e "OPENCODE_PROMPT=${OPENCODE_PROMPT:-}"
+    -e "OPENCODE_API_KEY=${OPENCODE_API_KEY:-}"
     # Issue #165: the resolved base URL + the path the API key was
     # resolved from. The key itself is what the container uses.
-    -e "OPENCODE_BASE_URL=$OPENCODE_BASE_URL"
-    -e "OPENCODE_API_KEY_SSM_PARAM=$OPENCODE_API_KEY_SSM_PARAM"
-    -e "LOCAL_LLM_ENDPOINT=$LOCAL_LLM_ENDPOINT"
-    -e "LOCAL_LLM_MODEL=$LOCAL_LLM_MODEL"
-    -e "LOCAL_LLM_API_KEY=$LOCAL_LLM_API_KEY"
-    -e "LOCAL_LLM_FALLBACK=$LOCAL_LLM_FALLBACK"
-    -e "TAILSCALE_AUTH_KEY=$TAILSCALE_AUTH_KEY"
-    -e "OPENCODE_SERVER_PASSWORD=$OPENCODE_SERVER_PASSWORD"
-    -e "BLITZLOG_ENV=$BLITZLOG_ENV"
-    -e "S3_LOGS_BUCKET=$S3_LOGS_BUCKET"
-    -e "SESSION_ARCHIVE_BUCKET=$SESSION_ARCHIVE_BUCKET"
-    -e "SESSION_ARCHIVE_PREFIX=$SESSION_ARCHIVE_PREFIX"
-    -e "S3_LOG_PREFIX=$S3_LOG_PREFIX"
+    -e "OPENCODE_BASE_URL=${OPENCODE_BASE_URL:-}"
+    -e "OPENCODE_API_KEY_SSM_PARAM=${OPENCODE_API_KEY_SSM_PARAM:-}"
+    -e "LOCAL_LLM_ENDPOINT=${LOCAL_LLM_ENDPOINT:-}"
+    -e "LOCAL_LLM_MODEL=${LOCAL_LLM_MODEL:-}"
+    -e "LOCAL_LLM_API_KEY=${LOCAL_LLM_API_KEY:-}"
+    -e "LOCAL_LLM_FALLBACK=${LOCAL_LLM_FALLBACK:-}"
+    -e "TAILSCALE_AUTH_KEY=${TAILSCALE_AUTH_KEY:-}"
+    -e "OPENCODE_SERVER_PASSWORD=${OPENCODE_SERVER_PASSWORD:-}"
+    -e "BLITZLOG_ENV=${BLITZLOG_ENV:-}"
+    -e "S3_LOGS_BUCKET=${S3_LOGS_BUCKET:-}"
+    -e "SESSION_ARCHIVE_BUCKET=${SESSION_ARCHIVE_BUCKET:-}"
+    -e "SESSION_ARCHIVE_PREFIX=${SESSION_ARCHIVE_PREFIX:-}"
+    -e "S3_LOG_PREFIX=${S3_LOG_PREFIX:-}"
     # Issue #164: GITHUB_TOKEN is deliberately NOT passed to the
     # container. The host owns the credential files and mounts them
     # READ-ONLY, so the agent gets its credentials without the token
     # ever appearing in the container's environment (where `docker
     # inspect` and every same-uid process could read it).
-    -e "GIT_AUTHOR_NAME=$GIT_AUTHOR_NAME"
-    -e "GIT_AUTHOR_EMAIL=$GIT_AUTHOR_EMAIL"
+    -e "GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-}"
+    -e "GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-}"
     # Issue #165: the container has no AWS credentials BY DESIGN. This
     # makes the AWS SDK refuse the instance metadata service as well,
     # on top of the host-side iptables rule that drops IMDS traffic
@@ -247,18 +494,17 @@ COMMON_ARGS=(
     -e "AWS_EC2_METADATA_DISABLED=true"
 )
 
-# Mode-specific env vars. We don't reference these outside the
-# matching branch — `set -u` would otherwise kill the script when a
-# var that isn't declared in /etc/blitzlog.env for the current mode
-# is read. This is intentional: a future contributor adding a var the
-# watchdog should pass gets a loud failure, not a silent empty value.
+# Mode-specific env vars. They stay in the assisted branch — an
+# autonomous run has no Telegram bot and no STT — and, like the block
+# above, they degrade to empty rather than aborting the watchdog under
+# `set -u` (issue #222; the env contract reports the missing ones).
 if [ "$MODE" = "assisted" ]; then
     COMMON_ARGS+=(
-        -e "STT_MODEL=$STT_MODEL"
-        -e "STT_LANGUAGE=$STT_LANGUAGE"
-        -e "TELEGRAM_BOT_TOKEN=$TELEGRAM_BOT_TOKEN"
-        -e "TELEGRAM_BOT_NAME=$TELEGRAM_BOT_NAME"
-        -e "TELEGRAM_USER_ID=$TELEGRAM_USER_ID"
+        -e "STT_MODEL=${STT_MODEL:-}"
+        -e "STT_LANGUAGE=${STT_LANGUAGE:-}"
+        -e "TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}"
+        -e "TELEGRAM_BOT_NAME=${TELEGRAM_BOT_NAME:-}"
+        -e "TELEGRAM_USER_ID=${TELEGRAM_USER_ID:-}"
     )
 fi
 
@@ -378,13 +624,11 @@ rm -f /workspace/.shutdown
 # get-only credential helper instead.
 #
 # `set -e` is active, so a non-zero `docker run` aborted the script
-# right here — before the cleanup below (log upload, bot-lock release,
-# SSM/schedule teardown, instance terminate) could run. A failed agent
-# run therefore left the instance alive, the bot-pool lock held and the
-# logs on the instance instead of in S3. Capture the exit code instead
-# of letting errexit kill the watchdog; the cleanup path runs either
-# way and the script exits with the container's code at the very end.
-CONTAINER_EXIT=0
+# right here — before the cleanup could run. The exit code is captured
+# instead of letting errexit kill the watchdog, and since issue #222 the
+# cleanup is an EXIT trap that runs on every exit path, not only this
+# one. `CONTAINER_EXIT` is initialised at the top of the script so the
+# trap has it even when the container is never reached.
 
 # Defense in depth (issue #175): block the instance metadata service
 # from the CONTAINER's network.
@@ -441,41 +685,6 @@ else
     log "ERROR: refusing to start the agent container — without the IMDS block it could assume the instance role and read SSM parameters it must not see (issue #175)"
     CONTAINER_EXIT=1
 fi
-# The watcher auto-exits once it sends SIGTERM (the while loop ends
-# when .shutdown appears). If .shutdown was never touched (autonomous
-# mode finished, agent ran to completion), the watcher is still
-# polling — kill it explicitly.
-kill "$WATCHER_PID" 2>/dev/null || true
-wait "$WATCHER_PID" 2>/dev/null || true
-
-# Kill the token refresh poll loop now that the container has
-# exited. The poll loop's `trap 'exit 0' TERM` makes the SIGTERM
-# immediate. We don't `wait` — bash's `wait` for a non-direct
-# child is unreliable when the subshell was spawned from a function
-# (see blitzlog_token_poll.sh's comment on why we use a global PID
-# instead of `$(...)` capture). A 100 ms grace period lets the trap
-# fire and the subshell exit cleanly; if it's still alive after
-# that, we send SIGKILL so it doesn't become a zombie carried to
-# the EC2 instance shutdown.
-if [ -n "${BLITZLOG_TOKEN_POLL_PID:-}" ]; then
-    log "Stopping token refresh poll loop (pid=${BLITZLOG_TOKEN_POLL_PID})"
-    kill "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
-    # 100 ms grace period. 5 ticks of 20 ms each is enough for the
-    # `trap 'exit 0' TERM` to fire even on a busy host; if the
-    # process is still alive after that, SIGTERM is being ignored
-    # and we escalate.
-    for _ in 1 2 3 4 5; do
-        if ! kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
-            break
-        fi
-        sleep 0.02
-    done
-    if kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
-        log "Token refresh poll loop did not exit on SIGTERM; sending SIGKILL"
-        kill -9 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
-    fi
-fi
-
 log "Container exited with code $CONTAINER_EXIT"
 
 # Decode known LLM-provider API errors into actionable log lines.
@@ -493,91 +702,10 @@ if [ -f /var/log/blitzlog/opencode.log ] && grep -qE "rate.?limit|quota.?exceede
     log "ACTIONABLE: Wait for the quota window to reset, then re-trigger."
 fi
 
-# Stamp every object from this run with the same timestamp+instance prefix,
-# so all files from one EC2 run sort together and never overwrite each
-# other (or a previous run's files on the same issue).
-RUN_TS=$(date -u +%Y%m%d_%H%M)
-RUN_TAG="${RUN_TS}_i${INSTANCE_ID}"
-
-# Defensive default for AMIs baked before S3_LOG_PREFIX was added to the
-# bootstrap env file. Falls back to the legacy flat env/logs/ path so a
-# mid-deploy window (new lambda, old AMI) doesn't produce double-slash
-# keys.
-: "${S3_LOG_PREFIX:=${BLITZLOG_ENV}/logs}"
-
-# Upload container + host logs to S3 (BOTH per user request).
-for log in /var/log/blitzlog/*.log /var/log/backend-bootstrap.log; do
-    [ -f "$log" ] || continue
-    log_name=$(basename "$log")
-    log "Uploading $log_name to S3"
-    blitzlog_s3_put "${S3_LOGS_BUCKET}" \
-        "${S3_LOG_PREFIX}/${RUN_TAG}_${log_name}" \
-        "$log" || true
-done
-
-# Upload session artifacts the container wrote to /workspace/.blitzlog/
-for f in /workspace/.blitzlog/*; do
-    [ -f "$f" ] || continue
-    fname=$(basename "$f")
-    log "Uploading $fname to S3"
-    blitzlog_s3_put "${SESSION_ARCHIVE_BUCKET:-${S3_LOGS_BUCKET}}" \
-        "${SESSION_ARCHIVE_PREFIX}/${RUN_TAG}_${fname}" \
-        "$f" || true
-done
-
-# Release the bot pool lock (S3 delete) — required so the same bot can
-# be picked up by the next agent run.
-if [ -n "${TELEGRAM_BOT_NAME:-}" ] && [ -n "${TELEGRAM_SENDER_LOGIN:-}" ]; then
-    log "Releasing bot pool lock for ${TELEGRAM_SENDER_LOGIN}/${TELEGRAM_BOT_NAME}"
-    blitzlog_s3_rm "${S3_LOGS_BUCKET}" \
-        "bot-pool-locks/${TELEGRAM_SENDER_LOGIN}/${TELEGRAM_BOT_NAME}.json" \
-        2>/dev/null || true
-fi
-
-# Clean up container
-sudo docker rm -f blitzlog-agent || true
-
-# Clean up instance-owned AWS state BEFORE terminating this instance.
-# Once terminate-instances runs, the instance is shutting down and
-# subsequent AWS calls from this script may fail. Both cleanups are
-# idempotent (the SSM delete is per-issue; the schedule group delete
-# cascade-deletes every refresh-event schedule for this instance).
-#
-# ORDER MATTERS: the schedule group is deleted FIRST so the refresh
-# chain cannot fire another iteration. The chain writes the token
-# into SSM, so deleting the SSM parameter first would leave a window
-# in which a firing iteration re-creates it — a zombie token that
-# outlives the run.
-#
-# The group delete needs BOTH `scheduler:DeleteScheduleGroup` (on the
-# group) and `scheduler:DeleteSchedule` (on each child schedule)
-# because EventBridge Scheduler authorises the cascade against the
-# schedules. The EC2 role carries both grants; without the second
-# one the delete fails with AccessDenied and the group survives the
-# run, which makes the NEXT run's first CreateSchedule collide with
-# the leftover iter-0 (ConflictException) — no chain, and the agent's
-# token dies 1 h after the launch-time mint.
-log "Tearing down instance-owned AWS state"
-if [ -n "${GITHUB_TOKEN_SCHED_GROUP:-}" ]; then
-    log "Deleting schedule group ${GITHUB_TOKEN_SCHED_GROUP} (cascade-deletes all chain events)"
-    if ! sched_out=$(aws scheduler delete-schedule-group \
-        --name "${GITHUB_TOKEN_SCHED_GROUP}" \
-        --region "$REGION" 2>&1); then
-        log "WARNING: failed to delete schedule group ${GITHUB_TOKEN_SCHED_GROUP}: ${sched_out}"
-        log "WARNING: the refresh chain may outlive this run. The next run's first CreateSchedule can collide with a leftover schedule (ConflictException) and the chain will not start."
-    fi
-fi
-if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
-    log "Deleting SSM token at ${GITHUB_TOKEN_SSM_PARAM}"
-    aws ssm delete-parameter \
-        --name "${GITHUB_TOKEN_SSM_PARAM}" \
-        --region "$REGION" 2>/dev/null || true
-fi
-
-# Terminate the EC2 instance
-log "Terminating instance ${INSTANCE_ID}"
-aws ec2 terminate-instances \
-    --instance-id "$INSTANCE_ID" \
-    --region "$REGION" || true
-
+# Everything else — killing the background helpers, uploading the logs
+# and the session artifacts, releasing the bot-pool lock, tearing down
+# the SSM token and its refresh schedule group, terminating the instance
+# — is the `cleanup` function the EXIT trap runs (issue #222). Exiting
+# here is what triggers it, so a failed run and a successful one leave
+# the same state behind.
 exit "$CONTAINER_EXIT"
