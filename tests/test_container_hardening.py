@@ -745,10 +745,14 @@ class TestContainerRuntimeIdentity(unittest.TestCase):
         self.assertIn(
             "COPY opencode/plugins/ /opt/blitzlog/opencode/plugins/", self.dockerfile
         )
-        self.assertIn(
-            "COPY opencode/tools/ /opt/blitzlog/opencode/tools/", self.dockerfile
-        )
         self.assertIn("COPY opencode/lib/ /opt/blitzlog/opencode/lib/", self.dockerfile)
+        # Issue #218: OpenCode 2 registers tools from a plugin, so there
+        # is no separate tools/ directory to bake.
+        self.assertNotIn(
+            "COPY opencode/tools/",
+            self.dockerfile,
+            "the shutdown tool is a plugin under V2",
+        )
         self.assertNotIn(
             f"COPY opencode/plugins/ {home}/",
             self.dockerfile,

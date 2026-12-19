@@ -3,9 +3,9 @@
 # opencode components into the agent's HOME.
 #
 # Issue #164: the opencode plugins (idle_watchdog, periodic_autosave,
-# session_archive, spot_watchdog), the tools (shutdown) and the shared
-# lib are baked into /opt/blitzlog/opencode by the Dockerfile — NOT
-# under $HOME. The container's rootfs is read-only and its HOME is a
+# session_archive, spot_watchdog, shutdown) and the shared lib are
+# baked into /opt/blitzlog/opencode by the Dockerfile — NOT under
+# $HOME. The container's rootfs is read-only and its HOME is a
 # tmpfs, so anything baked under $HOME would be shadowed at runtime.
 #
 # This script copies the baked components into $HOME/.config/opencode
@@ -23,7 +23,7 @@ set -eu
 BAKED_DIR="${BAKED_OPENCODE_DIR:-/opt/blitzlog/opencode}"
 TARGET_DIR="${HOME:?HOME is not set}/.config/opencode"
 
-for component in plugins tools lib; do
+for component in plugins lib; do
     if [ -d "$BAKED_DIR/$component" ]; then
         mkdir -p "$TARGET_DIR/$component"
         cp -R "$BAKED_DIR/$component/." "$TARGET_DIR/$component/"

@@ -61,7 +61,8 @@ CLI_TIMEOUT="${_SHUTDOWN_CLI_TIMEOUT:-30}"
 SESSION_ID=$(timeout "$CLI_TIMEOUT" opencode session list --format json -n 1 2>/dev/null \
     | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])" 2>/dev/null || echo "")
 if [ -n "$SESSION_ID" ]; then
-    timeout "$CLI_TIMEOUT" opencode export "$SESSION_ID" \
+    # V2 moved the export under the session subcommand.
+    timeout "$CLI_TIMEOUT" opencode session export "$SESSION_ID" \
         > "/workspace/.blitzlog/session-archive-${SESSION_ID}.json" 2>/dev/null || true
     BRANCH=$(git -C /workspace/repo branch --show-current 2>/dev/null || echo "")
     COMMIT=$(git -C /workspace/repo rev-parse HEAD 2>/dev/null || echo "")

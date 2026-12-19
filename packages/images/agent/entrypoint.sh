@@ -4,7 +4,7 @@
 # Single bash entrypoint that branches on $MODE:
 #   autonomous: git clone target repo, install project toolchain via mise,
 #               exec opencode run --agent build.
-#   assisted:   start whisper-stt-shim + opencode serve + telegram-bot, idle
+#   assisted:   start whisper-stt-shim + opencode service + telegram-bot, idle
 #               until SIGTERM.
 #
 # The container has NO AWS credentials. The host user-data reads SSM and
@@ -24,7 +24,7 @@ set -o pipefail
 # foreground terminal must see the entrypoint's progress. The watchdog's
 # pickup file (/var/log/blitzlog/opencode.log) is written by log()
 # below, which dual-writes to stderr and that file. Service processes
-# (whisper-stt-shim, opencode serve, telegram-bot) have their own
+# (whisper-stt-shim, opencode service, telegram-bot) have their own
 # per-file redirects and are unaffected.
 mkdir -p /var/log/blitzlog
 
@@ -121,15 +121,158 @@ shutdown() {
     if [ -n "${SHIM_PID:-}" ]; then
         kill "$SHIM_PID" 2>/dev/null || true
     fi
-    if [ -n "${SERVE_PID:-}" ]; then
-        kill "$SERVE_PID" 2>/dev/null || true
-    fi
     if [ -n "${BOT_PID:-}" ]; then
         kill "$BOT_PID" 2>/dev/null || true
     fi
+    # The opencode service is a background daemon we did not fork, so
+    # there is no PID of ours to signal. `service stop` asks it to
+    # shut down and removes its registration file.
+    opencode service stop >/dev/null 2>&1 || true
     exit 0
 }
 trap shutdown TERM INT
+
+# --- The OpenCode service (OpenCode 2) ---
+#
+# OpenCode 2 is client-server: the sessions, the config, the plugins
+# and the tool executions live in a background service, and every
+# client (the `opencode` CLI, the telegram bot, the plugins' own CLI
+# calls) attaches to it. `opencode service start` is that service, and
+# it replaces the foreground `opencode serve` the entrypoint used to
+# run.
+#
+# The port is the SERVICE's choice, not ours: the service registers
+# itself with the URL it bound to, and we read that URL back. Nothing
+# outside the container can reach it — no port is published — so the URL
+# is an internal detail, and the codebase has no reason to carry a
+# port number.
+OPENCODE_SERVICE_REGISTRATION="$HOME/.local/state/opencode/service.json"
+SERVICE_URL=""
+
+# The service's own URL, or nothing when it is not running.
+opencode_service_url() {
+    if [ -f "$OPENCODE_SERVICE_REGISTRATION" ]; then
+        url=$(jq -r '.url // empty' "$OPENCODE_SERVICE_REGISTRATION" 2>/dev/null || echo "")
+        if [ -n "$url" ]; then
+            printf '%s' "$url"
+            return 0
+        fi
+    fi
+    # `service status` prints the URL when the service is up and the
+    # literal "stopped" when it is not.
+    url=$(opencode service status 2>/dev/null | head -1)
+    case "$url" in
+        http://*|https://*) printf '%s' "$url"; return 0 ;;
+    esac
+    return 1
+}
+
+# Are the blitzlog plugins loaded?
+#
+# The server boots a location's services LAZILY: the first query for
+# that location triggers the boot and answers before the plugins have
+# registered, so this returns false on the first call and true on the
+# next one. The plugin list is the server's own view of what it
+# loaded — the only trustworthy signal, because a plugin that fails to
+# load is SILENT.
+#
+# The expected ids are the plugins' own ids. An empty set would make
+# this pass vacuously, so the comparison is against a fixed list.
+opencode_plugins_loaded() {
+    curl -fs --max-time 5 --connect-timeout 2 \
+        -u "opencode:${OPENCODE_SERVER_PASSWORD}" \
+        "$SERVICE_URL/api/plugin" 2>/dev/null \
+    | python3 -c "
+import json
+import sys
+
+EXPECTED = {
+    'blitzlog.idle-watchdog',
+    'blitzlog.periodic-autosave',
+    'blitzlog.session-archive',
+    'blitzlog.spot-watchdog',
+    'blitzlog.shutdown',
+}
+try:
+    plugins = json.load(sys.stdin).get('data', [])
+except Exception:
+    sys.exit(1)
+active = {
+    p.get('id')
+    for p in plugins
+    if (p.get('state') or {}).get('status') == 'active'
+}
+missing = EXPECTED - active
+if missing:
+    print('missing: ' + ', '.join(sorted(missing)), file=sys.stderr)
+    sys.exit(1)
+"
+}
+
+# Start the service and wait until it answers AND the plugins are up.
+#
+# The password goes through `service set`, because that is the only
+# knob the managed service reads — OPENCODE_SERVER_PASSWORD configures
+# a foreground `opencode serve`, not the service. Every `service set`
+# STOPS a running service, so all of them have to happen before the
+# start.
+#
+# The username is always "opencode" in V2; OPENCODE_SERVER_USERNAME is
+# gone.
+start_opencode_service() {
+    opencode service set hostname 127.0.0.1 >/dev/null 2>&1 || true
+    opencode service set password "$OPENCODE_SERVER_PASSWORD" >/dev/null 2>&1 || true
+    opencode service start >>/var/log/blitzlog/opencode-service.log 2>&1 || true
+
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if SERVICE_URL="$(opencode_service_url)"; then
+            # --max-time 3 caps each request at 3s; --connect-timeout 2
+            # bounds the TCP handshake. Without these, a service that is
+            # up (port listening) but slow traps curl forever — the
+            # shell blocks in waitpid, the loop never increments i, and
+            # the agent never starts. The whole loop is then hard-bounded
+            # at 30 × (3 + 2) ≈ 150 s worst case instead of "forever."
+            if curl -fs --max-time 3 --connect-timeout 2 \
+                   -u "opencode:${OPENCODE_SERVER_PASSWORD}" \
+                   -o /dev/null \
+                   "$SERVICE_URL/api/info" 2>/dev/null; then
+                log "opencode service is up at $SERVICE_URL (after ${i}s)"
+                break
+            fi
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+
+    if [ -z "$SERVICE_URL" ]; then
+        log "FATAL: the opencode service did not start"
+        return 1
+    fi
+
+    # The plugins gate the run. Without them the agent has no idle
+    # heartbeat (so the host's idle deadline fires under a working
+    # agent), no autosave, no session archive and no shutdown tool —
+    # and it would look perfectly healthy while it did all of that.
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if opencode_plugins_loaded; then
+            log "opencode plugins loaded (after ${i}s)"
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+
+    log "FATAL: the blitzlog opencode plugins did not load — the agent would run without its idle heartbeat, autosave, session archive and shutdown tool."
+    return 1
+}
+
+# The service's password. The host generates one and passes it in (the
+# watchdog writes it to /etc/blitzlog.env); the local path generates one
+# here. The same value authenticates every client in the container.
+OPENCODE_SERVER_PASSWORD="${OPENCODE_SERVER_PASSWORD:-$(openssl rand -hex 16)}"
+export OPENCODE_SERVER_PASSWORD
 
 # --- 1. Configure git credentials ---
 #
@@ -227,11 +370,11 @@ fi
 # "minimax-coding-plan/MiniMax-M3.1-Flash"). opencode parses this format
 # directly. The provider prefix is extracted locally so we can register
 # the API key for it. Local shell variables are used (no export) to
-# avoid conflicts with opencode serve's environment.
+# avoid conflicts with opencode's environment.
 #
 # Local LLM support: when LOCAL_LLM_ENDPOINT is set, we emit a
-# provider.local block (baseURL = the endpoint, model registered under
-# provider.local.models) and skip the cloud provider entirely — mirrors
+# providers.local block (baseURL = the endpoint, model registered under
+# providers.local.models) and skip the cloud provider entirely — mirrors
 # the lambda's _write_opencode_config_script local_provider branch in
 # lambda/scripts/_common.py:255-335. OPENCODE_API_KEY is intentionally
 # not exported when a local LLM is configured so opencode has no cloud
@@ -245,7 +388,7 @@ fi
 opencode_model="${OPENCODE_MODEL:-}"
 opencode_api_key="${OPENCODE_API_KEY:-}"
 # Issue #165: the resolved base URL of a BYO / self-hosted endpoint.
-# Empty for a built-in provider. When set, the provider is a CUSTOM
+# Empty for a built-in provider. When set, the provider is CUSTOM
 # one, so opencode needs an explicit `models` map (see
 # write_cloud_config below).
 opencode_base_url="${OPENCODE_BASE_URL:-}"
@@ -259,15 +402,39 @@ fi
 
 # Local LLM env (mirrors _local_llm_env_block in lambda/scripts/_common.py:42-65).
 # When LOCAL_LLM_ENDPOINT is set, the opencode config below emits a
-# provider.local block and skips the cloud provider.
+# providers.local block and skips the cloud provider.
 local_llm_endpoint="${LOCAL_LLM_ENDPOINT:-}"
 local_llm_model="${LOCAL_LLM_MODEL:-}"
 local_llm_api_key="${LOCAL_LLM_API_KEY:-}"
 local_llm_fallback="${LOCAL_LLM_FALLBACK:-closed}"
 
+# Permissions.
+#
+# OpenCode 2 replaced V1's `permission` map with one ordered array
+# where the LAST matching rule wins. V2's built-in base policy already
+# allows everything except `.env` reads, which ask — and blitzlog's
+# agent runs unattended, where a rule that waits for an answer nobody
+# can give is a lost run. So the array states the effective V1 posture
+# explicitly instead of inheriting it.
+#
+# `question` is denied: it is a V2-only tool (V1 had no equivalent) and
+# the container has no interactive form channel to answer it. Denying it
+# keeps the V1 behaviour and turns "wait forever" into a crisp error.
+opencode_permissions='[
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" },
+    { "action": "websearch", "resource": "*", "effect": "allow" },
+    { "action": "subagent", "resource": "*", "effect": "allow" },
+    { "action": "question", "resource": "*", "effect": "deny" }
+  ]'
+
 # Agent block for the build agent.
 #
-# The prompt field carries the agent's system prompt. Two parts:
+# The system field carries the agent's system prompt. Two parts:
 #
 #   1. The GitHub-auth facts. The credential in this container is a
 #      GitHub App INSTALLATION token, not a user token. It has no user
@@ -278,15 +445,15 @@ local_llm_fallback="${LOCAL_LLM_FALLBACK:-closed}"
 #      2026-10-27 an agent burned 40 minutes chasing exactly that,
 #      and then misdiagnosed a genuinely broken git as "the app lost
 #      its contents permission" and proposed re-granting permissions
-#      the installation already had.) The same paragraph also tells
-#      the agent what "remote: Repository not found" means on a
+#      the installation already had.) The same paragraph also tells the
+#      agent what "remote: Repository not found" means on a
 #      private repo — it is GitHub's way of saying "this token cannot
 #      read this repo", NOT "the repo is gone" and NOT "the token
 #      expired" (an expired token fails with 401 Bad credentials).
 #
 #   2. The shutdown-tool hint, assisted mode only (the bot needs to
-#      know it can ask for shutdown). In autonomous mode the prompt
-#      is omitted to keep the config minimal.
+#      know it can ask for shutdown). In autonomous mode the prompt is
+#      omitted to keep the config minimal.
 #
 # Mirrors the lambda's _write_opencode_config_script in
 # lambda/scripts/_common.py:455.
@@ -297,10 +464,10 @@ github_auth_prompt='Your GitHub credential is a GitHub App installation token (g
 
 if [ "${MODE:-autonomous}" = "assisted" ]; then
     agent_prompt=',
-      "prompt": "'"$github_auth_prompt"' You have a shutdown tool available. Use it when the user asks to shut down or terminate the instance."'
+      "system": "'"$github_auth_prompt"' You have a shutdown tool available. Use it when the user asks to shut down or terminate the instance."'
 else
     agent_prompt=',
-      "prompt": "'"$github_auth_prompt"'"'
+      "system": "'"$github_auth_prompt"'"'
 fi
 
 mkdir -p "$HOME/.config/opencode"
@@ -320,6 +487,12 @@ mkdir -p "$HOME/.config/opencode"
 #     model id (everything after the FIRST slash of the model
 #     string), matching opencode's provider/model parsing.
 #
+# V2 splits a provider into the runtime package, the endpoint and the
+# request settings: `npm` became `package`, `options` became
+# `settings`, and `api` became `settings.baseURL`. A custom provider
+# also needs the OpenAI-compatible runtime package, because opencode
+# has no built-in catalogue entry for it.
+#
 # The API key written here is the RESOLVED credential for this run
 # (the per-user key when the buyer supplied one, the org key
 # otherwise) — the host fetched it from the resolved secret path.
@@ -333,14 +506,16 @@ write_cloud_config() {
   "compaction": {
     "auto": false
   },
-  "agent": {
+  "agents": {
     "build": {
       "steps": ${opencode_max_steps}${agent_prompt}
     }
   },
-  "provider": {
+  "permissions": ${opencode_permissions},
+  "providers": {
     "${opencode_provider}": {
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "${opencode_base_url}",
         "apiKey": "${opencode_api_key}"
       },
@@ -360,14 +535,15 @@ OPENCODE_CFG
   "compaction": {
     "auto": false
   },
-  "agent": {
+  "agents": {
     "build": {
       "steps": ${opencode_max_steps}${agent_prompt}
     }
   },
-  "provider": {
+  "permissions": ${opencode_permissions},
+  "providers": {
     "${opencode_provider}": {
-      "options": {
+      "settings": {
         "apiKey": "${opencode_api_key}"
       }
     }
@@ -384,15 +560,15 @@ if [ -n "${OPENCODE_CONFIG_JSON:-}" ]; then
 else
     # Fallback: render from env vars (local test path). Mirrors the
     # lambda's _write_opencode_config_script structure (default_agent,
-    # compaction, agent.build.steps, provider).
+    # compaction, agents.build.steps, providers).
     if [ -n "$local_llm_endpoint" ]; then
-        # Local LLM path — emit provider.local, omit the cloud
+        # Local LLM path — emit providers.local, omit the cloud
         # provider entirely. The model id may contain a slash
         # (e.g. "qwen/qwen3.8-27b"); opencode's model parser uses
         # the FIRST slash as provider/model separator, so a model
         # like that parses as (provider=local, model=qwen/qwen3.8-27b)
         # and we must register it under the exact same key in
-        # provider.models for opencode to find it. We shell-escape
+        # providers.models for opencode to find it. We shell-escape
         # the model id by wrapping in double quotes (the heredoc
         # already escapes the value).
         log "Configuring opencode for local LLM: $local_llm_endpoint (model=$local_llm_model)"
@@ -405,14 +581,16 @@ else
   "compaction": {
     "auto": false
   },
-  "agent": {
+  "agents": {
     "build": {
       "steps": ${opencode_max_steps}${agent_prompt}
     }
   },
-  "provider": {
+  "permissions": ${opencode_permissions},
+  "providers": {
     "local": {
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "${local_llm_endpoint}",
         "apiKey": "${local_llm_api_key}"
       },
@@ -432,14 +610,16 @@ OPENCODE_CFG
   "compaction": {
     "auto": false
   },
-  "agent": {
+  "agents": {
     "build": {
       "steps": ${opencode_max_steps}${agent_prompt}
     }
   },
-  "provider": {
+  "permissions": ${opencode_permissions},
+  "providers": {
     "local": {
-      "options": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
         "baseURL": "${local_llm_endpoint}"
       },
       "models": {
@@ -462,11 +642,12 @@ OPENCODE_CFG
   "compaction": {
     "auto": false
   },
-  "agent": {
+  "agents": {
     "build": {
       "steps": ${opencode_max_steps}${agent_prompt}
     }
-  }
+  },
+  "permissions": ${opencode_permissions}
 }
 OPENCODE_CFG
         cp "$HOME/.config/opencode/opencode.jsonc" "$HOME/.config/opencode/opencode.json"
@@ -543,7 +724,7 @@ fi
 #   assisted:   5x retry @ 30s; send Telegram prompt with retry/cloud/
 #              abort options. If LOCAL_LLM_FALLBACK=cloud and a cloud
 #              key is set, the cloud option rewrites opencode.json to
-#              use the cloud provider and restarts opencode serve.
+#              use the cloud provider.
 preflight_local_llm() {
     local endpoint="${LOCAL_LLM_ENDPOINT}"
     local max_retries="${LOCAL_LLM_MAX_RETRIES:-10}"
@@ -627,22 +808,19 @@ for u in data:
                 log "User chose cloud fallback; switching inference to cloud"
                 # Re-emit the cloud opencode.json (with the RESOLVED
                 # credential, plus the baseURL + models map when the
-                # run uses a BYO endpoint) and restart opencode serve.
+                # run uses a BYO endpoint).
+                #
+                # Nothing has to be restarted: the preflight runs BEFORE
+                # the service starts, so there is no server to bounce —
+                # and OpenCode 2 reloads a changed config by itself
+                # anyway. (V1 restarted a foreground server here, which
+                # meant starting a SECOND one when the assisted branch
+                # reached its own serve call.)
                 write_cloud_config
-                # Restart opencode serve (assisted mode only)
-                if [ -n "${SERVE_PID:-}" ] && kill -0 "$SERVE_PID" 2>/dev/null; then
-                    kill "$SERVE_PID" 2>/dev/null || true
-                    wait "$SERVE_PID" 2>/dev/null || true
-                fi
-                OPENCODE_SERVER_USERNAME=agent
-                OPENCODE_SERVER_PASSWORD="${OPENCODE_SERVER_PASSWORD:-$(openssl rand -hex 16)}"
-                export OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD
-                setsid opencode serve --hostname 127.0.0.1 --port 4096 >>/var/log/blitzlog/opencode-serve.log 2>&1 &
-                SERVE_PID=$!
                 curl -s -X POST "https://api.telegram.org/bot${bot_token}/sendMessage" \
                     -d chat_id="${user_id}" \
                     -d text="Switched to cloud fallback (user request). Inference now going to ${opencode_model}." || true
-                log "Cloud fallback active. SERVE_PID=$SERVE_PID"
+                log "Cloud fallback active (config rewritten; the service starts with the cloud provider)"
             else
                 log "User chose cloud but OPENCODE_API_KEY is unset; aborting"
                 /usr/local/bin/assisted-shutdown.sh
@@ -726,6 +904,17 @@ if [ "$MODE" = "autonomous" ]; then
         fi
     fi
 
+    # The service owns the session, the plugins and the tool executions;
+    # `opencode run` attaches to it. Starting it here (rather than
+    # letting the CLI start a private one) is what lets the plugins'
+    # own `opencode session export` calls reach the same server that
+    # holds the session.
+    cd /workspace/repo
+    log "Starting the opencode service"
+    if ! start_opencode_service; then
+        exit 1
+    fi
+
     log "Launching opencode run --agent build"
     # Tee opencode's stdout+stderr to a host-visible log file
     # (/var/log/blitzlog/opencode-run.log → /tmp/blitzlog-logs/ on the
@@ -780,7 +969,7 @@ if [ "$MODE" = "autonomous" ]; then
 
     exit "$EXIT"
 else
-    # --- Assisted: long-running opencode serve + telegram-bot ---
+    # --- Assisted: long-running opencode service + telegram-bot ---
     log "Assisted mode: cloning ${REPO:-<unknown-repo>}"
     # Bot config dir holds settings.json (auto-select below) and .env
     # (bot startup below). Both write paths need the dir to exist.
@@ -807,70 +996,37 @@ else
         fi
     fi
 
-    log "Assisted mode: starting opencode serve"
-
-    # Generate server-side auth credentials. The bot uses these to
-    # authenticate against opencode serve's /v1/* endpoints. Note the
-    # ordering: export FIRST, then run opencode serve (which inherits
-    # the env). The env vars do NOT need to be inlined on the opencode
-    # serve command line because the shell already has them exported.
-    OPENCODE_SERVER_USERNAME=agent
-    OPENCODE_SERVER_PASSWORD="${OPENCODE_SERVER_PASSWORD:-$(openssl rand -hex 16)}"
-    export OPENCODE_SERVER_USERNAME OPENCODE_SERVER_PASSWORD
+    # The service owns the session, the plugins and the tool executions;
+    # the bot and the CLI attach to it. Run it from /workspace/repo so
+    # the project it serves is the agent's repository (matches main's
+    # pre-docker flow).
+    cd /workspace/repo
+    log "Assisted mode: starting the opencode service"
+    if ! start_opencode_service; then
+        exit 1
+    fi
 
     # Model config for the bot is derived locally from OPENCODE_MODEL
     # earlier (see block 3). The bot receives OPENCODE_MODEL_ID and
     # OPENCODE_MODEL_PROVIDER via the `setsid env ...` line below —
-    # we deliberately do NOT export them globally so opencode serve
-    # (running in this same shell) does not pick them up.
-
-    # Start opencode serve via setsid so it gets its own process group
-    # (independent of the entrypoint shell's controlling terminal).
-    # This is the systemd-style daemonization the test was missing.
-    # Run from /workspace/repo so opencode serve can auto-discover the
-    # project at the /project endpoint (matches main's pre-docker flow).
-    cd /workspace/repo
-    setsid opencode serve --hostname 127.0.0.1 --port 4096 >>/var/log/blitzlog/opencode-serve.log 2>&1 &
-    SERVE_PID=$!
-    # Wait for opencode serve to be ready. Matches the pre-Docker lambda
-    # bootstrap's 30 × 2 s = 60 s budget — gives project discovery time
-    # to populate /project before we curl it; otherwise the bot starts
-    # without a pre-selected project and the user has to run /projects
-    # manually. Pre-Docker flow had this same 60 s budget (lambda/handler.py
-    # at commit 0a8edcb); it was inadvertently tightened to 5 s when the
-    # logic moved into the container entrypoint (commit c7d914a).
-    i=0
-    while [ "$i" -lt 30 ]; do
-        # --max-time 3 caps each request at 3s; --connect-timeout 2
-        # bounds the TCP handshake. Without these, an opencode serve that
-        # is up (port 4096 listening) but slow on / traps curl forever
-        # — the shell blocks in waitpid, the loop never increments i,
-        # and the bot never starts. The whole loop is then hard-bounded
-        # at 30 × (3 + 2) ≈ 150 s worst case instead of "forever."
-        if curl -fs --max-time 3 --connect-timeout 2 \
-               -u "agent:${OPENCODE_SERVER_PASSWORD}" \
-               -o /dev/null \
-               http://127.0.0.1:4096/ 2>/dev/null; then
-            break
-        fi
-        i=$((i + 1))
-        sleep 2
-    done
-    log "opencode serve ready (after ${i}s)"
+    # we deliberately do NOT export them globally so opencode (running
+    # in this same shell) does not pick them up.
 
     # Auto-select project (and session if resuming) in the bot's settings.
-    # Matches main's pre-docker-refactor flow: the bootstrap queried
-    # opencode serve at /project for a project whose worktree matches
-    # /workspace, and wrote $HOME/.config/opencode-telegram-bot/settings.json
-    # so the bot pre-selects the project when it starts (no /projects
-    # prompt required from the user).
+    # Matches main's pre-docker-refactor flow: the bootstrap queried the
+    # server for a project whose root matches /workspace, and wrote
+    # $HOME/.config/opencode-telegram-bot/settings.json so the bot
+    # pre-selects the project when it starts (no /projects prompt
+    # required from the user).
     log "Auto-selecting project and session in bot settings..."
-    PROJECT_JSON=$(curl -sf -u "agent:${OPENCODE_SERVER_PASSWORD}" http://127.0.0.1:4096/project 2>/dev/null | python3 -c "
+    PROJECT_JSON=$(curl -sf -u "opencode:${OPENCODE_SERVER_PASSWORD}" "$SERVICE_URL/api/project" 2>/dev/null | python3 -c "
 import sys, json
 data = json.load(sys.stdin)
 for p in data if isinstance(data, list) else [data]:
-    if p.get('worktree','').startswith('/workspace'):
-        print(json.dumps({'id': p['id'], 'worktree': p['worktree'], 'name': p.get('name', p['worktree'])}))
+    # V2 calls the project root 'canonical'; V1 called it 'worktree'.
+    root = p.get('canonical') or p.get('worktree') or ''
+    if root.startswith('/workspace'):
+        print(json.dumps({'id': p['id'], 'worktree': root, 'name': p.get('name') or root}))
         break
 " 2>/dev/null || echo "")
 
@@ -882,10 +1038,12 @@ for p in data if isinstance(data, list) else [data]:
             # the follow-up to also mount /tmp or move the file).
             RESTORE_SESSION_ID=$(python3 -c "import json; print(json.load(open('/tmp/session-import.json')).get('id',''))" 2>/dev/null || echo "")
             if [ -n "$RESTORE_SESSION_ID" ]; then
-                SESSION_TITLE=$(curl -sf -u "agent:${OPENCODE_SERVER_PASSWORD}" "http://127.0.0.1:4096/session/${RESTORE_SESSION_ID}" 2>/dev/null | python3 -c "
+                SESSION_TITLE=$(curl -sf -u "opencode:${OPENCODE_SERVER_PASSWORD}" "$SERVICE_URL/api/session/${RESTORE_SESSION_ID}" 2>/dev/null | python3 -c "
 import sys, json
-d = json.load(sys.stdin)
-print(json.dumps({'id': d['id'], 'title': d.get('title',''), 'directory': d.get('directory','')}))
+# V2 wraps the session in a 'data' envelope and reports its directory
+# under 'location'.
+d = json.load(sys.stdin).get('data', {})
+print(json.dumps({'id': d.get('id',''), 'title': d.get('title',''), 'directory': (d.get('location') or {}).get('directory','')}))
 " 2>/dev/null || echo "")
                 if [ -n "$SESSION_TITLE" ]; then
                     cat > "$HOME/.config/opencode-telegram-bot/settings.json" <<SETTINGS_EOF
@@ -939,8 +1097,10 @@ SETTINGS_EOF
     {
         printf 'TELEGRAM_BOT_TOKEN=%s\n' "${TELEGRAM_BOT_TOKEN:-}"
         printf 'TELEGRAM_ALLOWED_USER_ID=%s\n' "${TELEGRAM_USER_ID:-}"
-        printf 'OPENCODE_API_URL=http://127.0.0.1:4096\n'
-        printf 'OPENCODE_SERVER_USERNAME=agent\n'
+        printf 'OPENCODE_API_URL=%s\n' "$SERVICE_URL"
+        printf 'OPENCODE_SERVER_VERSION=v2\n'
+        printf 'OPENCODE_SERVER_MODE=service\n'
+        printf 'OPENCODE_SERVER_USERNAME=opencode\n'
         printf 'OPENCODE_SERVER_PASSWORD=%s\n' "${OPENCODE_SERVER_PASSWORD:-}"
         printf 'OPENCODE_MODEL_PROVIDER=%s\n' "${bot_provider}"
         printf 'OPENCODE_MODEL_ID=%s\n' "${bot_model_id}"
@@ -1064,5 +1224,5 @@ Connect to this bot to start working on the task." \
     fi
 
     log "All services running; idle until SIGTERM"
-    wait "$SHIM_PID" "$SERVE_PID" "$BOT_PID"
+    wait "$SHIM_PID" "$BOT_PID"
 fi

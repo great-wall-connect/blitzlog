@@ -21,8 +21,8 @@ Builds the bash script that EC2 runs at first boot for an assisted
   - boots the host's Packer-baked watchdog.sh via systemd, which loads
     the Packer-baked container image and `docker run`s it; the
     container's entrypoint handles the rest (git clone, mise install,
-    opencode serve, telegram bot, Telegram ready notification, project
-    auto-selection)
+    the opencode service, telegram bot, Telegram ready notification,
+    project auto-selection)
 
 The `/etc/blitzlog.env` heredoc MUST keep every value double-quoted —
 the host's watchdog (`infra/aws/packer/scripts-docker-ubuntu/watchdog.sh`)
@@ -248,7 +248,6 @@ STT_API_URL="${{STT_API_URL}}"
 STT_API_KEY="${{STT_API_KEY}}"
 STT_MODEL="${{STT_MODEL}}"
 STT_LANGUAGE="${{STT_LANGUAGE}}"
-OPENCODE_SERVER_USERNAME="agent"
 OPENCODE_RESUMED="${{OPENCODE_RESUMED:-}}"
 OPENCODE_RESUMED_TITLE="${{OPENCODE_RESUMED_TITLE:-}}"
 GITHUB_TOKEN_SSM_PARAM="/blitzlog/${{BLITZLOG_ENV}}/ephemeral/gh/${{REPO}}/${{ISSUE_NUMBER}}"

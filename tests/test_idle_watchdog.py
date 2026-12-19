@@ -58,15 +58,64 @@ class TestIdleWatchdogHeartbeat(unittest.TestCase):
         )
 
     def test_the_heartbeat_is_refreshed_on_activity(self):
+        """The heartbeat must be refreshed when the agent produces
+        output — that is the only signal the host has that the agent is
+        still working.
+
+        Issue #218: OpenCode 2 has no `message.part.updated` event. The
+        heartbeat keys on the events a turn actually emits, so the list
+        is asserted here: a port that kept the V1 name would compile,
+        load, and never fire — and the host's idle deadline would fire
+        under a working agent.
+        """
+        for event in (
+            "session.step.started",
+            "session.text.delta",
+            "session.tool.called",
+            "session.tool.progress",
+            "session.reasoning.delta",
+        ):
+            self.assertIn(
+                event,
+                self.source,
+                f"the activity events must include {event!r} — it is one of "
+                "the events OpenCode 2 emits while the agent is working",
+            )
         self.assertIsNotNone(
             re.search(
-                r"message\.part\.updated.*?await touchActivity\(\)",
+                r"ACTIVITY_EVENTS\.has\(event\.type\).*?await touchActivity\(\)",
                 self.source,
                 re.DOTALL,
             ),
             "the heartbeat must be refreshed when the agent produces "
             "output — that is the only signal the host has that the "
             "agent is still working",
+        )
+
+    def test_the_v1_event_name_is_gone(self):
+        """`message.part.updated` does not exist in OpenCode 2. Leaving
+        it in the activity set is how the heartbeat silently stops."""
+        self.assertNotIn(
+            '"message.part.updated"',
+            self.source,
+            "OpenCode 2 has no message.part.updated event — the activity "
+            "set must use the V2 names",
+        )
+
+    def test_the_session_id_comes_from_the_v2_payload(self):
+        """The event payload moved: V1 carried `properties.sessionID`,
+        V2 carries `data.sessionID`. Reading the old field yields
+        undefined, and every timer would fire without a session."""
+        self.assertIn(
+            "event?.data?.sessionID",
+            self.source,
+            "the session id must come from event.data — OpenCode 2 moved "
+            "it out of event.properties",
+        )
+        self.assertNotIn(
+            "event?.properties?.sessionID",
+            self.source,
+            "event.properties is the V1 payload shape",
         )
 
     def test_the_heartbeat_carries_the_timestamp(self):

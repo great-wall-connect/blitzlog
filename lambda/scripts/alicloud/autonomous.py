@@ -194,7 +194,6 @@ TAILSCALE_AUTH_KEY="${{TAILSCALE_AUTH_KEY:-}}"
 # (entrypoint.sh) attributes commits to the operator.
 GIT_AUTHOR_NAME="${{GIT_AUTHOR_NAME:-}}"
 GIT_AUTHOR_EMAIL="${{GIT_AUTHOR_EMAIL:-}}"
-OPENCODE_SERVER_USERNAME="agent"
 GITHUB_TOKEN_SSM_PARAM="/blitzlog/${{BLITZLOG_ENV}}/ephemeral/gh/${{REPO}}/${{ISSUE_NUMBER}}"
 # Issue #145: the Alicloud path has no EventBridge Scheduler
 # equivalent, so there is no token-refresh chain and no schedule
