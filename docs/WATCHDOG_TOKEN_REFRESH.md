@@ -89,6 +89,7 @@ Two separate defects hid it:
 | `Instance <id> is no longer alive — stopping the token-refresh chain` | The chain outlived its run (the teardown's group delete failed). The chain stopped on purpose; no token was written. |
 | `the new token is not yet usable for git (probe=404); keeping the previous token until it is usable` | The poll loop found a new token in SSM that GitHub has not finished granting repo access for. It is holding the token back — the agent keeps the previous (still valid) one. See "a token GitHub has not finished granting" below. |
 | `The token is now usable for git; rewriting credential files` | The held-back token became usable and was swapped in. Normal. |
+| `Credential files updated: git credential + gh hosts now hold the new token` | The swap is COMPLETE. Both bind-mounted credential files now hold the new token. The line is emitted after both files are replaced, so an observer that reacts to it sees a consistent pair — see "The swap is atomic" below. |
 | `git` says `remote: Repository not found` on a **private** repo | GitHub's 404 for "this token cannot read this repo". It is NOT the repo being deleted, and NOT an expired token (that fails with 401 Bad credentials). |
 
 ### a token GitHub has not finished granting
@@ -300,7 +301,7 @@ watchdog.
        │                              │  5 min (default; override with
        │                              │  BLITZLOG_TOKEN_POLL_INTERVAL)
        └──────────┬───────────────────┘
-                  │ in-place rewrite of
+                  │ atomic replacement of
                   │ /root/.git-credentials.d/github
                   │ /root/gh-config/<id>/hosts.yml
                   ▼
@@ -355,6 +356,62 @@ scheduled. If the EC2 instance dies before the chain ends, the
 remaining events fire and no-op against the missing SSM parameter
 (~$0.0000023 per event).
 
+### The swap is atomic, and it is announced only once it is done
+
+The two credential files are the container's ONLY view of the token:
+`git push` reads `/root/.git-credentials.d/github`, `gh` reads
+`/root/gh-config/<id>/hosts.yml`. The host used to rewrite them in
+place — truncate, then write — one after the other, and it announced
+the rotation BEFORE the rewrite. Two things could go wrong in the
+window that opened up:
+
+- a reader that opened a file between the truncate and the write saw
+  an empty (or half-written) credential. The container's credential
+  helper reads the file line by line, so an empty file means no
+  credential at all, and the agent's `git push` fails with
+
+  ```
+  error: could not read Username for 'https://github.com': terminal prompts disabled
+  ```
+
+  — a failure the agent cannot explain, because the host log shows a
+  perfectly healthy rotation (issue #227);
+- an observer that reacted to the announcement — the operator
+  reading the instance log, a test waiting for the swap — could see
+  one file on the new token and the other on the old one. That is
+  the race issue #220 reported: the poll-loop test waited for the
+  first file and asserted on the second.
+
+The swap is now three steps:
+
+1. **staged** — both files are written to a staging file in the same
+   directory (`.github.blitzlog-tmp`, `.hosts.yml.blitzlog-tmp`);
+2. **committed** — each staging file is renamed over its
+   destination. A rename is atomic, so a reader sees either the
+   whole old file or the whole new one, never a fragment. Both
+   renames happen back-to-back, so the window in which the two files
+   disagree is two `rename(2)` calls;
+3. **announced** — only then does the loop log
+
+   ```
+   Credential files updated: git credential + gh hosts now hold the new token
+   ```
+
+Two POSIX files cannot be replaced in one atomic step, so this is the
+strongest contract the mechanism can offer: a reader never sees a
+partial file, and an observer that reacts to the announcement sees
+both files on the new token.
+
+**The trap.** A renamed file is a NEW inode, so the ownership and the
+mode of the file it replaces do not carry over — the staging file
+belongs to root. The host chowns both credential paths to the
+container's uid (issue #164), and a bind mount preserves the source's
+ownership, so a root-owned 0600 credential file would be unreadable
+from inside a container that does not run as root: the token would
+stop working entirely. The commit therefore copies the ownership
+across (`chown --reference`) BEFORE the rename, and the git credential
+file is set to 0600 as it always was.
+
 ## Files involved
 
 | File | Role |
@@ -362,8 +419,8 @@ remaining events fire and no-op against the missing SSM parameter
 | `lambda/handler.py` | The Lambda's `action == "refresh"` branch + the 10-iter `schedule_next_refresh` chain. |
 | `infra/aws/modules/core/scheduler.tf` | The per-env EventBridge Scheduler IAM role + schedule group. |
 | `infra/aws/packer/scripts-docker-ubuntu/watchdog.sh` | The host-side lifecycle manager. Sources the poll library, starts the loop, SIGTERMs it on container exit. |
-| `infra/aws/packer/scripts-docker-ubuntu/blitzlog_token_poll.sh` | The poll library: 5-min `ssm get-parameter`, a git-access probe of any new token, and the in-place rewrite of the two bind-mounted credential files. |
-| `tests/test_watchdog_credential_poll.py` | 6 library-in-isolation tests. |
+| `infra/aws/packer/scripts-docker-ubuntu/blitzlog_token_poll.sh` | The poll library: 5-min `ssm get-parameter`, a git-access probe of any new token, and the atomic replacement of the two bind-mounted credential files. |
+| `tests/test_watchdog_credential_poll.py` | 18 library-in-isolation tests (the swap's atomicity, the verification gate, the SIGTERM trap). |
 | `tests/test_watchdog_credential_poll_e2e.py` | 19 tests spanning Level 1 (18) + Level 2 (1). |
 | `tests/conftest.py` | Registers the `integration` marker + auto-skip hook. |
 | `scripts/test-dev-spot.sh` | Level 3 wrapper around the manual procedure below. |
@@ -581,6 +638,9 @@ You should see:
 - `Started token refresh poll loop (pid=…, interval=30s)` once.
 - `Token change detected; rewriting credential files` once per
   successful refresh.
+- `Credential files updated: git credential + gh hosts now hold the
+  new token` once per successful refresh — the completion of the
+  swap, logged after both files hold the new token.
 - `Scheduled refresh event: name=refresh-issue-${ISSUE}-iter-…`
   per refresh invocation.
 
@@ -620,6 +680,7 @@ done
 | Symptom | Likely cause |
 |---|---|
 | `Token change detected` doesn't fire within `BLITZLOG_TOKEN_POLL_INTERVAL` | Poll loop isn't alive; check `kill -0 $BLITZLOG_TOKEN_POLL_PID`. If dead, the watchdog's post-container cleanup or a `set -e` abort killed it. |
+| `Token change detected` fires but `Credential files updated` does not | The swap failed. The line right above it says why (the staging file could not be written, or the ownership could not be copied onto it). The previous token stays in the files and the next tick retries. |
 | File mtime updates but content is wrong | The library's printf format changed; check `_bl_tokenpoll_write_git_creds` / `_bl_tokenpoll_write_gh_hosts_yml` against `git credential fill` / `yaml.safe_load`. |
 | `gh auth status` shows the old token in the container | The bind mount source (`/root/gh-config/${INSTANCE_ID}`) and the write path drifted apart. Compare the `mkdir -p "/root/gh-config/${INSTANCE_ID}"` (mkdir) vs the `_bl_tokenpoll_write_gh_hosts_yml` call (write) vs the `-v` bind mount (bind mount) in `watchdog.sh`. |
 | Lambda returns 200 but SSM doesn't change | `get_github_app_token` returned an empty string (likely bad GitHub App credentials). Check `aws ssm get-parameter-history --name /blitzlog/dev/ephemeral/gh/${REPO}/${ISSUE} --region ap-east-1` to see what the Lambda actually wrote. |

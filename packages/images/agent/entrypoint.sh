@@ -342,8 +342,9 @@ fi
 #
 # The container ships a get-only helper instead
 # (/usr/local/bin/blitzlog-credential-helper): it reads the host's file
-# on every call — the host's token-refresh poll loop rewrites that file
-# in place, so the token is always current — and never writes it.
+# on every call — the host's token-refresh poll loop replaces that file
+# (with a rename, so a read never lands on a half-written token), so
+# the token is always current — and never writes it.
 if [ -f "$GIT_CRED_FILE" ]; then
     git config --global credential.helper \
         '!/usr/local/bin/blitzlog-credential-helper'

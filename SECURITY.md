@@ -118,8 +118,8 @@ Blitzlog is designed around a few hardening principles — review these before p
   get-only credential helper instead of using the store. The token is
   also kept out of the container's environment entirely.
 - **The `gh` CLI config is host-owned but writable** — the host
-  refreshes `hosts.yml` in place on every token rotation, so the agent
-  always sees a current token. It is writable because gh 2.x migrates
+  refreshes `hosts.yml` on every token rotation, so the agent always
+  sees a current token. It is writable because gh 2.x migrates
   its own config on first use and would fail against a read-only mount
   (issue #176); the alternative — a copied config — silently goes
   stale and breaks the token refresh it is meant to demonstrate. It

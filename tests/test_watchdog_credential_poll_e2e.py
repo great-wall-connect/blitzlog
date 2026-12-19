@@ -74,7 +74,7 @@ The Level 2 test uses real ``aws ssm put-parameter`` /
 against a UUID-suffixed test param. The library is sourced in the
 same bash subprocess, so the round-trip is real end-to-end: real
 ``aws`` CLI → real SSM service → real SSM read in the library's
-poll loop → real in-place file rewrite.
+poll loop → real file replacement.
 
 The Level 1 tests do NOT execute the full ``watchdog.sh`` end-to-end
 — that needs IMDS, dockerd, and a real GitHub App installation

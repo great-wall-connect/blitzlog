@@ -353,7 +353,7 @@ Writable:
 | `/home/blitzlog` | rw | tmpfs | The agent's `HOME`: the global git config, opencode's config + state, and the telegram bot's config. The project's toolchain and the package caches are deliberately NOT here — the tmpfs is RAM (half the instance's RAM), and the rust toolchain plus the npm cache filled it and killed the bot's install with ENOSPC. The entrypoint points mise, rustup, cargo and npm at the container's writable layer instead. |
 | `/var/log/blitzlog` | rw | bind mount | The entrypoint's and the services' logs. The watchdog uploads them to S3 after the run. |
 | `/workspace` | rw | bind mount | The cloned repository, plus the `.blitzlog/` session artifacts and the `.idle` / `.activity` / `.shutdown` signal files. |
-| `/home/blitzlog/.config/gh` | rw | bind mount | The `gh` CLI's config. The host owns it and rewrites `hosts.yml` in place on every token rotation, so the agent always sees a current token. Writable because gh migrates its own config on first use — see below. |
+| `/home/blitzlog/.config/gh` | rw | bind mount | The `gh` CLI's config. The host owns it and replaces `hosts.yml` on every token rotation, so the agent always sees a current token. Writable because gh migrates its own config on first use — see below. |
 <!-- writable-paths:end -->
 
 Read-only (the agent may read these, but cannot write them):
@@ -474,8 +474,9 @@ the credential can never be updated.
 The container therefore ships its own helper,
 `/usr/local/bin/blitzlog-credential-helper`, which implements `get`
 and nothing else. It reads the host's file on every call — the host's
-token-refresh poll loop rewrites that file *in place*, so the token is
-always current — and never writes it. The entrypoint wires it up with:
+token-refresh poll loop replaces that file with a rename, so the token
+is always current and a read never lands on a half-written file. It
+never writes it. The entrypoint wires it up with:
 
 ```sh
 git config --global credential.helper \
@@ -515,8 +516,9 @@ Making the mount writable costs nothing:
 - the agent already holds the token — it can read it out of the
   read-only credential store — so "tampering" with the gh config buys
   it nothing;
-- the host's poll loop rewrites `hosts.yml` **in place**, so the
-  container keeps seeing a current token.
+- the host's poll loop replaces `hosts.yml` (with a rename, so the
+  container never reads a half-written config), so the container keeps
+  seeing a current token.
 
 ### apt's sandbox is pinned to root in the image
 

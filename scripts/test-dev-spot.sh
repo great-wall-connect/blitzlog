@@ -14,8 +14,8 @@
 # Level 2 (`mise run test-integration`) is the pytest round-trip
 # against real SSM with no container in the picture. Level 3 is the
 # full mechanism including the host-side watchdog, the real
-# `aws ssm get-parameter --with-decryption`, the bind mounts, and
-# the in-place file rewrite.
+# `aws ssm get-parameter --with-decryption`, the bind mounts, and the
+# atomic file replacement.
 #
 # Cost: ~$0.01 per run (1 x t4g.medium spot for ~10 min in
 # ap-east-1) plus a few SSM/Lambda/EventBridge calls.
