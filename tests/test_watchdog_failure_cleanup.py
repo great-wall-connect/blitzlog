@@ -118,10 +118,52 @@ class TestWatchdogRunsCleanupAfterAFailedRun(unittest.TestCase):
             "the watchdog in the cleanup block.",
         )
 
-    def test_cleanup_runs_after_the_container_exits(self):
-        """The cleanup anchors must come after the container's exit."""
-        index = self.lines.index(self._docker_run_line())
-        after = "\n".join(self.lines[index:])
+    def _cleanup_body(self):
+        """The body of the `cleanup()` function (issue #222)."""
+        match = re.search(
+            r"^cleanup\(\) \{\n(.*?)\n\}\n", self.source, re.DOTALL | re.MULTILINE
+        )
+        self.assertIsNotNone(
+            match,
+            "watchdog.sh must define a `cleanup()` function — since issue "
+            "#222 the cleanup is a function invoked from an EXIT trap, not "
+            "top-level code that only runs when the watchdog reaches the "
+            "bottom of the script.",
+        )
+        return match.group(1)
+
+    def test_cleanup_is_invoked_from_an_exit_trap(self):
+        """Every exit path must run the cleanup — not only a failed
+        `docker run`.
+
+        Before issue #222 the cleanup was plain top-level code at the end
+        of the script, so a `set -u` abort before `docker run` (the
+        2026-12-19 run: a missing OPENCODE_BASE_URL) uploaded no logs,
+        left the bot-pool lock held and never terminated the instance.
+        """
+        self.assertRegex(
+            self.source,
+            r"(?m)^trap cleanup EXIT$",
+            "watchdog.sh must arm `trap cleanup EXIT` — an EXIT trap is "
+            "what makes the cleanup run on the failure paths too.",
+        )
+
+    def test_the_trap_is_armed_before_the_container_starts(self):
+        """A trap armed after `docker run` would still miss every early
+        exit, which is the failure this pins."""
+        trap_index = self.source.index("trap cleanup EXIT")
+        run_index = self.source.index("sudo docker run --name blitzlog-agent")
+        self.assertLess(
+            trap_index,
+            run_index,
+            "`trap cleanup EXIT` must be armed before the container is "
+            "started; otherwise a failure between the two still strands "
+            "the instance.",
+        )
+
+    def test_cleanup_covers_every_teardown_step(self):
+        """The cleanup must still do all five teardown steps."""
+        body = self._cleanup_body()
         for anchor in (
             "blitzlog_s3_put",  # log + session-artifact upload
             "bot-pool-locks/",  # bot-pool lock release
@@ -131,11 +173,48 @@ class TestWatchdogRunsCleanupAfterAFailedRun(unittest.TestCase):
         ):
             self.assertIn(
                 anchor,
-                after,
-                f"the cleanup step {anchor!r} must run after the container "
-                "exits — it is the only thing that stops a failed run from "
-                "leaking the instance, the lock and the token",
+                body,
+                f"the cleanup step {anchor!r} must live in the `cleanup()` "
+                "function — it is the only thing that stops a failed run "
+                "from leaking the instance, the lock and the token",
             )
+
+    def test_cleanup_tears_down_the_instance_last(self):
+        """Terminating the instance is the last thing the cleanup does:
+        every AWS call after it can fail because the instance is going
+        away."""
+        body = self._cleanup_body()
+        # The command forms, not the bare verbs: a comment in the
+        # cleanup mentions `terminate-instances` before the real call.
+        self.assertLess(
+            body.index("aws scheduler delete-schedule-group"),
+            body.index("aws ec2 terminate-instances"),
+            "the schedule-group delete must run before terminate-instances",
+        )
+        self.assertLess(
+            body.index("aws ssm delete-parameter"),
+            body.index("aws ec2 terminate-instances"),
+            "the SSM token delete must run before terminate-instances",
+        )
+
+    def test_cleanup_is_idempotent_and_nounset_safe(self):
+        """The trap also fires on the paths that never reached the
+        container, so the body must survive unset vars and must not run
+        twice."""
+        body = self._cleanup_body()
+        self.assertIn(
+            "CLEANUP_DONE",
+            body,
+            "the cleanup must guard against running twice (the normal "
+            "path exits through the same trap).",
+        )
+        self.assertIn(
+            "set +eu",
+            body,
+            "the cleanup must disable errexit AND nounset: a failed start "
+            "leaves exactly the vars the teardown needs unset, and the "
+            "terminate at the end must still happen.",
+        )
 
     def test_watchdog_exits_with_the_container_exit_code(self):
         self.assertIn(
