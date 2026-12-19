@@ -16,10 +16,21 @@
 # `chore(lambda): slim AWS Lambda bundle by per-cloud requirements
 # split`).
 #
-# Token refresh chain (issue #145) is intentionally NOT modelled here:
-# Aliyun has no EventBridge Scheduler equivalent in this PR, so
-# `BLITZLOG_PROVIDER=alicloud` will hold a 1 h token only (the GitHub
-# hard cap). Follow-up issue for the Aliyun scheduler equivalent.
+# Token refresh (issue #145 on AWS, #201 on Alicloud). The AWS path
+# re-mints the GitHub App installation token through a per-run chain
+# of one-time EventBridge Scheduler events; the Alicloud path has no
+# equivalent primitive the function can create at runtime, so it uses
+# a Function Compute TIMER TRIGGER (see the `alicloud_fcv3_trigger`
+# resource below): the timer fires the function every 5 min and the
+# sweep in `lambda/refresh_sweep.py` re-mints the installation token
+# for every live run, overwriting it in the OOS Parameter Store.
+# The watchdog's poll loop then picks the new value up and rewrites
+# the credential files it bind-mounts into the container.
+#
+# GitHub caps installation tokens at 1 h whatever the API is asked
+# for, and the host budgets (2 h run-length cap, 1 h idle cap) are
+# longer than that — so without a refresh, a long run loses GitHub
+# access at the worst possible moment.
 #
 # Code-delivery shape (unique to fcv3 vs the AWS Lambda analogue):
 # alicloud_fcv3_function does NOT accept a `filename` like
@@ -63,6 +74,10 @@ resource "null_resource" "lambda_build" {
     bot_pool_py       = filemd5("${path.module}/../../../../lambda/bot_pool.py")
     llm_guard_py      = filemd5("${path.module}/../../../../lambda/llm_guard.py")
     ec2_py            = filemd5("${path.module}/../../../../lambda/ec2.py")
+    # Issue #201: the Alicloud token-refresh sweep. It has to be a
+    # trigger of its own — a change to it that never reaches the
+    # function is a refresh chain that silently stops rotating.
+    refresh_sweep_py = filemd5("${path.module}/../../../../lambda/refresh_sweep.py")
 
     # scripts/ subpackage
     scripts_common_py     = filemd5("${path.module}/../../../../lambda/scripts/alicloud/_common.py")
@@ -262,8 +277,10 @@ resource "alicloud_fcv3_function" "handler" {
     # matching `expires_at` when POSTing to
     # /app/installations/<id>/access_tokens, so `git` and `gh` stay
     # authed for the full agent run. The 1 h cap (issue #145) is
-    # documented; the Alicloud path has no token-refresh chain in
-    # this PR.
+    # documented and is a FICTION on both clouds — GitHub clamps the
+    # requested lifetime — which is why the Alicloud path carries a
+    # refresh sweep (issue #201) that re-mints the token before it
+    # expires.
     GITHUB_TOKEN_LIFETIME_HOURS = tostring(var.github_token_lifetime_hours)
     # The region every Alicloud SDK client needs. `lambda/_env.py`'s
     # `_aliyun_region()` reads ALIYUN_REGION (the provider's client
@@ -286,4 +303,40 @@ resource "alicloud_fcv3_function" "handler" {
     alicloud_oss_bucket_object.fc_code,
     null_resource.lambda_build,
   ]
+}
+
+# Issue #201: the token-refresh timer trigger.
+#
+# The AWS side re-mints the GitHub App installation token through a
+# per-run chain of one-time EventBridge Scheduler events
+# (`lambda/handler.py::schedule_next_refresh`). Aliyun has no
+# equivalent primitive that the function can create at runtime, so the
+# Alicloud path uses a Function Compute timer trigger: it wakes the
+# function every 5 min, and the sweep in `lambda/refresh_sweep.py`
+# re-mints the installation token for every live run and overwrites
+# it in the OOS Parameter Store. The watchdog's poll loop re-reads
+# that parameter every 5 min and rewrites the credential files it
+# bind-mounts into the container, so the agent's `git push` keeps
+# working long after the launch-time token would have expired.
+#
+# 5 min is the same cadence the host-side poll loop uses, so a token
+# the sweep publishes reaches the agent's credential files within
+# 5 min — and the sweep itself mints a token with 30 min of headroom
+# left (see `lambda/refresh_sweep.py::REFRESH_HEADROOM_SECONDS`),
+# which is what lets the poll loop hold a replacement back until
+# GitHub has finished granting it access to the repository.
+resource "alicloud_fcv3_trigger" "token_refresh" {
+  trigger_name  = "blitzlog_${var.environment}_token_refresh"
+  trigger_type  = "timer"
+  function_name = alicloud_fcv3_function.handler.function_name
+  qualifier     = "LATEST"
+  description   = "Re-mints the GitHub App installation token for every live run (env: ${var.environment})"
+  trigger_config = jsonencode({
+    cronExpression = "@every 5m"
+    # The payload is documentation for the reader of the FC log: the
+    # sweep recognises a timer event by its shape, so it does not
+    # depend on the payload being delivered.
+    payload = "{\"action\": \"refresh-sweep\"}"
+    enable  = true
+  })
 }

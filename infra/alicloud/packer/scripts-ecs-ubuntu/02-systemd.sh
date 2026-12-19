@@ -49,6 +49,16 @@ sudo chmod 0755 /usr/local/bin/watchdog.sh
 sudo cp /tmp/blitzlog-oss-uploader.sh /usr/local/bin/blitzlog_oss_uploader.sh
 sudo chmod 0755 /usr/local/bin/blitzlog_oss_uploader.sh
 
+# Install the host-side token-refresh poll loop (issue #201).
+# Sourced by watchdog.sh at boot. The Alicloud Function Compute
+# timer trigger re-mints the GitHub App installation token for every
+# live run and overwrites it in the OOS Parameter Store; this loop
+# re-reads that parameter every 5 min and rewrites the bind-mounted
+# credential files, so a run that outlives the token's 1 h GitHub cap
+# keeps a working credential.
+sudo cp /tmp/blitzlog-token-poll.sh /usr/local/bin/blitzlog_token_poll.sh
+sudo chmod 0755 /usr/local/bin/blitzlog_token_poll.sh
+
 # Install the canonical container-hardening contract (issue #164).
 # Sourced by watchdog.sh at boot so the container it launches carries
 # the hardening flags (--security-opt=no-new-privileges:true,
@@ -63,15 +73,14 @@ sudo chmod 0644 /usr/local/bin/container-hardening.env
 # runs the blitzlog-agent container, waits for it to exit, then does
 # all Alicloud cleanup (OSS upload + ECS terminate + bot-lock release).
 #
-# NOTE: the Alicloud tree has NO token-refresh poll loop
-# (blitzlog_token_poll.sh). The AWS side has one because the AWS
-# Lambda schedules an EventBridge Scheduler chain that re-mints the
-# GitHub App installation token every 30 min (issue #145); Aliyun has
-# no equivalent wired up yet (see
-# infra/alicloud/modules/core/function_compute.tf), so the token is
-# minted once at launch and the 1 h GitHub cap is operationally
-# visible. The GITHUB_TOKEN_SSM_PARAM path is therefore not set on
-# this path and the watchdog's token branch stays inert.
+# NOTE: the Alicloud watchdog runs a token-refresh poll loop
+# (blitzlog_token_poll.sh, installed above). The Function Compute
+# timer trigger re-mints the GitHub App installation token every few
+# minutes for every live run (issue #201), the sweep overwrites the
+# OOS parameter, and the poll loop picks the new value up and
+# rewrites the bind-mounted credential files. The token is therefore
+# NOT read once and forgotten: the 1 h GitHub cap no longer ends the
+# run's GitHub access.
 sudo tee /etc/systemd/system/blitzlog-agent.service >/dev/null <<'UNIT_EOF'
 [Unit]
 Description=Blitzlog agent (runs blitzlog-agent container + handles cleanup)

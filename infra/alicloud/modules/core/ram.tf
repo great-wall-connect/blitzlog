@@ -170,8 +170,14 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # grant. The KMS implementation had no equivalent: it listed
         # the whole store with `ListSecrets` and filtered client-side,
         # and that verb was never granted.
+        #
+        # The second path is the token-refresh sweep (issue #201): it
+        # walks the per-run token parameters under
+        # blitzlog/<env>/ephemeral/gh/... to find the runs that need
+        # a fresh installation token.
         Resource = [
           "${local.oos_secretparameter_arn}blitzlog/users/*",
+          "${local.oos_secretparameter_arn}${local.oos_ephemeral_root}/gh/*",
         ]
       },
       {

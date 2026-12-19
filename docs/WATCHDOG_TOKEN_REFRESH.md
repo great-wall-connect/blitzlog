@@ -411,6 +411,125 @@ from inside a container that does not run as root: the token would
 stop working entirely. The commit therefore copies the ownership
 across (`chown --reference`) BEFORE the rename, and the git credential
 file is set to 0600 as it always was.
+## The Alicloud path (issue #201)
+
+The AWS mechanism above is built from two halves: a **per-run chain**
+of one-time EventBridge Scheduler events that re-mint the token, and
+a **host-side poll loop** that picks the new token up. Aliyun has no
+equivalent of a one-time scheduler event the function can create at
+runtime, so the Alicloud path keeps the second half verbatim and
+replaces the first one with a **sweep** driven by a Function Compute
+timer trigger.
+
+| | AWS | Alicloud |
+|---|---|---|
+| Re-mint driver | 10 one-time EventBridge Scheduler events per run | one FC timer trigger, firing every 5 min |
+| What it re-mints | the run the event names | every live run, in one sweep |
+| Store | SSM Parameter Store | OOS Parameter Store |
+| Host poll loop | `infra/aws/packer/scripts-docker-ubuntu/blitzlog_token_poll.sh` | `infra/alicloud/packer/scripts-ecs-ubuntu/blitzlog_token_poll.sh` |
+| Teardown | delete the schedule group, then the token | delete the token parameter (the sweep never re-creates one) |
+
+### The Alicloud mechanism
+
+```
+       ┌───────────────────────────────┐
+       │  Function Compute timer       │  ── every 5 min
+       │  (alicloud_fcv3_trigger)      │
+       └──────────┬────────────────────┘
+                  │ timer event
+                  ▼
+       ┌───────────────────────────────┐
+       │  blitzlog FC function         │  refresh_sweep.py re-mints the
+       │  refresh_sweep.py             │  token for every live run and
+       │                               │  overwrites its OOS parameter
+       └──────────┬────────────────────┘
+                  │ oos UpdateSecretParameter (overwrite only —
+                  │ it NEVER creates a parameter)
+                  ▼
+       ┌───────────────────────────────┐
+       │  Aliyun OOS Parameter Store   │
+       └──────────┬────────────────────┘
+                  │ oos GetSecretParameter (5-min host poll)
+                  ▼
+       ┌───────────────────────────────┐
+       │  blitzlog-agent ECS host      │  blitzlog_token_poll.sh
+       └──────────┬────────────────────┘
+                  │ in-place rewrite of
+                  │ /root/.git-credentials.d/github
+                  │ /root/gh-config/<id>/hosts.yml
+                  ▼
+       ┌───────────────────────────────┐
+       │  blitzlog-agent container     │  `git push` reads the new
+       │                               │  credential via git's
+       │                               │  credential-store helper
+       └───────────────────────────────┘
+```
+
+### Why a sweep and not a chain
+
+The AWS chain is per-run because AWS has a primitive for it:
+`CreateSchedule` with an `at()` expression creates a one-time event
+that fires the function once, and the function schedules the next hop
+when it runs. Aliyun's equivalents are all recurring (EventBridge
+scheduled rules, FC timer triggers) or are execution plans rather
+than function invocations (OOS scheduled tasks), and none of them is
+available to the function at runtime through an SDK we ship.
+
+A sweep gets the same outcome with a resource that exists once per
+environment instead of once per run:
+
+* **the token is refreshed before it expires** — the sweep re-mints a
+  token whose published copy has 30 min of life left, so the token
+  in the store always has at least half an hour of life (the same
+  guarantee the AWS chain's 30-min interval gives, and for the same
+  reason: the headroom is what lets the poll loop hold a replacement
+  back until GitHub has finished granting it repo access);
+* **the chain stops when the run ends** — the watchdog deletes the
+  run's OOS parameter at teardown and the sweep only ever *overwrites*
+  a parameter that still exists, so no re-mint can follow the delete;
+* **a run that ends badly leaves nothing behind** — when the run's
+  ECS instance is gone (a spot instance reclaimed mid-run, an
+  instance killed hard), the sweep finds no live instance and deletes
+  the parameter itself.
+
+The sweep identifies a run by the parameter's name
+(`blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue>`) and its
+instance by the tags the launch spec sets (`Environment`, `Repo`,
+`Issue`) — the repository AND the issue number, so two runs that
+share an issue number in different repositories do not keep each
+other's parameters alive.
+
+### The token's lifetime is still 1 h
+
+`GITHUB_TOKEN_LIFETIME_HOURS` is a fiction on both clouds: GitHub
+clamps App installation tokens to 1 h whatever the API is asked for.
+The sweep re-mints within that window, so the fiction is invisible to
+the agent — but it is still worth knowing that the token in the
+store is never more than an hour old.
+
+### What to look for when something is wrong (Alicloud)
+
+| Symptom | Likely cause |
+|---|---|
+| The instance log says `ACTIONABLE: the token in OOS EXPIRED …` | The sweep is not running: the FC timer trigger is not firing (check the trigger's status in the FC console and the function's log), or the function cannot mint (GitHub rejected the App credentials). |
+| The instance log says `the token in OOS expires in …` on every tick | The sweep is running but not rotating this run: the run's ECS instance is gone (the sweep would then delete the parameter) or the mint keeps failing. |
+| The instance log says `not yet usable for git (probe=404)` | GitHub has not finished granting the new token access to the repository. The loop is holding it back and keeps the previous token. |
+| The OOS parameter is missing but the agent still has a credential | The watchdog deleted the parameter at teardown (the normal path) — the agent's credential files are the last state the run had. |
+| The FC log shows `Refresh sweep finished: 0 re-minted, N still fresh` | Normal: the published tokens still have more than 30 min of life. |
+
+### Files involved (Alicloud)
+
+| File | Role |
+|---|---|
+| `lambda/refresh_sweep.py` | The sweep: re-mints the token for every live run and publishes it. |
+| `lambda/provider/alicloud.py` | The OOS listing / update / delete and the ECS lookup the sweep needs. |
+| `lambda/handler.py` | Recognises the timer event and hands it to the sweep. |
+| `infra/alicloud/modules/core/function_compute.tf` | The FC timer trigger, and the build trigger that ships `refresh_sweep.py` in the bundle. |
+| `infra/alicloud/modules/core/ram.tf` | The `oos:GetSecretParametersByPath` grant the sweep lists the run parameters with. |
+| `infra/alicloud/packer/scripts-ecs-ubuntu/blitzlog_token_poll.sh` | The host-side poll loop (the OOS-reading twin of the AWS one). |
+| `infra/alicloud/packer/scripts-ecs-ubuntu/watchdog.sh` | Sources the library, starts the loop, stops it before the teardown delete. |
+| `tests/test_refresh_sweep.py` | The sweep's behaviour. |
+| `tests/test_watchdog_credential_poll_alicloud.py` | The poll loop's behaviour (the Alicloud twin of `tests/test_watchdog_credential_poll.py`). |
 
 ## Files involved
 

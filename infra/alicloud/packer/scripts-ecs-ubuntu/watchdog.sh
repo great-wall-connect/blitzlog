@@ -110,6 +110,27 @@ cleanup() {
         kill "$DEADLINE_PID" 2>/dev/null || true
         wait "$DEADLINE_PID" 2>/dev/null || true
     fi
+    # Issue #201: the token-refresh poll loop has to be dead BEFORE the
+    # OOS token parameter is deleted below — otherwise the loop keeps
+    # reading a parameter that is on its way out and the log shows a
+    # rotation that nobody can act on.
+    if [ -n "${BLITZLOG_TOKEN_POLL_PID:-}" ]; then
+        log "Stopping token refresh poll loop (pid=${BLITZLOG_TOKEN_POLL_PID})"
+        kill "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
+        # 100 ms grace period, then SIGKILL — the same escalation the
+        # AWS watchdog uses (bash defers a trapped signal until the
+        # running foreground command returns, so the trap can be late).
+        for _ in 1 2 3 4 5; do
+            if ! kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.02
+        done
+        if kill -0 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null; then
+            log "Token refresh poll loop did not exit on SIGTERM; sending SIGKILL"
+            kill -9 "${BLITZLOG_TOKEN_POLL_PID}" 2>/dev/null || true
+        fi
+    fi
 
     # Stamp every object from this run with the same timestamp+instance
     # prefix, so all files from one ECS run sort together and never
@@ -446,48 +467,99 @@ BLITZLOG_MAX_RUN_SECONDS="${MAX_RUN_SECONDS}"
 BLITZLOG_IDLE_SECONDS="${IDLE_SECONDS}"
 ENVEOF
 
+# Issue #201: the host-side token-refresh poll loop. The Function
+# Compute timer trigger re-mints the GitHub App installation token
+# for every live run and overwrites it in the OOS Parameter Store
+# (blitzlog/<env>/ephemeral/gh/<owner>/<repo>/<issue>); the poll loop
+# below re-reads that parameter every 5 min and rewrites the
+# bind-mounted credential files whenever the value changes, so a run
+# that outlives the token's 1 h GitHub cap keeps a working
+# credential. Sourced BEFORE the initial token write below so the
+# same `_bl_tokenpoll_write_*` helpers are used at startup and on
+# every subsequent refresh.
+source /usr/local/bin/blitzlog_token_poll.sh
+
 # Pull the GitHub token from the OOS Parameter Store (autonomous mode
 # needs it for git push).
 #
-# The Alicloud path has NO token-refresh chain: the AWS side schedules
-# an EventBridge Scheduler chain that re-mints the installation token
-# every 30 min (issue #145), and Aliyun has no equivalent wired up
-# yet (see infra/alicloud/modules/core/function_compute.tf). So the
-# token is read ONCE here, and the 1 h GitHub hard cap is operationally
-# visible. The refresh branch below is written so that it stays inert
-# until the Aliyun scheduler equivalent lands: it is guarded on
-# GITHUB_TOKEN_SSM_PARAM, which the Alicloud bootstrap does not set.
+# Issue #201: the token is NOT read once and forgotten any more. The
+# Alicloud refresh sweep (lambda/refresh_sweep.py, driven by the FC
+# timer trigger in infra/alicloud/modules/core/function_compute.tf)
+# re-mints the installation token before it expires and overwrites
+# the OOS parameter; the poll loop started below picks the new value
+# up. Without it, a run longer than one hour lost GitHub access at
+# the worst possible moment — the `git push` at the end of the task.
 #
 # The parameter name carries no leading slash — the Lambda hands us
 # the SSM-style path (/blitzlog/<env>/ephemeral/...) and OOS names its
 # parameters blitzlog/<env>/...
 if [ -n "${GITHUB_TOKEN_SSM_PARAM:-}" ]; then
     OOS_TOKEN_PARAM="${GITHUB_TOKEN_SSM_PARAM#/}"
-    GITHUB_TOKEN=$(aliyun oos GetSecretParameter \
-        --Name "${OOS_TOKEN_PARAM}" \
-        --WithDecryption true \
-        --region "$REGION" 2>/dev/null \
-        | python3 -c "import sys,json; print(json.load(sys.stdin)['Parameter']['Value'])" 2>/dev/null || echo "")
+    GITHUB_TOKEN=$(_bl_tokenpoll_read_oos "$OOS_TOKEN_PARAM" "$REGION")
     if [ -n "$GITHUB_TOKEN" ]; then
+        # Issue #145: pre-create the per-instance gh-config
+        # bind-mount point so the path exists when docker starts
+        # (the bind mount's host side must exist or docker creates
+        # it as root and the container's `gh auth login` writes
+        # cannot be made world-readable).
+        #
+        # Issue #164: the HOST is now the only writer of these two
+        # files. They are mounted READ-ONLY into the container, so
+        # the agent cannot tamper with the host's copy, and the
+        # watchdog's poll loop overwrites them on every subsequent
+        # refresh. The container-side `gh auth login` is therefore
+        # only a local-dev fallback (see entrypoint.sh).
         mkdir -p "/root/gh-config/${INSTANCE_ID}"
         mkdir -p /root/.git-credentials.d
-        printf 'https://x-access-token:%s@github.com\n' "$GITHUB_TOKEN" \
-            > /root/.git-credentials.d/github
-        chmod 600 /root/.git-credentials.d/github
-        cat > "/root/gh-config/${INSTANCE_ID}/hosts.yml" <<EOF
-github.com:
-    oauth_token: ${GITHUB_TOKEN}
-    git_protocol: https
-EOF
+        # The library helpers are the single source of truth for
+        # the credential-file shape. Using them here (and in the
+        # poll loop) means a future format change ships in one
+        # place, not two.
+        _bl_tokenpoll_write_git_creds "$GITHUB_TOKEN" \
+            /root/.git-credentials.d/github
+        _bl_tokenpoll_write_gh_hosts_yml "$GITHUB_TOKEN" \
+            "/root/gh-config/${INSTANCE_ID}/hosts.yml"
         git config --global credential.helper \
             'store --file /root/.git-credentials.d/github'
         # Issue #164: hand the credential files to the container's uid. A
         # bind mount preserves the source's ownership, so a root-owned
         # 0600 file would be unreadable from inside a container that
-        # does not run as root.
+        # does not run as root. The poll loop's rewrites truncate these
+        # files in place, so the ownership survives every refresh.
         chown -R "$BLITZLOG_CONTAINER_UID:$BLITZLOG_CONTAINER_GID" \
             /root/.git-credentials.d "/root/gh-config/${INSTANCE_ID}"
     fi
+
+    # Issue #201: the poll loop itself. It reads the OOS parameter
+    # every `BLITZLOG_TOKEN_POLL_INTERVAL` seconds (300 s by default)
+    # and rewrites the credential files whenever the refresh sweep
+    # has published a new token.
+    #
+    # The loop VERIFIES a newly observed token against this
+    # repository BEFORE swapping it into the credential files: GitHub
+    # occasionally issues an installation token whose per-repository
+    # grant has not fully materialised, and such a token makes git
+    # fail with "remote: Repository not found" against a private repo.
+    # Holding it back keeps the previous (still valid) token in place
+    # until the new one works. REPO is "<owner>/<repo>"; when it is
+    # empty the loop cannot verify and falls back to rotating
+    # unverified (the pre-verification behaviour).
+    BLITZLOG_TOKEN_REPO="${REPO:-}"
+    export BLITZLOG_TOKEN_REPO
+    # `blitzlog_start_token_poll_loop` writes the subshell's PID to
+    # the global `BLITZLOG_TOKEN_POLL_PID`. We use a global instead
+    # of `$(...)` capture because bash's `wait` for a non-direct
+    # child (the subshell is a grandchild of the watchdog once it
+    # runs inside a function) is unreliable; killing by PID sidesteps
+    # the issue. See the comment in blitzlog_token_poll.sh for the
+    # rationale.
+    blitzlog_start_token_poll_loop \
+        "$OOS_TOKEN_PARAM" \
+        "$REGION" \
+        /root/.git-credentials.d/github \
+        "/root/gh-config/${INSTANCE_ID}/hosts.yml" \
+        "${BLITZLOG_TOKEN_POLL_INTERVAL:-300}"
+    log "Started token refresh poll loop (pid=${BLITZLOG_TOKEN_POLL_PID}, interval=${BLITZLOG_TOKEN_POLL_INTERVAL:-300}s, verify_repo=${BLITZLOG_TOKEN_REPO:-none})"
 fi
 
 # Random opencode server password — written to env, then read by container
