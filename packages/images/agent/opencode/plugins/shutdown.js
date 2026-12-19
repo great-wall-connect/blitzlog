@@ -32,13 +32,17 @@ export default {
           // mid-export. If we touched here first (as a previous version did),
           // the host's shutdown watcher (or production watchdog.sh) would
           // SIGTERM the container before the session could be archived.
+          //
+          // V2 tools return a structured result — a bare string is
+          // rejected by the client with "t is not an Object".
           try {
             await sh("_SHUTDOWN_REASON=agent_requested /usr/local/bin/assisted-shutdown.sh");
           } catch (e) {
-            return (
-              `Shutdown FAILED (exit ${e?.code ?? "unknown"}): ${e?.message || e}. ` +
-              "The host was NOT told to stop the agent — check the container log for the reason."
-            );
+            return {
+              content:
+                `Shutdown FAILED (exit ${e?.code ?? "unknown"}): ${e?.message || e}. ` +
+                "The host was NOT told to stop the agent — check the container log for the reason.",
+            };
           }
 
           // Report whether the session actually made it out. The helper is
@@ -48,9 +52,11 @@ export default {
           const archived = await sh("ls /workspace/.blitzlog/session-archive-*.json 2>/dev/null || true")
             .catch(() => ({ stdout: "" }));
 
-          return archived.stdout.trim()
-            ? "Shutdown signal sent and the session was archived. The host will finalize (artifact upload + instance release)."
-            : "Shutdown signal sent, but NO session archive was produced — the opencode CLI could not be reached. The host will still finalize (artifact upload + instance release).";
+          return {
+            content: archived.stdout.trim()
+              ? "Shutdown signal sent and the session was archived. The host will finalize (artifact upload + instance release)."
+              : "Shutdown signal sent, but NO session archive was produced — the opencode CLI could not be reached. The host will still finalize (artifact upload + instance release).",
+          };
         },
       });
     });

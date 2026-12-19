@@ -184,6 +184,98 @@ class TestPluginsUseTheV2PluginApi(unittest.TestCase):
         """V2 moved the export under the session subcommand."""
         self.assertIn("opencode session export", _read(SHUTDOWN_HELPER))
 
+    def test_the_shutdown_tool_returns_a_structured_result(self):
+        """A V2 tool returns `{content: ...}`. A bare string is
+        rejected by the client with "t is not an Object" — the tool
+        runs, the assistant sees a failure, and the instance never
+        stops."""
+        self.assertIn(
+            "content:",
+            SHUTDOWN_TOOL_JS,
+            "the shutdown tool must return {content: ...} — V2 rejects a "
+            "bare string, and the failure looks like a broken tool",
+        )
+        self.assertNotRegex(
+            SHUTDOWN_TOOL_JS,
+            r"return\s+\(\s*`",
+            "the tool must not return a bare string",
+        )
+
+
+class TestThePluginsReactToTheEventsV2ActuallyEmits(unittest.TestCase):
+    """The events that end a turn.
+
+    V1 keyed the idle timers and the session archive on
+    `session.idle`. OpenCode 2 does not emit it when a turn ends — the
+    session's execution events do. A plugin that keys on `session.idle`
+    alone loads fine, is listed as active, and never fires: the idle
+    ping, the idle autosave and the session archive all silently stop
+    happening, and the agent looks perfectly healthy.
+    """
+
+    EXECUTION_EVENTS = (
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    )
+
+    def test_the_idle_timers_key_on_the_execution_events(self):
+        for event in self.EXECUTION_EVENTS:
+            self.assertIn(
+                event,
+                IDLE_WATCHDOG_PLUGIN_JS,
+                f"the idle watchdog must react to {event!r} — that is how "
+                "OpenCode 2 says a turn ended",
+            )
+
+    def test_the_session_archive_keys_on_the_execution_events(self):
+        for event in self.EXECUTION_EVENTS:
+            self.assertIn(
+                event,
+                SESSION_ARCHIVE_PLUGIN_JS,
+                f"the session archive must react to {event!r} — without it "
+                "the transcript is never written",
+            )
+
+    def test_the_plugins_claim_a_session_once(self):
+        """OpenCode 2 loads a global plugin once per LOCATION, and the
+        server boots two of them (the service's own location and the
+        session's). Both instances see the same events, so without a
+        claim the user gets two idle pings and the autosave branch is
+        written twice — the two writes racing on the branch ref."""
+        for name, source in ALL_PLUGINS.items():
+            if name == "shutdown":
+                continue  # the tool has no session of its own
+            self.assertIn(
+                "makeSessionClaim",
+                source,
+                f"the {name} plugin must claim the session it acts on — two "
+                "instances of a global plugin see the same session",
+            )
+
+
+class TestTheEndToEndCheckExists(unittest.TestCase):
+    """The gap this issue was filed for: loading is not working."""
+
+    def test_the_e2e_script_ships_with_the_image_sources(self):
+        script = os.path.join(AGENT_DIR, "plugin-e2e-test.sh")
+        self.assertTrue(
+            os.path.exists(script),
+            "the plugin end-to-end script must exist — the smoke test "
+            "cannot tell a loaded plugin from a working one",
+        )
+
+    def test_ci_runs_it(self):
+        workflow = _read(
+            os.path.join(REPO_ROOT, ".github", "workflows", "docker-images.yml")
+        )
+        self.assertIn(
+            "plugin-e2e-test.sh",
+            workflow,
+            "CI must run the plugin end-to-end check — it is the only thing "
+            "that catches a plugin that loads but never fires",
+        )
+
 
 class TestEntrypointRunsAgainstTheService(unittest.TestCase):
     """The agent talks to the V2 background service, not a foreground

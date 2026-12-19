@@ -1,7 +1,7 @@
 import { makeLogger } from "../lib/log.js"
 import { gitAutosave } from "../lib/git-autosave.js"
 import { telegramNotify } from "../lib/telegram.js"
-import { sessionDirectory } from "../lib/session.js"
+import { sessionDirectory, makeSessionClaim } from "../lib/session.js"
 import { sh } from "../lib/shell.js"
 
 // The agent-activity heartbeat.
@@ -33,12 +33,31 @@ const MINUTE_MS = 60 * 1000;
 // such event — it was renamed, and the replacement is a set. These are
 // the events a turn actually emits.
 const ACTIVITY_EVENTS = new Set([
+  "session.execution.started",
   "session.step.started",
   "session.text.delta",
   "session.tool.called",
   "session.tool.progress",
   "session.reasoning.delta",
   "session.message.content.updated",
+]);
+
+// The events that mean "the turn is over".
+//
+// V1 keyed the idle timers on `session.idle`. OpenCode 2 does not emit
+// that when a turn ends: the session's execution events do —
+// session.execution.succeeded, .failed and .interrupted. Without this,
+// the idle ping, the idle autosave and the plugin's own idle shutdown
+// never happen, and the agent looks perfectly healthy while it does
+// none of them.
+//
+// `session.idle` stays in the set: it is still in V2's event
+// catalogue, and if it ever fires it means the same thing.
+const IDLE_EVENTS = new Set([
+  "session.idle",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
 ]);
 
 // The intervals. The defaults are the values this plugin has always
@@ -87,6 +106,7 @@ export default {
 
   setup(ctx) {
     const log = makeLogger("idle-watchdog");
+    const claim = makeSessionClaim(ctx);
 
     let autosaveTimer = null;
     let pingTimer = null;
@@ -118,7 +138,11 @@ export default {
       lastActivityWrite = now;
       try {
         const fs = await import("node:fs/promises");
-        const tmp = `${ACTIVITY_PATH}.tmp`;
+        // The temp name carries the pid: OpenCode 2 loads a global
+        // plugin once per LOCATION, so two instances of this plugin
+        // write the same heartbeat — with the same temp file they
+        // would race each other into an ENOENT rename.
+        const tmp = `${ACTIVITY_PATH}.${process.pid}.tmp`;
         await fs.writeFile(tmp, String(now));
         await fs.rename(tmp, ACTIVITY_PATH);
       } catch (e) {
@@ -167,15 +191,21 @@ export default {
       "info",
       `IdleWatchdog plugin initialized (autosave=${AUTOSAVE_MINUTES}m, ping=${PING_MINUTES}m, ` +
         `shutdown=${SHUTDOWN_MINUTES > 0 ? `${SHUTDOWN_MINUTES}m` : "host-managed"}, ` +
-        `host-deadline=${HOST_DEADLINE_MINUTES > 0 ? `${HOST_DEADLINE_MINUTES}m` : "unknown"})`,
+        `host-deadline=${HOST_DEADLINE_MINUTES > 0 ? `${HOST_DEADLINE_MINUTES}m` : "unknown"}, ` +
+        `location=${ctx.location?.directory ?? "unknown"})`,
     );
 
     const controller = new AbortController();
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         const sessionId = event?.data?.sessionID;
+        if (!sessionId) continue;
 
-        if (event.type === "session.idle") {
+        // One instance per location sees this session; only the owner
+        // acts on it.
+        if (!(await claim(sessionId))) continue;
+
+        if (IDLE_EVENTS.has(event.type)) {
           clearTimers();
           idleSessionId = sessionId;
           idleDirectory = await sessionDirectory(ctx, event, sessionId);

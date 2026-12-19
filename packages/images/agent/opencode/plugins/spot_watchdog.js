@@ -1,6 +1,6 @@
 import { makeLogger } from "../lib/log.js"
 import { gitAutosave } from "../lib/git-autosave.js"
-import { sessionDirectory } from "../lib/session.js"
+import { sessionDirectory, makeSessionClaim } from "../lib/session.js"
 import { sh } from "../lib/shell.js"
 
 const SIGNAL_PATH = "/workspace/.interrupted"
@@ -11,6 +11,7 @@ export default {
 
   setup(ctx) {
     const log = makeLogger("spot-watchdog");
+    const claim = makeSessionClaim(ctx);
     let pollInterval = null;
     let triggered = false;
     let sessionDirectoryPath = null;
@@ -62,6 +63,11 @@ export default {
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         const sessionId = event?.data?.sessionID;
+        if (!sessionId) continue;
+
+        // One instance per location sees this session; only the owner
+        // runs the emergency save.
+        if (!(await claim(sessionId))) continue;
 
         if (event.type === "session.created") {
           sessionDirectoryPath = await sessionDirectory(ctx, event, sessionId);
