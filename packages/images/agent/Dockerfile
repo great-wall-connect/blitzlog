@@ -141,6 +141,18 @@ RUN npm config set fund false \
     && npm install -g \
         @opencode/cli@${OPENCODE_VERSION} \
         @grinev/opencode-telegram-bot@${OPENCODE_TELEGRAM_BOT_VERSION} \
+    # The CLI package pulls FOUR platform binaries — glibc and musl,
+    # each with a baseline variant for CPUs without AVX2 — because npm
+    # cannot tell them apart: they all declare `os: linux, cpu: x64`,
+    # and there is no libc field npm filters on. That is ~1 GB of
+    # binaries on x64 and ~520 MB on arm64.
+    #
+    # The postinstall has already hard-linked the one it picked into
+    # the CLI package's bin/ directory, and that binary is
+    # self-contained, so the platform packages are dead weight once it
+    # is in place. Removing them is what keeps the image under the
+    # size gate (the V1 package shipped two variants, not four).
+    && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules \
     && npm cache clean --force \
     && opencode --version
 
@@ -241,7 +253,12 @@ RUN NODE_ARCH=$(uname -m) \
 COPY --from=build /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=build /usr/local/lib/node_modules /usr/local/lib/node_modules
-COPY --from=build /usr/local/bin/opencode /usr/local/bin/opencode
+# The opencode CLI is a self-contained binary that the npm package
+# hard-links into its own bin/ directory (see the install step above).
+# Copying it again would duplicate ~260 MB in the image, so the runtime
+# gets a symlink into the package instead — the same fix the telegram
+# bot's launcher needed (see below).
+RUN ln -sf /usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode
 # The telegram bot's launcher is a SYMLINK into its package, and the
 # package's own copy has to stay reachable: the launcher imports
 # `./cli/args.js` and `./runtime/...` RELATIVE to itself, and the
