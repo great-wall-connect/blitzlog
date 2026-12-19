@@ -15,8 +15,10 @@
 #
 # This library is sourced by watchdog.sh. The poll loop:
 #   * re-reads the SSM parameter every 5 min
-#   * if the value differs from the last seen value, rewrites the
-#     bind-mounted credential files in place
+#   * if the value differs from the last seen value, replaces the
+#     bind-mounted credential files atomically (a rename, not an
+#     in-place rewrite — see _bl_tokenpoll_commit) and announces the
+#     swap only once BOTH files hold the new token
 #   * logs the observed token's iat/exp, and says so LOUDLY when that
 #     token is expired or about to expire — the symptom of a dead
 #     issue-#145 refresh chain (issue #145's chain can die silently:
@@ -146,37 +148,166 @@ _bl_tokenpoll_token_usable() {
     [ "$code" = "200" ]
 }
 
-# _bl_tokenpoll_write_git_creds <token> <git_creds_path>
-#   Overwrite the git-credential-store file with the new token. The
-#   git credential helper re-reads the file on every `git push`, so
-#   this single in-place rewrite is enough — no in-container code
-#   changes, no inotify, no signals.
-_bl_tokenpoll_write_git_creds() {
-    local token="$1" path="$2"
-    mkdir -p "$(dirname "$path")"
-    printf 'https://x-access-token:%s@github.com\n' "$token" > "$path"
-    chmod 600 "$path"
+# _bl_tokenpoll_git_creds_content <token>
+#   The exact content of the git-credential-store file. Single-sourced
+#   so the format the container's credential helper parses cannot drift
+#   between the writers.
+_bl_tokenpoll_git_creds_content() {
+    printf 'https://x-access-token:%s@github.com\n' "$1"
 }
 
-# _bl_tokenpoll_write_gh_hosts_yml <token> <gh_hosts_yml_path>
-#   Overwrite the gh CLI hosts file with the new token. The format
-#   mirrors what `gh auth login --with-token --hostname github.com`
-#   produces. `gh` re-reads on every invocation, so the next `gh`
-#   command picks up the new token without a process restart.
+# _bl_tokenpoll_gh_hosts_content <token>
+#   The exact content of the gh CLI hosts file. The format mirrors
+#   what `gh auth login --with-token --hostname github.com` produces.
 #
 #   We deliberately write only `oauth_token` (not `user` /
 #   `git_protocol` / etc.); `gh` re-fetches the user lazily on the
 #   first API call, and the only field the agent ever consults is
 #   the token. If a future `gh` upgrade starts demanding a static
 #   `user` field, this is the line to extend.
+_bl_tokenpoll_gh_hosts_content() {
+    printf 'github.com:\n    oauth_token: %s\n    git_protocol: https\n' "$1"
+}
+
+# _bl_tokenpoll_stage_path <dest_path>
+#   Print the path of the staging file that replaces <dest_path>.
+#
+#   The staging file lives in the SAME directory as the destination so
+#   that the replacement is a rename(2) — atomic — rather than a copy,
+#   which is not. It is dot-prefixed so `ls` does not show it and the
+#   readers of these directories ignore it (`git credential-store`
+#   reads `github`, `gh` reads `hosts.yml`).
+_bl_tokenpoll_stage_path() {
+    local dest="$1"
+    printf '%s/.%s.blitzlog-tmp\n' "$(dirname "$dest")" "$(basename "$dest")"
+}
+
+# _bl_tokenpoll_stage <dest_path>
+#   Write the standard input into the staging file for <dest_path>.
+#   Returns non-zero if the staging file could not be written.
+_bl_tokenpoll_stage() {
+    local dest="$1" staged dir
+    staged="$(_bl_tokenpoll_stage_path "$dest")"
+    dir="$(dirname "$staged")"
+    mkdir -p "$dir" || return 1
+    # umask 077: the staged file holds the token, and it must not be
+    # world-readable — not even for the moment between this write and
+    # the chmod that _bl_tokenpoll_commit applies.
+    ( umask 077 && cat > "$staged" ) || return 1
+    return 0
+}
+
+# _bl_tokenpoll_commit <dest_path> [mode]
+#   Replace <dest_path> with its staging file, atomically.
+#
+#   WHY A RENAME AND NOT AN IN-PLACE WRITE. `printf > "$dest"`
+#   truncates the file and only then writes it, so a reader that
+#   opens the file in that window sees an EMPTY (or half-written)
+#   credential. The container reads these files on every `git push`
+#   and every `gh` call, and a read that lands in the window fails
+#   with "could not read Username for 'https://github.com'" — a
+#   failure the agent cannot explain, because the host log shows a
+#   perfectly healthy rotation (issue #227). `mv` within a directory
+#   is a rename(2): the reader sees either the whole old file or the
+#   whole new one, never a fragment.
+#
+#   THE TRAP. A renamed file is a NEW INODE, so the ownership and the
+#   mode of the file it replaces do NOT carry over — the staging file
+#   was created by root, and a root-owned 0600 credential file is
+#   unreadable from inside a container that does not run as root
+#   (issue #164): the token would stop working entirely. `chown
+#   --reference` copies the destination's owner across, and the mode
+#   is either copied too (no explicit mode) or set outright (the git
+#   credential file is always 0600).
+_bl_tokenpoll_commit() {
+    local dest="$1" mode="${2:-}" staged
+    staged="$(_bl_tokenpoll_stage_path "$dest")"
+    if [ ! -f "$staged" ]; then
+        _bl_tokenpoll_log "ERROR: the staging file for ${dest} is missing; the file was not replaced"
+        return 1
+    fi
+    if [ -e "$dest" ]; then
+        if ! chown --reference="$dest" "$staged"; then
+            _bl_tokenpoll_log "ERROR: could not copy the ownership of ${dest} onto the staging file (chown --reference needs GNU coreutils); the file was not replaced"
+            rm -f "$staged"
+            return 1
+        fi
+        if [ -z "$mode" ] && ! chmod --reference="$dest" "$staged"; then
+            # The staging file is 0600 and the container's uid owns it
+            # after the chown above, so it can always read it — not
+            # worth losing the rotation over.
+            _bl_tokenpoll_log "WARNING: could not copy the mode of ${dest} onto the staging file; keeping the staging file's own mode"
+        fi
+    fi
+    if [ -n "$mode" ]; then
+        if ! chmod "$mode" "$staged"; then
+            _bl_tokenpoll_log "ERROR: could not set mode ${mode} on the staging file for ${dest}; the file was not replaced"
+            rm -f "$staged"
+            return 1
+        fi
+    fi
+    if ! mv -f "$staged" "$dest"; then
+        _bl_tokenpoll_log "ERROR: could not replace ${dest} with its staging file"
+        rm -f "$staged"
+        return 1
+    fi
+    return 0
+}
+
+# _bl_tokenpoll_write_git_creds <token> <git_creds_path>
+#   Replace the git-credential-store file with <token>. The git
+#   credential helper re-reads the file on every `git push`, so this
+#   single replacement is enough — no in-container code changes, no
+#   inotify, no signals.
+_bl_tokenpoll_write_git_creds() {
+    local token="$1" path="$2"
+    _bl_tokenpoll_git_creds_content "$token" | _bl_tokenpoll_stage "$path" || return 1
+    _bl_tokenpoll_commit "$path" 600
+}
+
+# _bl_tokenpoll_write_gh_hosts_yml <token> <gh_hosts_yml_path>
+#   Replace the gh CLI hosts file with <token>. `gh` re-reads on every
+#   invocation, so the next `gh` command picks up the new token
+#   without a process restart.
 _bl_tokenpoll_write_gh_hosts_yml() {
     local token="$1" path="$2"
-    mkdir -p "$(dirname "$path")"
-    cat > "$path" <<EOF
-github.com:
-    oauth_token: ${token}
-    git_protocol: https
-EOF
+    _bl_tokenpoll_gh_hosts_content "$token" | _bl_tokenpoll_stage "$path" || return 1
+    _bl_tokenpoll_commit "$path"
+}
+
+# _bl_tokenpoll_swap_credentials <token> <git_creds_path> <gh_hosts_yml_path>
+#   Replace BOTH credential files with <token>, and only then let the
+#   caller say so.
+#
+#   WHY NOT JUST CALL THE TWO WRITERS. The two files are the
+#   container's ONLY view of the credential: `git push` reads the git
+#   credential file, `gh` reads the hosts file. POSIX cannot replace
+#   two files in one atomic step, so the contract offered here is:
+#
+#     * each file is replaced by a rename(2), so a reader sees the
+#       whole old file or the whole new one — never the empty or
+#       half-written file an in-place rewrite exposes it to;
+#     * both replacements happen back-to-back, so the window in which
+#       the two files disagree is two rename(2) calls rather than two
+#       truncate+write sequences;
+#     * the caller announces the swap only after this function
+#       returns, so an observer that reacts to the announcement — the
+#       operator reading the instance log, a test waiting for the
+#       swap — sees BOTH files holding the new token.
+#
+#   Both files are staged BEFORE the first replacement, so the only
+#   work between the two renames is the second rename.
+_bl_tokenpoll_swap_credentials() {
+    local token="$1" git_creds="$2" gh_hosts="$3"
+
+    _bl_tokenpoll_git_creds_content "$token" \
+        | _bl_tokenpoll_stage "$git_creds" || return 1
+    _bl_tokenpoll_gh_hosts_content "$token" \
+        | _bl_tokenpoll_stage "$gh_hosts" || return 1
+
+    _bl_tokenpoll_commit "$git_creds" 600 || return 1
+    _bl_tokenpoll_commit "$gh_hosts" || return 1
+    return 0
 }
 
 # _bl_tokenpoll_sync_token <current> <git_creds_path> <gh_hosts_yml_path> <repo>
@@ -194,10 +325,15 @@ EOF
 #   one expires (TOKEN_REFRESH_INTERVAL_SECONDS) — and re-probe on
 #   every tick until the new token works.
 #
-#   Side effects: writes the credential files when the token is
+#   Side effects: replaces the credential files when the token is
 #   usable; sets the GLOBALS BLITZLOG_TOKEN_APPLIED (the token now in
 #   the files) and BLITZLOG_TOKEN_PENDING (a token seen but not yet
 #   usable). Nothing is echoed on stdout.
+#
+#   The swap is atomic per file and announced only once both files
+#   hold the new token — see _bl_tokenpoll_swap_credentials. A failed
+#   swap leaves the previous token in place and returns 1, so the next
+#   tick retries it.
 #
 #   WHY GLOBALS instead of echoing the value: the previous shape was
 #
@@ -269,8 +405,20 @@ _bl_tokenpoll_sync_token() {
     else
         _bl_tokenpoll_log "Token change detected; rewriting credential files"
     fi
-    _bl_tokenpoll_write_git_creds "$current" "$git_creds"
-    _bl_tokenpoll_write_gh_hosts_yml "$current" "$gh_hosts"
+
+    if ! _bl_tokenpoll_swap_credentials "$current" "$git_creds" "$gh_hosts"; then
+        # The previous token stays in the files. It is still valid —
+        # the chain mints the replacement 30 min before the current
+        # one expires — so the agent keeps working while the next
+        # tick retries the swap.
+        _bl_tokenpoll_log "ERROR: failed to rewrite the credential files; keeping the previous token and retrying on the next tick"
+        return 1
+    fi
+
+    # The announcement comes AFTER both files hold the new token: an
+    # observer that reacts to it sees a consistent pair, never one
+    # file on the new token and the other on the old one.
+    _bl_tokenpoll_log "Credential files updated: git credential + gh hosts now hold the new token"
     BLITZLOG_TOKEN_APPLIED="$current"
     BLITZLOG_TOKEN_PENDING=""
     return 0
