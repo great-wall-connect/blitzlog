@@ -1076,7 +1076,7 @@ Same 5-minute probe. On exhaustion, blitzlog sends a Telegram message with an in
 The user has up to 10 minutes to reply.
 
 - **Retry** runs another 5-minute probe cycle, up to 5 retries total.
-- **Use cloud fallback** reads `OPENCODE_API_KEY` from SSM on demand, re-emits `opencode.json` with the cloud provider, exports the key, and restarts `opencode serve`. A Telegram notification confirms the switch. Inference continues against the cloud model for the rest of the run.
+- **Use cloud fallback** reads `OPENCODE_API_KEY` from SSM on demand and re-emits `opencode.json` with the cloud provider. A Telegram notification confirms the switch. No restart is needed: OpenCode 2 reloads a changed config on its own. Inference continues against the cloud model for the rest of the run.
 - **Abort** triggers the existing `assisted-shutdown.sh` flow.
 - No reply within 10 minutes → abort (safer default; preserves the local LLM intent).
 

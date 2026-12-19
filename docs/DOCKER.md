@@ -32,10 +32,11 @@ plus host extras (`awscli`, `git`, `jq`) and the host-side watchdog
 - **Contents**:
   - whisper.cpp prebuilt aarch64-linux-gnu CLI (pinned to `v1.7.6`)
   - `pywhispercpp`, `python-multipart`, `imageio-ffmpeg` (Python deps)
-  - `opencode-ai` CLI (npm)
+  - `@opencode/cli` (OpenCode 2, npm, version-pinned)
   - `@grinev/opencode-telegram-bot` (npm)
-  - opencode plugins + tools, baked into `/opt/blitzlog/opencode/` and
-    copied into `$HOME/.config/opencode/` on boot
+  - opencode plugins (including the `shutdown` tool), baked into
+    `/opt/blitzlog/opencode/` and copied into `$HOME/.config/opencode/`
+    on boot
   - `git`, `curl`, `jq`, `libgomp1`, `ca-certificates`
 - **No `awscli` / no `boto3`**: the container has zero AWS credentials. The
   host does all SSM/S3 work and passes results via env vars + mounted files.
@@ -379,8 +380,8 @@ layer is discarded when the container exits, so nothing persists.
 > - mise's toolchain — `mise install` puts node, python, terraform and
 >   friends under `$HOME/.local/share/mise`, and the agent has to
 >   *run* them;
-> - the opencode tools (the `shutdown` tool) under
->   `$HOME/.config/opencode/tools`;
+> - the opencode plugins (the `shutdown` tool is one of them) under
+>   `$HOME/.config/opencode/plugins`;
 > - `/tmp` — pip, npm and node-gyp compile and run scripts there.
 >
 > With Docker's default `noexec` in place, the very first `mise` call
@@ -427,9 +428,18 @@ layer is discarded when the container exits, so nothing persists.
 > responsibility, and the image's smoke test proves the install path
 > works inside the container under the production hardening flags.
 
+> **Why the entrypoint waits for the plugins, not just the
+> server.** OpenCode 2's server boots a location's services lazily: the
+> first request for that location triggers the boot, and it answers
+> BEFORE the plugins have registered. A plugin that fails to load is
+> silent — no idle-ping, no autosave, no session archive, no shutdown
+> tool — so the entrypoint polls the server's own plugin list
+> (`/api/plugin`) and fails the run loudly if any `blitzlog.*` plugin
+> is not `active`. The image's smoke test asserts the same thing.
+>
 > **Why the opencode plugins are baked outside `$HOME`.** The
 > plugins (`idle_watchdog`, `periodic_autosave`, `session_archive`,
-> `spot_watchdog`), the tools (`shutdown`) and the shared lib are baked
+> `spot_watchdog`, `shutdown`) and the shared lib are baked
 > into `/opt/blitzlog/opencode` and copied into
 > `$HOME/.config/opencode` by `install-opencode-plugins.sh` on every
 > boot. They cannot simply be baked into `$HOME`, because `$HOME` is a
