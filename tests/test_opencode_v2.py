@@ -254,7 +254,42 @@ class TestThePluginsReactToTheEventsV2ActuallyEmits(unittest.TestCase):
             )
 
 
-class TestTheEndToEndCheckExists(unittest.TestCase):
+class TestTheSessionArchiveIsActuallyWritten(unittest.TestCase):
+    """The transcript is the operator's recovery artifact.
+
+    `opencode session list` is scoped to the PROJECT, and the project
+    is the repository the agent worked in. The shutdown helper does not
+    run there by default — the plugin's cwd is the opencode service's
+    (the agent's HOME) and the host's `docker exec` cwd is /workspace —
+    so the list comes back empty, the session is never found, and the
+    archive is never written. (Under OpenCode 1 the server ran from the
+    repository, which is why this used to work.)
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.helper = _read(SHUTDOWN_HELPER)
+
+    def test_the_session_is_listed_in_the_repository(self):
+        self.assertIn(
+            'REPO_DIR="${_SHUTDOWN_REPO_DIR:-/workspace/repo}"',
+            self.helper,
+            "the helper must know which directory the session belongs to",
+        )
+        self.assertRegex(
+            self.helper,
+            r'cd "\$REPO_DIR"[^\n]*\n[^\n]*opencode session list',
+            "the session list must run in the repository — it is "
+            "project-scoped, and the helper's own cwd is not the project",
+        )
+
+    def test_the_export_runs_in_the_repository_too(self):
+        self.assertRegex(
+            self.helper,
+            r'cd "\$REPO_DIR"[^\n]*\n[^\n]*opencode session export',
+            "the export must run in the repository as well",
+        )
+
     """The gap this issue was filed for: loading is not working."""
 
     def test_the_e2e_script_ships_with_the_image_sources(self):

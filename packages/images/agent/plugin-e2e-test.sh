@@ -271,13 +271,16 @@ wait_for "the shutdown tool's sentinel (/workspace/.shutdown)" \
     test -f "$WORKSPACE/.shutdown"
 
 wait_for "the session archive" \
-    sh -c "ls '$ARTIFACTS'/session-archive-*.json >/dev/null 2>&1"
+    sh -c "ls -S '$ARTIFACTS'/session-archive-*.json 2>/dev/null | head -1 | xargs -r test -s"
+
+wait_for "the session metadata" \
+    sh -c "test -s '$ARTIFACTS'/metadata.json"
 
 wait_for "the idle autosave's branch" \
     sh -c "git -C '$REPO_DIR' branch --list 'autosave/issue-*' | grep -q ."
 
 echo "activity:      $(cat "$WORKSPACE/.activity")"
-echo "archive:       $(ls "$ARTIFACTS"/session-archive-*.json 2>/dev/null)"
+echo "archive:       $(ls "$ARTIFACTS"/session-archive-*.json 2>/dev/null) ($(wc -c < "$(ls "$ARTIFACTS"/session-archive-*.json 2>/dev/null | head -1)" 2>/dev/null || echo 0) bytes)"
 echo "metadata:      $(cat "$ARTIFACTS"/metadata.json 2>/dev/null || echo '(none)')"
 echo "autosave:      $(git -C "$REPO_DIR" branch --list 'autosave/issue-*' | tr -d ' *')"
 
