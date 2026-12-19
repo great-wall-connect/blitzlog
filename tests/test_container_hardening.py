@@ -738,6 +738,41 @@ class TestContainerRuntimeIdentity(unittest.TestCase):
             "creates a venv would fail (issue #174)",
         )
 
+    def test_the_opencode_platform_packages_are_removed(self):
+        """The OpenCode 2 npm package pulls FOUR platform binaries —
+        glibc and musl, each with a baseline variant — because npm
+        cannot tell them apart: they all declare `os: linux, cpu: x64`
+        and there is no libc field npm filters on. That is ~1 GB on x64
+        and ~520 MB on arm64, and it is what pushed the image over the
+        size gate.
+
+        The postinstall has already hard-linked the binary it picked
+        into the CLI package, and that binary is self-contained, so the
+        platform packages are dead weight."""
+        self.assertIn(
+            "rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules",
+            self.dockerfile,
+            "the unused platform packages must be removed — they are ~1 GB "
+            "of binaries the image never runs",
+        )
+
+    def test_the_cli_is_symlinked_into_the_package_not_copied(self):
+        """The CLI is a self-contained binary that the npm package
+        hard-links into place. Copying it into /usr/local/bin as well
+        would duplicate ~260 MB."""
+        self.assertNotIn(
+            "COPY --from=build /usr/local/bin/opencode",
+            self.dockerfile,
+            "the opencode binary must not be copied a second time — the "
+            "package already carries it",
+        )
+        self.assertIn(
+            "ln -sf /usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe "
+            "/usr/local/bin/opencode",
+            self.dockerfile,
+            "the runtime image must symlink the CLI into place",
+        )
+
     def test_dockerfile_bakes_the_opencode_components_outside_home(self):
         """They must NOT be baked under $HOME — HOME is a tmpfs and
         would shadow them."""
@@ -745,10 +780,14 @@ class TestContainerRuntimeIdentity(unittest.TestCase):
         self.assertIn(
             "COPY opencode/plugins/ /opt/blitzlog/opencode/plugins/", self.dockerfile
         )
-        self.assertIn(
-            "COPY opencode/tools/ /opt/blitzlog/opencode/tools/", self.dockerfile
-        )
         self.assertIn("COPY opencode/lib/ /opt/blitzlog/opencode/lib/", self.dockerfile)
+        # Issue #218: OpenCode 2 registers tools from a plugin, so there
+        # is no separate tools/ directory to bake.
+        self.assertNotIn(
+            "COPY opencode/tools/",
+            self.dockerfile,
+            "the shutdown tool is a plugin under V2",
+        )
         self.assertNotIn(
             f"COPY opencode/plugins/ {home}/",
             self.dockerfile,

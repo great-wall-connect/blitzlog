@@ -121,8 +121,8 @@ def script_header(
 
     Autonomous mode additionally sets `OPENCODE_NONINTERACTIVE=1` and
     `OPENCODE_PROMPT="<prompt>"`. Assisted mode does not — the opencode
-    server runs interactively on port 4096 and the prompt comes from
-    the Telegram user, not from the bootstrap.
+    service runs interactively and the prompt comes from the Telegram
+    user, not from the bootstrap.
 
     `local_llm_log_line` (typically the output of `_local_llm_log_line`,
     i.e. either `'log "Local LLM configured: ..."'` or "") is rendered

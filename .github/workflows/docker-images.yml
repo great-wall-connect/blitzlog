@@ -131,3 +131,30 @@ jobs:
             -v "$RUNNER_TEMP/gh-config:${BLITZLOG_CONTAINER_HOME}/.config/gh:ro" \
             "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${BUILT_TAG}" \
             sh /smoke-test.sh
+
+      # The smoke test proves the plugins LOAD. This proves they RUN.
+      #
+      # Loading is not the same as working: a plugin can load, be
+      # listed as active, and still never fire — because the event it
+      # keys on does not exist, or because its tool returns the wrong
+      # shape. Both happened during the OpenCode 2 migration (issue
+      # #218), and neither showed up in the smoke test.
+      #
+      # The session runs against a mock provider on loopback, so the
+      # check needs no model credentials; it exercises the BYO provider
+      # config path on the way.
+      - name: Plugin end-to-end test (a real session through the plugins)
+        run: |
+          . packages/images/agent/container-hardening.env
+          mkdir -p "$RUNNER_TEMP/e2e-workspace" "$RUNNER_TEMP/e2e-logs"
+          # The container runs as uid 0 with no capabilities, so the
+          # bind-mounted paths have to be writable by it.
+          chmod 0777 "$RUNNER_TEMP/e2e-workspace" "$RUNNER_TEMP/e2e-logs"
+          docker run --rm $BLITZLOG_HARDENING_FLAGS $BLITZLOG_TMPFS_MOUNTS \
+            --entrypoint="" \
+            -v "$PWD/packages/images/agent/plugin-e2e-test.sh:/plugin-e2e-test.sh:ro" \
+            -v "$RUNNER_TEMP/gh-config:${BLITZLOG_CONTAINER_HOME}/.config/gh:ro" \
+            -v "$RUNNER_TEMP/e2e-workspace:/workspace" \
+            -v "$RUNNER_TEMP/e2e-logs:/var/log/blitzlog" \
+            "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${BUILT_TAG}" \
+            sh /plugin-e2e-test.sh

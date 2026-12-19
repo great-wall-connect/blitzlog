@@ -1,6 +1,8 @@
-import { makeLogger } from "../lib/log.js";
-import { gitAutosave } from "../lib/git-autosave.js";
-import { telegramNotify } from "../lib/telegram.js";
+import { makeLogger } from "../lib/log.js"
+import { gitAutosave } from "../lib/git-autosave.js"
+import { telegramNotify } from "../lib/telegram.js"
+import { sessionDirectory, makeSessionClaim } from "../lib/session.js"
+import { sh } from "../lib/shell.js"
 
 // The agent-activity heartbeat.
 //
@@ -24,6 +26,39 @@ const ACTIVITY_PATH = "/workspace/.activity";
 const ACTIVITY_WRITE_INTERVAL_MS = 15 * 1000;
 
 const MINUTE_MS = 60 * 1000;
+
+// The events that mean "the agent is working".
+//
+// V1 keyed the heartbeat on `message.part.updated`. OpenCode 2 has no
+// such event — it was renamed, and the replacement is a set. These are
+// the events a turn actually emits.
+const ACTIVITY_EVENTS = new Set([
+  "session.execution.started",
+  "session.step.started",
+  "session.text.delta",
+  "session.tool.called",
+  "session.tool.progress",
+  "session.reasoning.delta",
+  "session.message.content.updated",
+]);
+
+// The events that mean "the turn is over".
+//
+// V1 keyed the idle timers on `session.idle`. OpenCode 2 does not emit
+// that when a turn ends: the session's execution events do —
+// session.execution.succeeded, .failed and .interrupted. Without this,
+// the idle ping, the idle autosave and the plugin's own idle shutdown
+// never happen, and the agent looks perfectly healthy while it does
+// none of them.
+//
+// `session.idle` stays in the set: it is still in V2's event
+// catalogue, and if it ever fires it means the same thing.
+const IDLE_EVENTS = new Set([
+  "session.idle",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+]);
 
 // The intervals. The defaults are the values this plugin has always
 // used, so a container that sets none of them behaves exactly as it
@@ -66,119 +101,141 @@ function formatDuration(minutes) {
   return `${m}m`;
 }
 
-export const IdleWatchdog = async ({ $, client, directory }) => {
-  const log = makeLogger("idle-watchdog", client);
+export default {
+  id: "blitzlog.idle-watchdog",
 
-  let autosaveTimer = null;
-  let pingTimer = null;
-  let shutdownTimer = null;
-  let idleSessionId = null;
-  let lastActivityWrite = 0;
+  setup(ctx) {
+    const log = makeLogger("idle-watchdog");
+    const claim = makeSessionClaim(ctx);
 
-  function clearTimers() {
-    if (autosaveTimer) { clearTimeout(autosaveTimer); autosaveTimer = null; }
-    if (pingTimer) { clearTimeout(pingTimer); pingTimer = null; }
-    if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; }
-    idleSessionId = null;
-  }
+    let autosaveTimer = null;
+    let pingTimer = null;
+    let shutdownTimer = null;
+    let idleSessionId = null;
+    let idleDirectory = null;
+    let lastActivityWrite = 0;
 
-  // Refresh the activity heartbeat. Best-effort: a failed write must
-  // not break the agent's session, and the host's run-length cap does
-  // not depend on it.
-  //
-  // The write is atomic (write to a sibling, then rename). A plain
-  // write truncates the file first, and the host polls it — a reader
-  // that caught the file between the truncate and the write would see
-  // an empty heartbeat, which looks like an agent that has been silent
-  // since the beginning of time.
-  async function touchActivity() {
-    const now = Date.now();
-    if (now - lastActivityWrite < ACTIVITY_WRITE_INTERVAL_MS) return;
-    lastActivityWrite = now;
-    try {
-      const fs = await import("fs/promises");
-      const tmp = `${ACTIVITY_PATH}.tmp`;
-      await fs.writeFile(tmp, String(now));
-      await fs.rename(tmp, ACTIVITY_PATH);
-    } catch (e) {
-      await log("warn", `Could not write the activity heartbeat: ${e?.message || e}`);
+    function clearTimers() {
+      if (autosaveTimer) { clearTimeout(autosaveTimer); autosaveTimer = null; }
+      if (pingTimer) { clearTimeout(pingTimer); pingTimer = null; }
+      if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; }
+      idleSessionId = null;
+      idleDirectory = null;
     }
-  }
 
-  async function autosave(sessionId) {
-    try {
-      await log("info", `Autosave timer fired for session: ${sessionId}`);
-      const { autosaveBranch } = await gitAutosave({
-        $, directory, commitMessage: "autosave: idle checkpoint",
-      });
-      if (!autosaveBranch) return;
-      await log("info", `Autosave pushed to ${autosaveBranch}`);
-    } catch (e) {
-      await log("error", `Autosave failed: ${e?.message || e}`);
-    }
-  }
-
-  async function telegramPing() {
-    try {
-      await log("info", `Telegram ping timer fired`);
-      const remaining = DEADLINE_MINUTES - PING_MINUTES;
-      const text =
-        DEADLINE_MINUTES > 0 && remaining > 0
-          ? `\u{1FAE0} Assisted agent idle ${PING_MINUTES}min. Will shut down in ~${formatDuration(remaining)} without activity.`
-          : `\u{1FAE0} Assisted agent idle ${PING_MINUTES}min. No further activity yet.`;
-      await telegramNotify({
-        $,
-        text,
-      });
-    } catch (e) {
-      await log("error", `Telegram ping failed: ${e?.message || e}`);
-    }
-  }
-
-  async function idleShutdown() {
-    try {
-      await log("info", `Idle shutdown timer fired, initiating shutdown`);
-      await $`_SHUTDOWN_REASON=${"idle_timeout"} /usr/local/bin/assisted-shutdown.sh`;
-    } catch (e) {
-      await log("error", `Idle shutdown failed: ${e?.message || e}`);
-    }
-  }
-
-  await log(
-    "info",
-    `IdleWatchdog plugin initialized (autosave=${AUTOSAVE_MINUTES}m, ping=${PING_MINUTES}m, ` +
-      `shutdown=${SHUTDOWN_MINUTES > 0 ? `${SHUTDOWN_MINUTES}m` : "host-managed"}, ` +
-      `host-deadline=${HOST_DEADLINE_MINUTES > 0 ? `${HOST_DEADLINE_MINUTES}m` : "unknown"})`,
-  );
-
-  return {
-    event: async ({ event }) => {
-      const sessionId = event?.properties?.sessionID;
-
-      if (event.type === "session.idle") {
-        clearTimers();
-        idleSessionId = sessionId;
-        autosaveTimer = setTimeout(() => autosave(sessionId), AUTOSAVE_MINUTES * MINUTE_MS);
-        pingTimer = setTimeout(() => telegramPing(), PING_MINUTES * MINUTE_MS);
-        if (SHUTDOWN_MINUTES > 0) {
-          shutdownTimer = setTimeout(() => idleShutdown(), SHUTDOWN_MINUTES * MINUTE_MS);
-        }
-        await log("info", `Session idle: ${sessionId}. Timers started.`);
+    // Refresh the activity heartbeat. Best-effort: a failed write must
+    // not break the agent's session, and the host's run-length cap does
+    // not depend on it.
+    //
+    // The write is atomic (write to a sibling, then rename). A plain
+    // write truncates the file first, and the host polls it — a reader
+    // that caught the file between the truncate and the write would see
+    // an empty heartbeat, which looks like an agent that has been silent
+    // since the beginning of time.
+    async function touchActivity() {
+      const now = Date.now();
+      if (now - lastActivityWrite < ACTIVITY_WRITE_INTERVAL_MS) return;
+      lastActivityWrite = now;
+      try {
+        const fs = await import("node:fs/promises");
+        // The temp name carries the pid: OpenCode 2 loads a global
+        // plugin once per LOCATION, so two instances of this plugin
+        // write the same heartbeat — with the same temp file they
+        // would race each other into an ENOENT rename.
+        const tmp = `${ACTIVITY_PATH}.${process.pid}.tmp`;
+        await fs.writeFile(tmp, String(now));
+        await fs.rename(tmp, ACTIVITY_PATH);
+      } catch (e) {
+        await log("warn", `Could not write the activity heartbeat: ${e?.message || e}`);
       }
+    }
 
-      if (event.type === "message.part.updated") {
-        // The agent is doing something. Refresh the heartbeat so the
-        // host's idle deadline does not fire under a working agent.
-        await touchActivity();
-        if (idleSessionId) {
-          await log("info", `Session reactivated (message.part.updated): ${sessionId}. Timers cleared.`);
+    async function autosave() {
+      try {
+        await log("info", `Autosave timer fired for session: ${idleSessionId}`);
+        const { autosaveBranch } = await gitAutosave({
+          directory: idleDirectory,
+          commitMessage: "autosave: idle checkpoint",
+        });
+        if (!autosaveBranch) return;
+        await log("info", `Autosave pushed to ${autosaveBranch}`);
+      } catch (e) {
+        await log("error", `Autosave failed: ${e?.message || e}`);
+      }
+    }
+
+    async function telegramPing() {
+      try {
+        await log("info", `Telegram ping timer fired`);
+        const remaining = DEADLINE_MINUTES - PING_MINUTES;
+        const text =
+          DEADLINE_MINUTES > 0 && remaining > 0
+            ? `\u{1FAE0} Assisted agent idle ${PING_MINUTES}min. Will shut down in ~${formatDuration(remaining)} without activity.`
+            : `\u{1FAE0} Assisted agent idle ${PING_MINUTES}min. No further activity yet.`;
+        await telegramNotify({ text });
+      } catch (e) {
+        await log("error", `Telegram ping failed: ${e?.message || e}`);
+      }
+    }
+
+    async function idleShutdown() {
+      try {
+        await log("info", `Idle shutdown timer fired, initiating shutdown`);
+        await sh("_SHUTDOWN_REASON=idle_timeout /usr/local/bin/assisted-shutdown.sh");
+      } catch (e) {
+        await log("error", `Idle shutdown failed: ${e?.message || e}`);
+      }
+    }
+
+    void log(
+      "info",
+      `IdleWatchdog plugin initialized (autosave=${AUTOSAVE_MINUTES}m, ping=${PING_MINUTES}m, ` +
+        `shutdown=${SHUTDOWN_MINUTES > 0 ? `${SHUTDOWN_MINUTES}m` : "host-managed"}, ` +
+        `host-deadline=${HOST_DEADLINE_MINUTES > 0 ? `${HOST_DEADLINE_MINUTES}m` : "unknown"}, ` +
+        `location=${ctx.location?.directory ?? "unknown"})`,
+    );
+
+    const controller = new AbortController();
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        const sessionId = event?.data?.sessionID;
+        if (!sessionId) continue;
+
+        // One instance per location sees this session; only the owner
+        // acts on it.
+        if (!(await claim(sessionId))) continue;
+
+        if (IDLE_EVENTS.has(event.type)) {
+          clearTimers();
+          idleSessionId = sessionId;
+          idleDirectory = await sessionDirectory(ctx, event, sessionId);
+          autosaveTimer = setTimeout(() => autosave(), AUTOSAVE_MINUTES * MINUTE_MS);
+          pingTimer = setTimeout(() => telegramPing(), PING_MINUTES * MINUTE_MS);
+          if (SHUTDOWN_MINUTES > 0) {
+            shutdownTimer = setTimeout(() => idleShutdown(), SHUTDOWN_MINUTES * MINUTE_MS);
+          }
+          await log("info", `Session idle: ${sessionId}. Timers started.`);
+        }
+
+        if (ACTIVITY_EVENTS.has(event.type)) {
+          // The agent is doing something. Refresh the heartbeat so the
+          // host's idle deadline does not fire under a working agent.
+          await touchActivity();
+          if (idleSessionId) {
+            await log("info", `Session reactivated (${event.type}): ${sessionId}. Timers cleared.`);
+            clearTimers();
+          }
+        }
+
+        if (event.type === "session.deleted") {
           clearTimers();
         }
       }
+    })();
 
-      if (event.type === "session.deleted") {
-        clearTimers();
-      }
-    },
-  };
+    return () => {
+      controller.abort();
+      clearTimers();
+    };
+  },
 };

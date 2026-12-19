@@ -1,11 +1,15 @@
-"""Regression guards for the agent container's opencode-serve readiness loop.
+"""Regression guards for the agent container's opencode readiness loop.
 
-The container's entrypoint (packages/images/agent/entrypoint.sh) polls
-http://127.0.0.1:4096/ with curl until opencode serve is ready, then
-auto-selects the project and starts the Telegram bot. If a curl in that
-loop hangs forever, the shell blocks in waitpid and the rest of the
-entrypoint never runs — the agent sits idle and Telegram never gets a
-"ready" notification. Reproduced on prod for issue #30.
+The container's entrypoint (packages/images/agent/entrypoint.sh) starts
+the OpenCode service and polls its /api/info endpoint with curl until
+the service answers, then auto-selects the project and starts the
+Telegram bot. If a curl in that loop hangs forever, the shell blocks in
+waitpid and the rest of the entrypoint never runs — the agent sits idle
+and Telegram never gets a "ready" notification. Reproduced on prod for
+issue #30.
+
+Issue #218 replaced the foreground `opencode serve` with the V2
+background service; the loop's bounds are unchanged.
 
 These tests are static (string-level checks on entrypoint.sh). They mirror
 tests/test_mise_bootstrap.py's pattern: read a config file, assert the
@@ -27,11 +31,11 @@ class TestEntrypointReadiness(unittest.TestCase):
     def test_wait_loop_curl_has_max_time(self):
         """The wait-loop curl MUST cap each request with --max-time.
 
-        Without it, an opencode serve that is up (port 4096 listening)
-        but slow on / traps curl forever, the shell blocks in waitpid,
-        and the bot never starts. See #73.
+        Without it, a service that is up (port listening) but slow on
+        /api/info traps curl forever, the shell blocks in waitpid, and
+        the bot never starts. See #73.
         """
-        i = self.text.index("opencode serve ready (after")
+        i = self.text.index("opencode service is up at")
         wait_loop = self.text[: i + 200]  # the wait loop is just above
         self.assertIn(
             "--max-time 3",
@@ -41,7 +45,7 @@ class TestEntrypointReadiness(unittest.TestCase):
 
     def test_wait_loop_curl_has_connect_timeout(self):
         """The wait-loop curl MUST also cap the TCP handshake."""
-        i = self.text.index("opencode serve ready (after")
+        i = self.text.index("opencode service is up at")
         wait_loop = self.text[: i + 200]
         self.assertIn(
             "--connect-timeout 2",

@@ -54,6 +54,10 @@ class TestCloudConfigRendering(unittest.TestCase):
             "opencode_model_id": "MiniMax-M3",
             "opencode_max_steps": "500",
             "agent_prompt": "",
+            # The rendered config interpolates the permissions array;
+            # the tests below assert the provider shape, not the
+            # permissions, so an empty array is enough here.
+            "opencode_permissions": "[]",
         }
         defaults.update(kwargs)
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,9 +95,9 @@ export HOME
         resolves the model id from its own catalogue, so the rendered
         config stays exactly as it was before issue #165."""
         cfg = self._render()
-        provider = cfg["provider"]["minimax-coding-plan"]
-        self.assertEqual(provider["options"], {"apiKey": "sk-test-key"})
-        self.assertNotIn("baseURL", provider["options"])
+        provider = cfg["providers"]["minimax-coding-plan"]
+        self.assertEqual(provider["settings"], {"apiKey": "sk-test-key"})
+        self.assertNotIn("baseURL", provider["settings"])
         self.assertNotIn("models", provider)
         self.assertEqual(cfg["model"], "minimax-coding-plan/MiniMax-M3.1-Flash")
 
@@ -104,10 +108,15 @@ export HOME
             opencode_provider="acme",
             opencode_model_id="llama",
         )
-        provider = cfg["provider"]["acme"]
+        provider = cfg["providers"]["acme"]
         self.assertEqual(
-            provider["options"],
+            provider["settings"],
             {"baseURL": "https://llm.internal/v1", "apiKey": "sk-test-key"},
+        )
+        # A custom provider needs the OpenAI-compatible runtime package:
+        # opencode has no built-in catalogue entry for it.
+        self.assertEqual(
+            provider["package"], "@opencode/ai/providers/openai-compatible"
         )
         # The models map is REQUIRED for a custom provider — without
         # it opencode emits "Model not found: acme/llama".
@@ -124,7 +133,7 @@ export HOME
             opencode_provider="acme",
             opencode_model_id="qwen/qwen3.8-27b",
         )
-        self.assertEqual(cfg["provider"]["acme"]["models"], {"qwen/qwen3.8-27b": {}})
+        self.assertEqual(cfg["providers"]["acme"]["models"], {"qwen/qwen3.8-27b": {}})
 
     def test_base_url_without_a_model_id_falls_back_to_the_plain_block(self):
         """A base URL with no resolvable provider/model must not emit a
@@ -135,7 +144,7 @@ export HOME
             opencode_provider="",
             opencode_model_id="",
         )
-        self.assertNotIn("baseURL", cfg["provider"][""]["options"])
+        self.assertNotIn("baseURL", cfg["providers"][""]["settings"])
 
     def test_the_assisted_cloud_fallback_uses_the_same_writer(self):
         """The fallback must not carry its own inline provider block:

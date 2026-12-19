@@ -57,11 +57,25 @@ trap signal_shutdown EXIT
 #
 # The host's `docker exec` is bounded at 60 s, so this must stay
 # comfortably below that.
+#
+# The session list is scoped to the PROJECT, and the project is the
+# repository the agent worked in. This script does not run there by
+# default: the plugin's cwd is the opencode service's (the agent's
+# HOME) and the host's `docker exec` cwd is /workspace — so the list
+# comes back empty, the session is never found, and the transcript is
+# never written. (Under OpenCode 1 the server ran from the repository,
+# which is why this used to work.)
 CLI_TIMEOUT="${_SHUTDOWN_CLI_TIMEOUT:-30}"
-SESSION_ID=$(timeout "$CLI_TIMEOUT" opencode session list --format json -n 1 2>/dev/null \
-    | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])" 2>/dev/null || echo "")
+REPO_DIR="${_SHUTDOWN_REPO_DIR:-/workspace/repo}"
+SESSION_ID=$(
+    cd "$REPO_DIR" 2>/dev/null || cd /workspace 2>/dev/null || true
+    timeout "$CLI_TIMEOUT" opencode session list --format json -n 1 2>/dev/null \
+    | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])" 2>/dev/null || echo ""
+)
 if [ -n "$SESSION_ID" ]; then
-    timeout "$CLI_TIMEOUT" opencode export "$SESSION_ID" \
+    # V2 moved the export under the session subcommand.
+    (cd "$REPO_DIR" 2>/dev/null || cd /workspace 2>/dev/null || true
+     timeout "$CLI_TIMEOUT" opencode session export "$SESSION_ID") \
         > "/workspace/.blitzlog/session-archive-${SESSION_ID}.json" 2>/dev/null || true
     BRANCH=$(git -C /workspace/repo branch --show-current 2>/dev/null || echo "")
     COMMIT=$(git -C /workspace/repo rev-parse HEAD 2>/dev/null || echo "")

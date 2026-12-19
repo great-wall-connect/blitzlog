@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # Blitzlog agent — single image that runs all services (whisper-stt-shim,
-# opencode serve, telegram bot, opencode run) inside one container. The
+# opencode service, telegram bot, opencode run) inside one container. The
 # container has NO AWS credentials; the host does all SSM/S3 work and passes
 # results via env vars and mounted files.
 #
@@ -15,7 +15,12 @@ ARG PYTHON_VERSION=3.12
 # both the Dockerfile and any workflow callers when bumping Node.
 ARG NODE_VERSION=24.4.1
 ARG WHISPER_CPP_VERSION=v1.7.6
-ARG OPENCODE_AI_VERSION=latest
+# OpenCode 2 lives in the `@opencode/cli` npm package — `opencode-ai` is
+# the V1 package and was never republished under a 2.x tag. The version
+# is pinned because the plugin API is a breaking rewrite between major
+# versions: an unpinned `latest` would swap the API out from under the
+# plugins and they would stop loading SILENTLY (issue #218).
+ARG OPENCODE_VERSION=2.6.4
 ARG OPENCODE_TELEGRAM_BOT_VERSION=latest
 
 # ===== Stage 1: build (discarded) =====
@@ -32,7 +37,7 @@ RUN mv /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.sou
 # available in the FROM line itself — not in stage-level instructions.
 ARG NODE_VERSION
 ARG WHISPER_CPP_VERSION
-ARG OPENCODE_AI_VERSION
+ARG OPENCODE_VERSION
 ARG OPENCODE_TELEGRAM_BOT_VERSION
 
 ENV PIP_NO_CACHE_DIR=1 \
@@ -118,6 +123,10 @@ RUN NODE_ARCH=$(uname -m) \
 # Install opencode + bot globally. `npm install` will pick up the
 # better-sqlite3 prebuilt for our platform (${NODE_ARCH}-linux + node ${NODE_VERSION}).
 #
+# `@opencode/cli` is OpenCode 2. Its npm package picks the native
+# binary for the build platform through a postinstall script, and it
+# publishes linux-arm64 (the agent image is arm64-only).
+#
 # `npm config set prefix /usr/local` is critical: the tarball-installed
 # npm (at /usr/local/node-v${NODE_VERSION}-linux-${NODE_ARCH}/bin/npm)
 # computes its global prefix from its own install location by default,
@@ -130,8 +139,20 @@ RUN npm config set fund false \
     && npm config set audit false \
     && npm config set prefix /usr/local \
     && npm install -g \
-        opencode-ai@${OPENCODE_AI_VERSION} \
+        @opencode/cli@${OPENCODE_VERSION} \
         @grinev/opencode-telegram-bot@${OPENCODE_TELEGRAM_BOT_VERSION} \
+    # The CLI package pulls FOUR platform binaries — glibc and musl,
+    # each with a baseline variant for CPUs without AVX2 — because npm
+    # cannot tell them apart: they all declare `os: linux, cpu: x64`,
+    # and there is no libc field npm filters on. That is ~1 GB of
+    # binaries on x64 and ~520 MB on arm64.
+    #
+    # The postinstall has already hard-linked the one it picked into
+    # the CLI package's bin/ directory, and that binary is
+    # self-contained, so the platform packages are dead weight once it
+    # is in place. Removing them is what keeps the image under the
+    # size gate (the V1 package shipped two variants, not four).
+    && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules \
     && npm cache clean --force \
     && opencode --version
 
@@ -232,7 +253,12 @@ RUN NODE_ARCH=$(uname -m) \
 COPY --from=build /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
 COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=build /usr/local/lib/node_modules /usr/local/lib/node_modules
-COPY --from=build /usr/local/bin/opencode /usr/local/bin/opencode
+# The opencode CLI is a self-contained binary that the npm package
+# hard-links into its own bin/ directory (see the install step above).
+# Copying it again would duplicate ~260 MB in the image, so the runtime
+# gets a symlink into the package instead — the same fix the telegram
+# bot's launcher needed (see below).
+RUN ln -sf /usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode
 # The telegram bot's launcher is a SYMLINK into its package, and the
 # package's own copy has to stay reachable: the launcher imports
 # `./cli/args.js` and `./runtime/...` RELATIVE to itself, and the
@@ -269,19 +295,22 @@ COPY blitzlog-credential-helper /usr/local/bin/blitzlog-credential-helper
 COPY install-mise.sh /usr/local/bin/install-mise.sh
 
 # opencode plugins (idle_watchdog, periodic_autosave, session_archive,
-# spot_watchdog) and tools (shutdown). These are baked directly into
-# the opencode config dirs so they're present from the first startup —
-# no runtime copy needed. Without these, the agent has no shutdown
-# tool, no idle watchdog, no session archiver, etc.
+# spot_watchdog, shutdown) and the shared lib. These are baked directly
+# into the opencode config dirs so they're present from the first
+# startup — no runtime copy needed. Without these, the agent has no
+# shutdown tool, no idle watchdog, no session archiver, etc.
 #
 # Issue #164: they are baked into /opt/blitzlog/opencode, NOT into
 # $HOME/.config/opencode. The container's HOME is a tmpfs, so anything
 # baked under $HOME would be shadowed by the tmpfs at runtime. The
-# entrypoint copies these three directories into $HOME/.config/opencode/
+# entrypoint copies these two directories into $HOME/.config/opencode/
 # on startup — still baked into the image, still present from the first
 # startup, no network and no runtime npm install.
+#
+# Issue #218: OpenCode 2 registers tools from a plugin, so the shutdown
+# tool is a plugin (plugins/shutdown.js) rather than a file under a
+# tools/ directory.
 COPY opencode/plugins/ /opt/blitzlog/opencode/plugins/
-COPY opencode/tools/ /opt/blitzlog/opencode/tools/
 COPY opencode/lib/ /opt/blitzlog/opencode/lib/
 
 # The agent's HOME directory. The `blitzlog` user owns it in the image,

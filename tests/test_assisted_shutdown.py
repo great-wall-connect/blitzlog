@@ -24,7 +24,7 @@ import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO_ROOT, "packages/images/agent/assisted-shutdown.sh")
-TOOL = os.path.join(REPO_ROOT, "packages/images/agent/opencode/tools/shutdown.js")
+TOOL = os.path.join(REPO_ROOT, "packages/images/agent/opencode/plugins/shutdown.js")
 
 
 def _write_fake_opencode(directory: str, body: str) -> None:
@@ -79,8 +79,8 @@ class TestAssistedShutdownAlwaysSignalsTheHost(unittest.TestCase):
         _write_fake_opencode(
             self.bin,
             "#!/bin/bash\n"
-            'if [ "$1" = "session" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
-            'if [ "$1" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
+            'if [ "$1" = "session" ] && [ "$2" = "list" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
+            'if [ "$1" = "session" ] && [ "$2" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
         )
         result = self._run()
         self.assertTrue(
@@ -92,8 +92,8 @@ class TestAssistedShutdownAlwaysSignalsTheHost(unittest.TestCase):
         _write_fake_opencode(
             self.bin,
             "#!/bin/bash\n"
-            'if [ "$1" = "session" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
-            'if [ "$1" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
+            'if [ "$1" = "session" ] && [ "$2" = "list" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
+            'if [ "$1" = "session" ] && [ "$2" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
         )
         self._run()
         archive = os.path.join(
@@ -136,8 +136,8 @@ class TestAssistedShutdownAlwaysSignalsTheHost(unittest.TestCase):
         _write_fake_opencode(
             self.bin,
             "#!/bin/bash\n"
-            'if [ "$1" = "session" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
-            'if [ "$1" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
+            'if [ "$1" = "session" ] && [ "$2" = "list" ]; then echo \'[{"id":"ses_test"}]\'; fi\n'
+            'if [ "$1" = "session" ] && [ "$2" = "export" ]; then echo \'{"messages":[]}\'; fi\n',
         )
         self._run(_SHUTDOWN_REASON="run_length_cap")
         metadata = os.path.join(self.workspace, ".blitzlog", "metadata.json")

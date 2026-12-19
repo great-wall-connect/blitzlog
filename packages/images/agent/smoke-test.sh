@@ -22,6 +22,19 @@ echo "==> checking node + npm"
 
 echo "==> checking opencode CLI"
 /usr/local/bin/opencode --version
+# Issue #218: OpenCode 2 is a breaking rewrite (plugin API, config
+# shape, server API). The image must carry V2 — a V1 CLI would load
+# none of the plugins below, and it would do so silently.
+SMOKE_OPENCODE_VERSION="$(/usr/local/bin/opencode --version | head -1)"
+# The CLI prints "opencode v2.6.4" — compare the number, not the prefix.
+SMOKE_OPENCODE_VERSION="${SMOKE_OPENCODE_VERSION##*v}"
+case "$SMOKE_OPENCODE_VERSION" in
+  2.*) ;;
+  *)
+    echo "FAIL: expected OpenCode 2.x, got '$SMOKE_OPENCODE_VERSION' (raw: '$(/usr/local/bin/opencode --version | head -1)')"
+    exit 1
+    ;;
+esac
 
 echo "==> checking telegram bot binary"
 test -x /usr/local/bin/opencode-telegram \
@@ -209,15 +222,99 @@ echo "==> checking the baked opencode components land in HOME"
 # $HOME — HOME is a tmpfs and would shadow them) and copied into
 # $HOME/.config/opencode by install-opencode-plugins.sh, which the
 # entrypoint also calls. Running it here proves the copy works.
-for d in plugins tools lib; do
+for d in plugins lib; do
   test -d "/opt/blitzlog/opencode/$d" \
     || { echo "missing baked component /opt/blitzlog/opencode/$d"; exit 1; }
 done
 /usr/local/bin/install-opencode-plugins.sh
-for d in plugins tools lib; do
+for d in plugins lib; do
   test -d "$HOME/.config/opencode/$d" \
     || { echo "missing $HOME/.config/opencode/$d"; exit 1; }
 done
+
+echo "==> checking the opencode plugins load"
+# Issue #218: V1 plugin implementations do not run under V2. They fail
+# SILENTLY — no error, just no idle-ping, no autosave, no session
+# archive, no shutdown tool — so the only reliable check is the
+# server's own view of what it loaded. Start the service and ask it.
+#
+# The check needs no network and no model: the plugins register
+# themselves at load time, before any session exists.
+SMOKE_SERVICE_PASSWORD="smoke-test-password"
+opencode service set hostname 127.0.0.1 >/dev/null 2>&1 || true
+opencode service set password "$SMOKE_SERVICE_PASSWORD" >/dev/null 2>&1 || true
+opencode service start >/dev/null 2>&1 || true
+SMOKE_URL=""
+i=0
+while [ "$i" -lt 30 ]; do
+  SMOKE_URL="$(opencode service status 2>/dev/null | head -1)"
+  case "$SMOKE_URL" in
+    http://*) break ;;
+  esac
+  i=$((i + 1))
+  sleep 1
+done
+case "$SMOKE_URL" in
+  http://*) ;;
+  *)
+    echo "FAIL: the opencode service did not start (status: '$SMOKE_URL')"
+    exit 1
+    ;;
+esac
+python3 - "$SMOKE_URL" "$SMOKE_SERVICE_PASSWORD" <<'PY'
+import json
+import subprocess
+import sys
+import time
+
+url, password = sys.argv[1], sys.argv[2]
+EXPECTED = {
+    "blitzlog.idle-watchdog",
+    "blitzlog.periodic-autosave",
+    "blitzlog.session-archive",
+    "blitzlog.spot-watchdog",
+    "blitzlog.shutdown",
+}
+
+
+def loaded_plugins():
+    result = subprocess.run(
+        ["curl", "-sf", "-u", f"opencode:{password}", f"{url}/api/plugin"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        plugins = json.loads(result.stdout).get("data", [])
+    except json.JSONDecodeError:
+        return None
+    return {
+        p.get("id")
+        for p in plugins
+        if (p.get("state") or {}).get("status") == "active"
+    }
+
+
+# The server boots a location's services lazily: the FIRST query
+# triggers the boot and answers before the plugins have registered. So
+# the first query can come back empty even though the plugins load
+# moments later — ask again.
+deadline = time.time() + 60
+seen = None
+while time.time() < deadline:
+    seen = loaded_plugins()
+    if seen is not None and EXPECTED <= seen:
+        print("all blitzlog plugins are active")
+        sys.exit(0)
+    time.sleep(1)
+
+print(f"FAIL: the blitzlog plugins did not load into the server")
+print(f"      expected: {sorted(EXPECTED)}")
+print(f"      loaded:   {sorted(seen) if seen else 'the plugin list was unreadable'}")
+sys.exit(1)
+PY
+opencode service stop >/dev/null 2>&1 || true
 
 echo "==> checking expected dirs"
 # Assert existence — do NOT mkdir. A missing directory is the bug we

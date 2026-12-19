@@ -1,12 +1,15 @@
-export async function archiveSession({ $, archiveDir = "/workspace/.blitzlog", sessionId, directory }) {
-  await $`mkdir -p ${archiveDir}`.quiet();
-  const dir = directory || process.cwd();
-  const branch = (await $`git -C ${dir} branch --show-current`.text()).trim();
-  const commit = (await $`git -C ${dir} rev-parse HEAD`.text()).trim();
+import { mkdir, writeFile } from "node:fs/promises"
+import { run, sh, quote } from "./shell.js"
 
-  // Write metadata + working-tree WIP bundle BEFORE attempting
-  // `opencode export`. The export can fail or yield 0 bytes on the
-  // session-archive path (e.g., when the opencode server races the
+export async function archiveSession({ archiveDir = "/workspace/.blitzlog", sessionId, directory }) {
+  await mkdir(archiveDir, { recursive: true })
+  const dir = directory || process.cwd()
+  const branch = (await run("git", ["-C", dir, "branch", "--show-current"])).stdout.trim()
+  const commit = (await run("git", ["-C", dir, "rev-parse", "HEAD"])).stdout.trim()
+
+  // Write metadata + working-tree WIP bundle BEFORE attempting the
+  // session export. The export can fail or yield 0 bytes on the
+  // session-archive path (e.g. when the server races the
   // session.deleted event during a tool-rejection episode). Writing
   // these first means the operator's recovery path is intact even when
   // the JSON export comes back empty. The host's watchdog uploads
@@ -14,8 +17,8 @@ export async function archiveSession({ $, archiveDir = "/workspace/.blitzlog", s
   // (infra/aws/packer/scripts-docker-ubuntu/watchdog.sh:243-250), so anything
   // we land in this directory lands in the operator's recovery path
   // automatically.
-  const metadata = JSON.stringify({ sessionId, branch, commit, timestamp: Date.now() });
-  await $`echo ${metadata} > ${archiveDir}/metadata.json`.quiet();
+  const metadata = JSON.stringify({ sessionId, branch, commit, timestamp: Date.now() })
+  await writeFile(`${archiveDir}/metadata.json`, metadata)
 
   try {
     // `add -A` stages every WIP file (tracked + untracked).
@@ -23,19 +26,23 @@ export async function archiveSession({ $, archiveDir = "/workspace/.blitzlog", s
     // keeps binary hunks intact so test fixtures and prebuilt images
     // survive in the recovery artifact. `--unified=10` matches git's
     // default context so the patch applies cleanly.
-    await $`git -C ${dir} add -A`.quiet();
-    await $`git -C ${dir} diff --cached --binary --unified=10 > ${archiveDir}/working-tree.patch`.quiet();
+    await run("git", ["-C", dir, "add", "-A"])
+    await sh(
+      `git -C ${quote(dir)} diff --cached --binary --unified=10 > ${quote(`${archiveDir}/working-tree.patch`)}`,
+    )
   } catch {}
 
-  // `opencode export` last, isolated in its own try/catch so a failure
+  // The export comes last, isolated in its own try/catch so a failure
   // here (truncated output, non-zero exit, server already torn down)
   // can no longer take metadata.json / working-tree.patch down with it.
   // The 0-byte session-archive.json file may still be uploaded alongside
   // a populated recovery bundle — that's better than today's behavior
   // where the empty archive masks an otherwise-recoverable run.
+  const dest = `${archiveDir}/session-archive-${sessionId}.json`
   try {
-    await $`opencode export ${sessionId} > ${archiveDir}/session-archive-${sessionId}.json`.quiet();
+    // V2 moved the export under the session subcommand.
+    await sh(`opencode session export ${quote(sessionId)} > ${quote(dest)}`)
   } catch {}
 
-  return { dest: `${archiveDir}/session-archive-${sessionId}.json`, branch, commit };
+  return { dest, branch, commit }
 }

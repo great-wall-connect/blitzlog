@@ -56,10 +56,10 @@ Blitzlog **orchestrates** a third-party Telegram bot —
 installed globally in the agent image:
 
 ```dockerfile
-# packages/images/agent/Dockerfile:129-136
+# packages/images/agent/Dockerfile
 RUN npm config set prefix /usr/local \
     && npm install -g \
-        opencode-ai@${OPENCODE_AI_VERSION} \
+        @opencode/cli@${OPENCODE_VERSION} \
         @grinev/opencode-telegram-bot@${OPENCODE_TELEGRAM_BOT_VERSION} \
 ```
 
@@ -111,12 +111,13 @@ Seam 8 is the crux; seams 1–7 are the work.
 The bot talks to OpenCode over a local HTTP/SSE API:
 
 ```
-opencode serve  →  http://127.0.0.1:4096  (basic auth)
+opencode service  →  the URL the service registered (basic auth)
 ```
 
-configured via `OPENCODE_API_URL`, `OPENCODE_SERVER_USERNAME`,
+configured via `OPENCODE_API_URL`, `OPENCODE_SERVER_VERSION`,
+`OPENCODE_SERVER_MODE`, `OPENCODE_SERVER_USERNAME`,
 `OPENCODE_SERVER_PASSWORD` in the container's bot `.env`
-(`entrypoint.sh:860-862`). Blitzlog's own plugins use the same API. This
+(`entrypoint.sh`). Blitzlog's own plugins use the same API. This
 contract is the closest thing to a natural integration boundary, and it is
 what a multi-platform design should be built around — or replaced with
 something more standard, which is what ACP proposes (§3).
@@ -303,7 +304,7 @@ Verified in upstream source for both major versions:
   always spawns a private `opencode serve --stdio --port 0` child.
 
 **Implication:** a chat client speaking ACP drives a *separate* OpenCode
-instance from the `:4096` server Blitzlog's plugins and SDK consumers use.
+instance from the service Blitzlog's plugins and SDK consumers use.
 Blitzlog would run two OpenCode runtimes.
 
 This is not fatal, but it must be a deliberate decision rather than a
@@ -566,27 +567,34 @@ re-opened every planning cycle by whoever next asks "why not Teams?"
 | **ACP protocol churn.** ACP is young; the SDK is pre-1.0 in places and implementations reach into non-public shapes. | High | Pin exact versions. Encapsulate ACP behind Blitzlog's own client interface so protocol changes are absorbed in one place. |
 | **Adopted-adapter fragility.** `agent-anywhere` documents that it pins `@satorijs/adapter-slack` exactly because "the Slack profile relies on their undocumented internal behavior" and that "no CI covers this path." | High | Vendor/fork the small parts we depend on; add our own contract tests for the capabilities Blitzlog actually uses. |
 | **Permission gate regression.** If we adopt a gateway's permission policy wholesale, assisted mode silently becomes unattended. | High | Own the permission bridge explicitly (§4.2, §5.2). Add a test asserting that a denied approval blocks the tool call. |
-| **Two OpenCode runtimes.** ACP cannot attach to `:4096` (§4.1); the ACP client and Blitzlog's plugins may observe different instance sets. | Medium | Decide deliberately whether to consolidate on `acp` or accept two runtimes. If plugins are the only `:4096` consumer, migrate them to ACP-native hooks and drop `serve`. |
+| **Two OpenCode runtimes.** ACP cannot attach to the service (§4.1); the ACP client and Blitzlog's plugins may observe different instance sets. | Medium | Decide deliberately whether to consolidate on `acp` or accept two runtimes. If plugins are the only service consumer, migrate them to ACP-native hooks and drop the service. |
 | **Secret handling.** Bot tokens are interpolated into generated EC2 user-data in plaintext (`assisted.py:158`), and `/etc/blitzlog.env` is not `chmod 600`. Slack's two-token model compounds this. | Medium | Adopt the existing issue-#145 credential-rotation pattern (SSM + host-side poll) for chat credentials instead of baking them into user-data. |
 | **Platform lock-in at the org level.** Platform selection is a one-way door for an adopting org. | Medium | Keep Telegram working as a fallback; make the platform selectable at the org level so it is a configuration change, not a migration. |
 | **Slack rate limits.** 1 msg/s per method per channel; long outputs and tool-call bubbles can exceed this. | Medium | Use the existing `outbound-pacer` pattern from adopted adapters; chunk by *rendered* length, not raw character count. |
 | **Node version fragility.** One community OpenCode Slack plugin documents "Node 22 (`>=22 <23`). Node 26 breaks Bolt Socket Mode." Blitzlog's Dockerfile pins Node 24.4.1, and issue #9 records that a Node version mismatch has already broken the bot once. | Medium | Pin and test the Node version against the adopted adapter; add it to the image build matrix. |
 | **Org-level bot contention.** Per-user leasing avoids this, but org-wide pools would hit it immediately. | Low | Keep per-user leasing (§5.4). Monitor lock exhaustion rate. |
 
-### 7.1 An unrelated latent risk this evaluation surfaced
+### 7.1 The OpenCode V2 migration (resolved in #218)
 
-Blitzlog's agent image uses `ARG OPENCODE_AI_VERSION=latest`, which currently
-resolves to **OpenCode V1 (1.19.5)**. The V2 plugin package
-(`@opencode/plugin`, latest **2.2.7**) is a **breaking rewrite**, and upstream
-states explicitly that V1 plugin implementations do not run under V2.
+This evaluation surfaced a latent risk that was independent of the chat work:
+the agent image used `ARG OPENCODE_AI_VERSION=latest`, which resolves to
+**OpenCode V1** — the npm package `opencode-ai` was never republished under a
+2.x tag, so the image could never have moved to V2 on its own.
 
-Blitzlog's four plugins (`idle_watchdog`, `periodic_autosave`,
-`session_archive`, `spot_watchdog`) are V1-shaped. If `opencode-ai@latest`
-moves to 2.x, those plugins would **silently stop loading** — no error, just
-no idle-ping, no autosave, no session archive.
+The V2 plugin package (`@opencode/plugin`) is a **breaking rewrite**, and
+upstream states explicitly that V1 plugin implementations do not run under V2.
+Blitzlog's plugins were V1-shaped, so a V2 CLI would have made them
+**silently stop loading** — no error, just no idle-ping, no autosave, no
+session archive.
 
-This is independent of the chat work and should be tracked separately, but it
-should be **pinned** regardless.
+**Issue #218** did the migration: the image now installs `@opencode/cli`
+(pinned), the plugins and the `shutdown` tool are ported to the V2 plugin
+API, the generated config uses the V2 shapes (`agents`, `providers.settings`,
+`permissions`), and the agent runs against the V2 background service
+(`opencode service start`) instead of a foreground `opencode serve`. The
+image's smoke test asserts that every `blitzlog.*` plugin is `active` in the
+server's own plugin list, so a silent no-load is a red build rather than a
+mystery.
 
 ---
 
