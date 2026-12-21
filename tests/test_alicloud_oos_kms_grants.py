@@ -494,5 +494,74 @@ class TestTheDeployRoleCanUpdateItsOosParameters(unittest.TestCase):
                 )
 
 
+class TestTheSweepCanListTheRunTokens(unittest.TestCase):
+    """The token-refresh sweep (issue #201) lists the per-run token
+    parameters with `GetSecretParametersByPath`, and OOS authorizes
+    that action against the PATH — the resource type is
+    `secretparameter/{#name}` in Alibaba's RAM authorization table, not
+    the parameters underneath it.
+
+    So a grant of `secretparameter/blitzlog/<env>/ephemeral/gh/*` does
+    not authorize a listing of `blitzlog/<env>/ephemeral/gh`: the
+    wildcard needs at least one more segment. Every sweep tick then
+    answers
+
+        User.NoPermission … (GetSecretParametersByPath)
+        NoPermissionType: ImplicitDeny
+
+    and — because the sweep runs BEFORE it publishes anything — the
+    token in OOS never changes, so a run that outlives GitHub's 1 h cap
+    loses GitHub access with no error anywhere except the function's
+    own log.
+
+    The bare path has to be listed alongside the wildcard.
+    """
+
+    ACTION = "oos:GetSecretParametersByPath"
+
+    def _path_grants(self):
+        text = CORE_RAM.read_text()
+        return [
+            resources
+            for actions, resources in _statements(text)
+            if self.ACTION in actions
+        ]
+
+    def test_the_sweep_path_itself_is_granted(self):
+        """The path the sweep lists — `blitzlog/<env>/ephemeral/gh` —
+        must appear in the grant, not only a wildcard below it."""
+        grants = self._path_grants()
+        self.assertTrue(
+            grants,
+            f"the function role must hold {self.ACTION} — the sweep "
+            "walks the per-run token parameters",
+        )
+        self.assertTrue(
+            any(
+                resource.endswith("${local.oos_ephemeral_root}/gh")
+                for resources in grants
+                for resource in resources
+            ),
+            f"the {self.ACTION} grant must name the path the sweep lists "
+            f"(`${{local.oos_ephemeral_root}}/gh`), not only a wildcard "
+            f"beneath it — OOS authorizes the action against the path "
+            f"itself, so `.../gh/*` alone answers User.NoPermission. "
+            f"grants={grants}",
+        )
+
+    def test_the_parameters_under_the_path_are_still_granted(self):
+        """The wildcard stays: a listing that authorizes per-parameter
+        needs the parameters under the path too."""
+        for resources in self._path_grants():
+            self.assertTrue(
+                any(
+                    "${local.oos_ephemeral_root}/gh/*" in resource
+                    for resource in resources
+                ),
+                f"the {self.ACTION} grant must keep the wildcard under "
+                f"the sweep path. grants={resources}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

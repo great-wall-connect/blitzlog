@@ -195,10 +195,14 @@ TAILSCALE_AUTH_KEY="${{TAILSCALE_AUTH_KEY:-}}"
 GIT_AUTHOR_NAME="${{GIT_AUTHOR_NAME:-}}"
 GIT_AUTHOR_EMAIL="${{GIT_AUTHOR_EMAIL:-}}"
 GITHUB_TOKEN_SSM_PARAM="/blitzlog/${{BLITZLOG_ENV}}/ephemeral/gh/${{REPO}}/${{ISSUE_NUMBER}}"
-# Issue #145: the Alicloud path has no EventBridge Scheduler
-# equivalent, so there is no token-refresh chain and no schedule
-# group to tear down. The Alicloud watchdog (issue #125) does not
-# read GITHUB_TOKEN_SCHED_GROUP at all.
+# Issue #201: the Alicloud path refreshes the token through a
+# Function Compute timer trigger (infra/alicloud/modules/core/
+# function_compute.tf) that fires a sweep over the per-run token
+# parameters — not through a per-run schedule group. There is
+# therefore no GITHUB_TOKEN_SCHED_GROUP for the watchdog to delete:
+# deleting the OOS token parameter below IS what stops the sweep
+# from touching this run (the sweep only overwrites a parameter
+# that still exists, and never re-creates one).
 # The host-side deadlines. The watchdog enforces them on the HOST, so
 # they survive an opencode process that died (issue #143). The
 # run-length default is the value the pre-Docker AWS flow used (a

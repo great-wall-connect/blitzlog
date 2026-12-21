@@ -170,8 +170,32 @@ resource "alicloud_ram_policy" "lambda_policy" {
         # grant. The KMS implementation had no equivalent: it listed
         # the whole store with `ListSecrets` and filtered client-side,
         # and that verb was never granted.
+        #
+        # The second path is the token-refresh sweep (issue #201): it
+        # walks the per-run token parameters under
+        # blitzlog/<env>/ephemeral/gh/... to find the runs that need
+        # a fresh installation token.
+        #
+        # The bare path is listed ALONGSIDE the wildcard because OOS
+        # authorizes `oos:GetSecretParametersByPath` against the PATH
+        # (`secretparameter/<path>`), not against the parameters under
+        # it — the resource type is `secretparameter/{#name}` in
+        # Alibaba's RAM authorization table. The sweep lists
+        # `blitzlog/<env>/ephemeral/gh`, which `.../gh/*` does not
+        # match (the wildcard needs at least one more segment), so
+        # without the bare path every tick answers
+        #
+        #   User.NoPermission … (GetSecretParametersByPath)
+        #   NoPermissionType: ImplicitDeny
+        #
+        # and the token is never refreshed. The bot-pool path above
+        # needs no such entry: it lists
+        # `blitzlog/users/<login>/telegram/pool`, which `users/*` does
+        # match.
         Resource = [
           "${local.oos_secretparameter_arn}blitzlog/users/*",
+          "${local.oos_secretparameter_arn}${local.oos_ephemeral_root}/gh",
+          "${local.oos_secretparameter_arn}${local.oos_ephemeral_root}/gh/*",
         ]
       },
       {

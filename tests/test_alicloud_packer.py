@@ -159,6 +159,7 @@ class TestAlicloudPackerTreeExists(unittest.TestCase):
             "05-publish-ami-id.sh",
             "watchdog.sh",
             "blitzlog_oss_uploader.sh",
+            "blitzlog_token_poll.sh",
         ):
             self.assertIn(
                 name,

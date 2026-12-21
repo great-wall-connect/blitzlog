@@ -53,6 +53,11 @@ resource "null_resource" "lambda_build" {
     bot_pool_py       = filemd5("${path.module}/../../../../lambda/bot_pool.py")
     llm_guard_py      = filemd5("${path.module}/../../../../lambda/llm_guard.py")
     ec2_py            = filemd5("${path.module}/../../../../lambda/ec2.py")
+    # Issue #201: the Alicloud refresh sweep. The AWS handler imports
+    # it (to recognise the event shape), so the module has to be in
+    # the bundle — and a change to it has to rebuild the bundle, or
+    # the function keeps running the previous copy.
+    refresh_sweep_py = filemd5("${path.module}/../../../../lambda/refresh_sweep.py")
 
     # scripts/ subpackage
     scripts_common_py     = filemd5("${path.module}/../../../../lambda/scripts/aws/_common.py")

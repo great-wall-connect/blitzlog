@@ -147,10 +147,19 @@ def _build_launch_spec(
     instance_profile_name: str,
     issue_number: int,
     mode: str,
+    repo: str,
 ) -> LaunchSpec:
     """Build a `LaunchSpec` from the parameters `launch_ec2_spot_instance`
     computed inline. Tags include the `Environment` tag the watchdog's
     IAM condition keys on (`ec2:ResourceTag/Environment = var.environment`).
+
+    The `Repo` and `Issue` tags identify the RUN the instance serves.
+    The AWS side does not need them (its refresh chain carries the
+    issue number in the schedule payload), but the Alicloud refresh
+    sweep (issue #201) has no per-run schedule to carry it — it looks
+    the run's instance up by tag to work out whether the run is still
+    alive, and two runs that share an issue number in different
+    repositories must not keep each other's token parameters alive.
     """
     return LaunchSpec(
         image_id=image_id,
@@ -164,6 +173,7 @@ def _build_launch_spec(
             "Purpose": "autonomous-agent",
             "Mode": mode,
             "Issue": str(issue_number),
+            "Repo": repo,
             "Environment": BLITZLOG_ENV,
             "Name": (
                 f"blitzlog-{BLITZLOG_ENV}-opencode-agent-{mode}-issue-{issue_number}"
@@ -227,6 +237,7 @@ def launch_ec2_spot_instance(
         instance_profile_name=instance_profile_name,
         issue_number=issue_number,
         mode=mode,
+        repo=repo,
     )
 
     return get_compute().launch_spot(spec)
