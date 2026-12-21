@@ -90,6 +90,32 @@ SWEEP_ACTION = "refresh-sweep"
 REFRESH_HEADROOM_SECONDS = 1800  # 30 min
 
 
+def _event_dict(event) -> dict | None:
+    """Return `event` as a dict, or None when it is not one.
+
+    WHY THE DECODE. The Function Compute Python 3 runtime delivers
+    `event` as BYTES — the timer trigger's JSON document arrives
+    unparsed, and Alibaba's own handler docs say to `json.loads(event)`
+    before reading `triggerName`. A check that only accepts a dict
+    therefore never matches, and that is not hypothetical: the sweep
+    shipped with `isinstance(event, dict)` as its first line, every
+    timer invocation on the dev account fell through to the webhook
+    path and answered 401 "Signature verification failed", the sweep
+    never ran once, and every run lost GitHub access at the 1 h cap.
+
+    A webhook must not be decoded into a false positive: the FC HTTP
+    envelope and a bare GitHub payload both parse to dicts that carry
+    neither `triggerName` nor `action == "refresh-sweep"`, so the
+    caller's checks stay as narrow as they were.
+    """
+    if isinstance(event, (bytes, bytearray, str)):
+        try:
+            event = json.loads(event)
+        except (TypeError, ValueError):
+            return None
+    return event if isinstance(event, dict) else None
+
+
 def is_refresh_sweep(event) -> bool:
     """Is `event` a request to run the refresh sweep?
 
@@ -98,13 +124,17 @@ def is_refresh_sweep(event) -> bool:
         {"triggerTime": <epoch>, "triggerName": "<name>",
          "payload": "<the configured payload, as a string>"}
 
+    and a Python 3 runtime hands it over as JSON BYTES, so it is
+    decoded first (see `_event_dict`).
+
     The payload is optional — the sweep does not need it, it only
     needs to know that the function was woken by the timer — so the
     detection accepts the payload in any of its shapes (a JSON
     string, a dict, or absent) and falls back to "this is a timer
     event" for the function's one and only timer.
     """
-    if not isinstance(event, dict):
+    event = _event_dict(event)
+    if event is None:
         return False
     if event.get("action") == SWEEP_ACTION:
         return True
@@ -209,8 +239,13 @@ def _run_is_alive(issue: int, repo: str) -> bool | None:
     return bool(instances)
 
 
-def handle_refresh_sweep(event: dict) -> dict:
+def handle_refresh_sweep(event) -> dict:
     """Re-mint the installation token for every run that needs one.
+
+    `event` is the raw invocation event and is not read: the sweep
+    works off the parameters in the store, not off the trigger that
+    woke it. It is accepted (rather than dropped) so the handler can
+    forward whatever shape the runtime delivered.
 
     Returns the Lambda-style response the handler returns.
     """

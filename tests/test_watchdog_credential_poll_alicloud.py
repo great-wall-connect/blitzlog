@@ -170,6 +170,26 @@ def _run_bash(aliyun_shim: Path, snippet: str) -> subprocess.CompletedProcess:
     )
 
 
+def _run_bash_strict(aliyun_shim: Path, snippet: str) -> subprocess.CompletedProcess:
+    """Run ``snippet`` under the shell options the WATCHDOG uses.
+
+    ``watchdog.sh`` runs ``set -euo pipefail`` and the poll loop's
+    subshell inherits it, so a library call that returns non-zero ends
+    the loop in production while the same call is inert under the
+    plain ``set -u`` the other tests use. Anything that has to survive
+    a run must be exercised under these options.
+    """
+    env = os.environ.copy()
+    script = f"set -euo pipefail\nsource {LIB}\n{snippet}\n"
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
 def _stop_loop(snippet: str) -> str:
     """The bash fragment that stops the poll loop and waits for it to
     die. Shared by the tests that start the loop."""
@@ -479,6 +499,68 @@ def test_poll_loop_holds_back_a_token_that_is_not_usable_yet(
         "the log must include the probe's status code so the operator can "
         f"tell a permission problem from a network one. log={log_text!r}"
     )
+
+
+def test_poll_loop_survives_a_held_back_token_under_the_watchdogs_set_e(
+    aliyun_shim: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Holding a token back must NOT end the loop.
+
+    The watchdog runs ``set -euo pipefail`` and the loop's subshell
+    inherits it, so the two non-zero returns on the hold-back path —
+    the probe's ``code=$(...)`` assignment and
+    ``_bl_tokenpoll_sync_token`` itself — used to kill the loop
+    outright, with no log line. The credential files then kept the
+    previous token until it expired, which from the operator's side is
+    indistinguishable from "the token never refreshes".
+
+    The hold-back tests above cannot catch this: they run under
+    ``set -u``, where a non-zero return is inert.
+    """
+    monkeypatch.setenv("FAKE_CURL_STATUS", "404")
+
+    git_creds = aliyun_shim / "git-creds"
+    gh_hosts = aliyun_shim / "gh-hosts"
+    log_file = aliyun_shim / "watchdog.log"
+    git_creds.write_text("https://x-access-token:ghp_token_v1_old@github.com\n")
+    gh_hosts.write_text(
+        "github.com:\n    oauth_token: ghp_token_v1_old\n    git_protocol: https\n"
+    )
+
+    snippet = textwrap.dedent(f"""
+        LOG_FILE="{log_file}"
+        log() {{ printf '[%s] %s\\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"; }}
+        blitzlog_start_token_poll_loop \\
+            "{PARAM_NAME}" \\
+            "cn-hongkong" \\
+            "{git_creds}" \\
+            "{gh_hosts}" \\
+            0.05
+        # The sweep's refresh fires and the probe keeps answering 404,
+        # so the loop holds the new token back on every tick.
+        touch "{aliyun_shim}/new_marker"
+        for _ in $(seq 1 200); do
+            if grep -q "not yet usable for git" "$LOG_FILE" 2>/dev/null; then break; fi
+            sleep 0.05
+        done
+        if kill -0 "$BLITZLOG_TOKEN_POLL_PID" 2>/dev/null; then
+            echo "ALIVE"
+        else
+            echo "DEAD"
+        fi
+        """) + _stop_loop("")
+
+    result = _run_bash_strict(aliyun_shim, snippet)
+    assert result.returncode == 0, result.stderr
+    assert "ALIVE" in result.stdout, (
+        "the poll loop died holding a token back; under the watchdog's "
+        "`set -e` the run silently reverts to a static 1 h token. "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert (
+        "not yet usable for git" in log_file.read_text()
+    ), "the loop must have got far enough to say why it is holding back"
 
 
 def test_poll_loop_applies_a_held_back_token_once_it_becomes_usable(

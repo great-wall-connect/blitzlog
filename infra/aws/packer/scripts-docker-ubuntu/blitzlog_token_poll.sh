@@ -381,7 +381,16 @@ _bl_tokenpoll_sync_token() {
 
     if [ -n "$repo" ]; then
         local code
-        code=$(_bl_tokenpoll_token_usable "$current" "$repo")
+        # `|| true` is load-bearing: `_bl_tokenpoll_token_usable`
+        # returns 1 for an unusable token, an assignment takes the
+        # command substitution's exit status, and the watchdog runs
+        # `set -euo pipefail` — which the loop's subshell inherits. A
+        # bare `code=$(...)` therefore kills the whole poll loop on the
+        # first token GitHub has not finished granting, silently, and
+        # the credential files keep the old token until it expires.
+        # `code` is already set by the substitution; only the exit
+        # status is being discarded.
+        code=$(_bl_tokenpoll_token_usable "$current" "$repo") || true
         if [ "$code" != "200" ]; then
             # Not usable yet. Say so ONCE per token (not on every
             # tick — the probe runs every 5 min and the log would be
@@ -556,7 +565,12 @@ blitzlog_start_token_poll_loop() {
             # previous (still valid) credential meanwhile.
             BLITZLOG_TOKEN_APPLIED="$applied"
             BLITZLOG_TOKEN_PENDING="$pending"
-            _bl_tokenpoll_sync_token "$current" "$git_creds" "$gh_hosts" "$repo"
+            # `|| true` for the same reason as the probe assignment
+            # above: this returns 1 when it holds a token back or
+            # fails a swap, and under the watchdog's `set -e` a bare
+            # call would end the loop instead of retrying on the next
+            # tick. The globals it set are already in place.
+            _bl_tokenpoll_sync_token "$current" "$git_creds" "$gh_hosts" "$repo" || true
             applied="$BLITZLOG_TOKEN_APPLIED"
             pending="$BLITZLOG_TOKEN_PENDING"
         done

@@ -84,6 +84,36 @@ def test_is_refresh_sweep_recognises_the_timer_event(sweep) -> None:
     assert sweep.is_refresh_sweep({"action": "refresh-sweep"})
 
 
+def test_is_refresh_sweep_recognises_the_timer_event_as_delivered(sweep) -> None:
+    """The event the runtime ACTUALLY hands the handler.
+
+    Function Compute's Python 3 runtime delivers `event` as BYTES —
+    Alibaba's handler docs say so, and the official timer sample does
+    `json.loads(event)` before reading `triggerName`. A detection that
+    only accepts a dict therefore never matches, and that is exactly
+    what shipped: every timer invocation on the dev account fell
+    through to the webhook path, answered 401 "Signature verification
+    failed", and the sweep never ran once — so no run outlived the
+    token's 1 h cap.
+
+    Both bytes and str are pinned because the runtime's exact type is
+    a runtime detail (the handler's own `_normalize_event` accepts
+    both) and the check must not depend on it.
+    """
+    event = {
+        "triggerTime": "2026-12-19T15:20:07Z",
+        "triggerName": "blitzlog_dev_token_refresh",
+        "payload": '{"action": "refresh-sweep"}',
+    }
+    assert sweep.is_refresh_sweep(json.dumps(event).encode())
+    assert sweep.is_refresh_sweep(json.dumps(event))
+
+    # The payload-less form, for a trigger configured without a
+    # trigger message: `triggerName` alone must still be enough.
+    bare = {"triggerTime": "2026-12-19T15:20:07Z", "triggerName": "t"}
+    assert sweep.is_refresh_sweep(json.dumps(bare).encode())
+
+
 def test_is_refresh_sweep_ignores_a_webhook_payload(sweep) -> None:
     """A GitHub webhook must never be mistaken for a sweep.
 
@@ -91,19 +121,28 @@ def test_is_refresh_sweep_ignores_a_webhook_payload(sweep) -> None:
     Function Compute HTTP trigger wraps it in FC's own envelope — so
     the detection has to be narrow.
     """
-    assert not sweep.is_refresh_sweep(
-        {"action": "labeled", "issue": {"number": 201}, "repository": {}}
-    )
-    assert not sweep.is_refresh_sweep(
-        {
-            "version": "v1",
-            "rawPath": "/",
-            "headers": {"X-Hub-Signature-256": "sha256=..."},
-            "body": '{"action": "labeled", "issue": {"number": 201}}',
-            "isBase64Encoded": False,
-        }
-    )
+    webhook = {"action": "labeled", "issue": {"number": 201}, "repository": {}}
+    envelope = {
+        "version": "v1",
+        "rawPath": "/",
+        "headers": {"X-Hub-Signature-256": "sha256=..."},
+        "body": '{"action": "labeled", "issue": {"number": 201}}',
+        "isBase64Encoded": False,
+    }
+    assert not sweep.is_refresh_sweep(webhook)
+    assert not sweep.is_refresh_sweep(envelope)
+
+    # The same two payloads as the runtime delivers them. Decoding
+    # must not turn a webhook into a sweep — this is the half of the
+    # fix that could regress.
+    assert not sweep.is_refresh_sweep(json.dumps(webhook).encode())
+    assert not sweep.is_refresh_sweep(json.dumps(envelope).encode())
+
+    # Not JSON at all: an FC HTTP trigger can deliver a non-JSON body,
+    # and a JSON document that is not an object is not a sweep either.
     assert not sweep.is_refresh_sweep("not a dict")
+    assert not sweep.is_refresh_sweep(b"not json")
+    assert not sweep.is_refresh_sweep(b"123")
 
 
 # --- the sweep itself ---------------------------------------------------
