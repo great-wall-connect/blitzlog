@@ -1,0 +1,172 @@
+# packages/scrummaster/zeroclaw/config.toml.tftpl — the per-user ZeroClaw
+# configuration for the Scrummaster (epic #134).
+#
+# Rendered once per user-pool user into
+# `/etc/zeroclaw/<login>/config.toml` and mounted into that user's
+# container. Every key below was verified against the pinned upstream
+# image (ghcr.io/zeroclaw-labs/zeroclaw, tag default-features-v0.8.6) by
+# running `zeroclaw config schema`, `zeroclaw doctor` and a live agent
+# turn against it — see packages/scrummaster/README.md for the evidence
+# and for the list of assumptions the earlier issues got wrong.
+#
+# Terraform variables:
+#   ${alias}                 ZeroClaw alias for this user. NOT the GitHub
+#                            login: ZeroClaw alias grammar forbids hyphens
+#                            and uppercase, so `daniel-sarosi-gwc` has to
+#                            arrive here already sanitised (e.g.
+#                            `daniel_sarosi_gwc`).
+#   ${login}                 The raw GitHub login, used only for the
+#                            per-user directory names and the SSH identity.
+#   ${minimax_model}         Model id, e.g. "MiniMax-M3".
+#   ${minimax_context_window}  Context window in tokens.
+#   ${github_app_id}         GitHub App id (integer).
+#   ${github_installation_id} GitHub App installation id (integer).
+#   ${github_repos_json}     JSON array of "owner/repo" strings.
+#   ${telegram_bot_token}    BotFather token for this user's bot.
+#   ${dispatch_host}         Hostname:port of the host-side dispatch
+#                            service (see README -> "Why the agent does
+#                            not get git_forge").
+#
+# Secrets are NOT rendered into this file. They arrive as environment
+# variables (the systemd unit's EnvironmentFile) and are referenced
+# through ZeroClaw's schema-mirror env grammar, so no secret is ever
+# written to a file that Terraform produces.
+
+schema_version = 3
+
+# ---------------------------------------------------------------------------
+# Model provider — `minimax` is a first-class typed slot. There is no
+# `openai_compat` slot, and no `api_key_env` field: the key is either
+# the secret `api_key` field or the schema-mirror env override
+# `ZEROCLAW_providers__models__minimax__<alias>__api_key`.
+#
+# `endpoint = "intl"` is what selects https://api.minimax.io/v1. Leaving
+# `uri` unset is correct — the typed endpoint supplies it.
+# ---------------------------------------------------------------------------
+
+[providers.models.minimax.${alias}]
+model = "${minimax_model}"
+endpoint = "intl"
+context_window = ${minimax_context_window}
+
+# ---------------------------------------------------------------------------
+# Memory — a named storage instance, referenced by a dotted
+# `<backend>.<alias>` path. There is no `memory_path` field.
+#
+# `search_mode = "bm25"` because no embedding provider is configured;
+# without it the daemon warns and silently falls back to keyword-only
+# recall.
+# ---------------------------------------------------------------------------
+
+[storage.sqlite.${alias}]
+path = "/zeroclaw-data/data/memory.db"
+
+[memory]
+backend = "sqlite.${alias}"
+search_mode = "bm25"
+
+# ---------------------------------------------------------------------------
+# Policy. This is `[risk_profiles.<alias>]`, not `[security]` — the
+# autonomy level, the sandbox backend, `workspace_only` and the tool
+# allow/deny lists all live here.
+#
+# `allowed_tools` is a CLOSED SET of tool names, not a list of shell
+# commands. An omitted field means "unrestricted"; `[]` does NOT mean
+# deny-all (use `deny_all_tools` for that). Runtime-discovered MCP tools
+# (names containing `__`) are auto-admitted into a non-empty allow-list.
+#
+# `git_forge` is deliberately ABSENT. It is the whole GitHub API in one
+# tool — it can merge pull requests, close issues, delete labels and
+# approve reviews, not just add a trigger label — and the allow-list
+# cannot narrow it to one action. The four-rule trigger-label carve-out
+# in AGENTS.md has to be enforceable in code, so the agent reaches GitHub
+# through the host-side dispatch service instead (see the README).
+# ---------------------------------------------------------------------------
+
+[risk_profiles.${alias}]
+level = "supervised"
+sandbox_backend = "landlock"
+sandbox_enabled = true
+workspace_only = true
+allowed_tools = ["file_read", "file_write", "http_request", "web_fetch", "memory_recall"]
+auto_approve = ["file_read", "memory_recall", "web_fetch"]
+always_ask = []
+excluded_tools = []
+forbidden_paths = [
+  "/etc/zeroclaw",
+  "/root",
+  "/home",
+  "/proc",
+  "/sys",
+  "/var/lib/zeroclaw",
+]
+
+# ---------------------------------------------------------------------------
+# The agent. There is no `system_prompt_file` field: the persona is a
+# file in the agent's workspace. `SOUL.md` is the identity/system prompt
+# and `AGENTS.md` the operating instructions; `zeroclaw doctor` reports
+# both by name when they are absent.
+# ---------------------------------------------------------------------------
+
+[agents.${alias}]
+model_provider = "minimax.${alias}"
+risk_profile = "${alias}"
+channels = ["telegram.${alias}"]
+workspace = { path = "/zeroclaw-data/workspace" }
+
+# ---------------------------------------------------------------------------
+# Telegram. Authorization is a PAIRING handshake, not a config
+# allow-list: the daemon prints a one-time bind code at startup and the
+# operator sends `/bind <code>` once. There is no `allowed_user_ids`
+# field on the Telegram channel in v0.8.6.
+#
+# `bot_token` is a secret field; the env override is
+# `ZEROCLAW_channels__telegram__<alias>__bot_token`.
+# ---------------------------------------------------------------------------
+
+[channels.telegram.${alias}]
+enabled = true
+
+# ---------------------------------------------------------------------------
+# GitHub. This is ZeroClaw's own GitHub-App client: it signs the RS256
+# JWT from the private key and exchanges it for installation tokens,
+# refreshing them internally across GitHub's 1-hour cap. Nothing on the
+# blitzlog side has to mint, store or rotate a token.
+#
+# `private_key_path` is read at first use, not at startup, so the key
+# can be rotated without restarting the daemon. The host mounts the PEM
+# read-only.
+# ---------------------------------------------------------------------------
+
+[channels.git.git]
+enabled = true
+provider = "github"
+app_id = ${github_app_id}
+installation_id = ${github_installation_id}
+private_key_path = "/etc/zeroclaw/${login}/app.pem"
+repos = ${github_repos_json}
+
+# ---------------------------------------------------------------------------
+# HTTP — the only cloud path the agent gets.
+#
+# `secrets` entries may be `${ENV_VAR}`: the runtime substitutes the
+# environment variable's VALUE as the `Authorization` header when the
+# tool call names it via `auth_secret`. The token therefore never enters
+# the model's context, never appears in `ps`, and never lands in a tool
+# argument.
+#
+# `allowed_domains` is the SSRF allow-list. The host-side dispatch
+# service is a private address, so it needs `allowed_private_hosts`.
+# The cloud metadata ranges (169.254.0.0/16, 100.100.100.200,
+# 168.63.129.16, fd00:ec2::/64, fd20:ce::254) are blocked
+# unconditionally and cannot be allow-listed.
+# ---------------------------------------------------------------------------
+
+[http_request]
+enabled = true
+allowed_domains = ["api.github.com"]
+allowed_private_hosts = ["${dispatch_host}"]
+# `$${DISPATCH_TOKEN}` renders to `${DISPATCH_TOKEN}`: Terraform's escape
+# for a literal `${`. Without the extra `$` Terraform would treat
+# DISPATCH_TOKEN as one of its own template variables and fail the render.
+secrets = { dispatch = "$${DISPATCH_TOKEN}" }
