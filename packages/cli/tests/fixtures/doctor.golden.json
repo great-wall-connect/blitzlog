@@ -1,0 +1,209 @@
+{
+  "schemaVersion": "1.0",
+  "command": "doctor",
+  "installationId": "blz-68ff7f4c7bb9719e",
+  "state": "ready",
+  "generatedAt": "<timestamp>",
+  "provider": "aws",
+  "region": "ap-east-1",
+  "accountId": "123456789012",
+  "environment": "dev",
+  "targetRepository": "great-wall-connect/blitzlog",
+  "summary": {
+    "checks": {
+      "total": 15,
+      "passed": 10,
+      "warnings": 0,
+      "failed": 0,
+      "planned": 5,
+      "skipped": 0
+    },
+    "blockers": 0,
+    "warnings": 0,
+    "phases": {
+      "total": 0,
+      "complete": 0,
+      "pending": 0,
+      "skipped": 0
+    }
+  },
+  "checks": [
+    {
+      "id": "tools.terraform",
+      "title": "Terraform",
+      "status": "pass",
+      "detail": "terraform 1.9.5",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "version": "1.9.5"
+      }
+    },
+    {
+      "id": "tools.git",
+      "title": "Git",
+      "status": "pass",
+      "detail": "git version 2.43.0",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {}
+    },
+    {
+      "id": "identity.caller",
+      "title": "Caller identity",
+      "status": "pass",
+      "detail": "acting as arn:aws:iam::123456789012:user/operator in account 123456789012",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "accountId": "123456789012",
+        "arn": "arn:aws:iam::123456789012:user/operator"
+      }
+    },
+    {
+      "id": "identity.region",
+      "title": "Region",
+      "status": "pass",
+      "detail": "region ap-east-1 is available to this account",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "region": "ap-east-1"
+      }
+    },
+    {
+      "id": "state.bucket",
+      "title": "Terraform state bucket",
+      "status": "pass",
+      "detail": "s3://gwc-infra-tf-state does not exist yet; the plan creates it before Terraform runs",
+      "phase": "bootstrap",
+      "remediation": null,
+      "data": {
+        "bucket": "gwc-infra-tf-state",
+        "exists": false
+      }
+    },
+    {
+      "id": "network.vpc",
+      "title": "VPC",
+      "status": "pass",
+      "detail": "using vpc-0123456789abcdef0 (default) [default]",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "vpcId": "vpc-0123456789abcdef0",
+        "isDefault": true,
+        "count": 1
+      }
+    },
+    {
+      "id": "network.subnet",
+      "title": "Public subnet",
+      "status": "pass",
+      "detail": "using subnet-0123456789abcdef0 in ap-east-1a",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "subnetId": "subnet-0123456789abcdef0",
+        "availabilityZone": "ap-east-1a",
+        "isPublic": true,
+        "publicSubnetCount": 1
+      }
+    },
+    {
+      "id": "collisions.core",
+      "title": "Existing core resources",
+      "status": "pass",
+      "detail": "no existing Blitzlog resource uses the names this installation would use",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "collisions": []
+      }
+    },
+    {
+      "id": "collisions.storage",
+      "title": "Existing storage resources",
+      "status": "pass",
+      "detail": "no existing Blitzlog resource uses the names this installation would use",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "collisions": []
+      }
+    },
+    {
+      "id": "config.existing",
+      "title": "Existing Blitzlog configuration",
+      "status": "pass",
+      "detail": "no Blitzlog parameters exist under /blitzlog/dev",
+      "phase": "preflight",
+      "remediation": null,
+      "data": {
+        "parameters": []
+      }
+    },
+    {
+      "id": "image.agent",
+      "title": "Agent image",
+      "status": "planned",
+      "detail": "no agent image is published for ap-east-1 yet; the release manifest names the image the install uses.",
+      "phase": "machine-image",
+      "remediation": null,
+      "data": {
+        "region": "ap-east-1"
+      }
+    },
+    {
+      "id": "github.app",
+      "title": "GitHub App",
+      "status": "planned",
+      "detail": "The GitHub App is created during the GitHub-connection phase, so its id and installation id are not known yet.",
+      "phase": "github-connection",
+      "remediation": null,
+      "data": {}
+    },
+    {
+      "id": "inference.route",
+      "title": "Inference route",
+      "status": "planned",
+      "detail": "The model route and the inference credential are chosen during the inference-policy phase.",
+      "phase": "inference-policy",
+      "remediation": null,
+      "data": {}
+    },
+    {
+      "id": "owner.enrolment",
+      "title": "Owner enrolment",
+      "status": "planned",
+      "detail": "The owner who owns the deployment and their runtime resources are enrolled during the owner-enrolment phase.",
+      "phase": "owner-enrolment",
+      "remediation": null,
+      "data": {}
+    },
+    {
+      "id": "webhook.endpoint",
+      "title": "Webhook endpoint",
+      "status": "planned",
+      "detail": "The webhook URL is only known once the core deploy has produced it.",
+      "phase": "webhook-connection",
+      "remediation": null,
+      "data": {}
+    }
+  ],
+  "blockers": [],
+  "warnings": [],
+  "actions": [
+    {
+      "id": "run-install-plan",
+      "type": "run-command",
+      "description": "Produce the install plan.",
+      "url": null,
+      "command": "blitzlog install --plan",
+      "options": null,
+      "requiresSecret": false
+    }
+  ],
+  "plan": null,
+  "installation": null
+}
