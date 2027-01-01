@@ -150,7 +150,7 @@ describe("status", () => {
 
   it("checks the cloud in the record's region, not the cli default", async () => {
     const record = aRecord({ region: "eu-west-1" });
-    const selections: { region: string }[] = [];
+    const selections: { region: string; profile?: string }[] = [];
     const provider = new FakeProvider();
     const context = makeContext({
       provider,
@@ -165,15 +165,98 @@ describe("status", () => {
     const withSpy: typeof context = {
       ...context,
       createProvider: (selection) => {
-        selections.push({ region: selection.region });
+        selections.push({ region: selection.region, profile: selection.profile });
         return provider;
       },
     };
 
     const envelope = await runStatus(withSpy);
 
-    assert.deepEqual(selections, [{ region: "eu-west-1" }]);
+    assert.deepEqual(selections, [{ region: "eu-west-1", profile: undefined }]);
     assert.equal(envelope.region, "eu-west-1");
+  });
+
+  it("checks the cloud with the RECORDED profile, not the cli one", async () => {
+    const record = aRecord({
+      options: { ...aRecord().options, profile: "the-recorded-profile" },
+    });
+    const selections: { profile?: string }[] = [];
+    const provider = new FakeProvider();
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+      options: { profile: "the-cli-profile" },
+    });
+
+    const withSpy: typeof context = {
+      ...context,
+      createProvider: (selection) => {
+        selections.push({ profile: selection.profile });
+        return provider;
+      },
+    };
+
+    await runStatus(withSpy);
+
+    assert.deepEqual(selections, [{ profile: "the-recorded-profile" }]);
+  });
+
+  it("does not report a resource as gone when the credentials are for another account", async () => {
+    // A user with named profiles can run status under the ambient
+    // profile of a different account. Every resource would look
+    // missing, which is a lie: nothing was checked.
+    const record = aRecord({ accountId: "123456789012" });
+    const provider = new FakeProvider();
+    provider.identity = {
+      accountId: "999999999999",
+      arn: "arn:aws:iam::999999999999:user/other",
+      userId: "AIDAOTHERUSERID",
+    };
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+    });
+
+    const envelope = await runStatus(context);
+
+    assert.equal(envelope.blockers.length, 0, "an account mismatch is not drift");
+    assert.ok(
+      envelope.warnings.some((warning) => warning.id === "record.account.mismatch"),
+      "the mismatch is reported",
+    );
+    const missing = envelope.installation?.resources.filter((r) => r.present === false);
+    const unchecked = envelope.installation?.resources.filter((r) => r.present === null);
+    assert.equal(missing?.length, 0, "nothing is missing; nothing was checked");
+    assert.equal(unchecked?.length, 2);
+  });
+
+  it("does not report a resource as gone when the credentials cannot be read", async () => {
+    const record = aRecord();
+    const provider = new FakeProvider();
+    provider.identityError = new Error("Could not load credentials");
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+    });
+
+    const envelope = await runStatus(context);
+
+    assert.equal(envelope.blockers.length, 0);
+    assert.ok(
+      envelope.warnings.some((warning) => warning.id === "record.account.unknown"),
+    );
   });
 
   it("says a resource is unchecked, not missing, when the cloud cannot be reached", async () => {

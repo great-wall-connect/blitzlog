@@ -62,6 +62,13 @@ export class FakeProvider implements InstallProvider {
   /** Thrown by `getCallerIdentity` only. */
   identityError: Error | null = null;
 
+  /** The identity the provider reports. A test changes the account. */
+  identity: CallerIdentity = {
+    accountId: "123456789012",
+    arn: "arn:aws:iam::123456789012:user/operator",
+    userId: "AIDAEXAMPLEUSERID",
+  };
+
   region = "ap-east-1";
 
   knownRegions: string[] = ["ap-east-1", "us-east-1", "eu-west-1"];
@@ -100,11 +107,7 @@ export class FakeProvider implements InstallProvider {
     if (this.identityError) {
       throw this.identityError;
     }
-    return {
-      accountId: "123456789012",
-      arn: "arn:aws:iam::123456789012:user/operator",
-      userId: "AIDAEXAMPLEUSERID",
-    };
+    return this.identity;
   }
 
   getRegion(): string {

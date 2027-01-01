@@ -756,7 +756,18 @@ async function checkNetwork(
 
   if (options.subnetId && !chosenSubnet) {
     return {
-      checks,
+      checks: [
+        ...checks,
+        {
+          id: "network.subnet",
+          title: "Public subnet",
+          status: "fail",
+          detail: `subnet ${options.subnetId} does not exist in ${vpc.vpcId}`,
+          phase: "preflight",
+          remediation: "Pass the id of a subnet that exists in this VPC.",
+          data: { subnetId: options.subnetId, vpcId: vpc.vpcId },
+        },
+      ],
       blockers: [
         ...blockers,
         {
@@ -813,7 +824,9 @@ async function checkNetwork(
   checks.push({
     id: "network.subnet",
     title: "Public subnet",
-    status: "pass",
+    // A subnet the operator chose explicitly, but which cannot reach
+    // the internet, is not a pass: the check itself has to say so.
+    status: chosenSubnet.usableForAgent ? "pass" : "warn",
     detail: `using ${chosenSubnet.subnetId} in ${chosenSubnet.availabilityZone}`,
     phase: "preflight",
     remediation: null,
@@ -857,14 +870,29 @@ async function checkCollisions(
   const checks: CheckResult[] = [];
   const blockers: Finding[] = [];
 
+  // Every kind the plan creates, except the two it does not create:
+  //
+  //   - the parameters, which the existing-configuration check looks
+  //     for with ONE listing of the whole prefix rather than ten
+  //     individual lookups;
+  //   - the agent image, which the release publishes publicly and
+  //     which the machine-image phase resolves rather than creates.
+  //
+  // A kind that is missing from this list would let the preflight
+  // report "no collisions" while the apply failed on an existing
+  // resource with the same name.
   const core: { kind: Parameters<InstallProvider["findResource"]>[0]; name: string }[] = [
     { kind: "lambda-function", name: names.lambdaFunction },
     { kind: "api-gateway", name: names.apiGateway },
     { kind: "iam-role", name: names.lambdaRole },
     { kind: "iam-role", name: names.ec2AgentRole },
     { kind: "iam-role", name: names.schedulerRole },
-    { kind: "iam-role", name: names.ec2AgentProfile },
+    { kind: "iam-instance-profile", name: names.ec2AgentProfile },
     { kind: "ec2-security-group", name: names.agentSecurityGroup },
+    { kind: "sqs-queue", name: names.lambdaDlq },
+    { kind: "sns-topic", name: names.alertsTopic },
+    { kind: "cloudwatch-alarm", name: names.lambdaErrorsAlarm },
+    { kind: "cloudwatch-log-group", name: names.lambdaLogGroup },
   ];
 
   const storage: { kind: Parameters<InstallProvider["findResource"]>[0]; name: string }[] = [
@@ -938,12 +966,51 @@ async function checkExistingConfiguration(
   const markers = awsInstallationMarkerParameters(names.environment);
   const installed = parameters.filter((parameter) => markers.has(parameter.name));
 
+  // The parameters the core deploy would create are collisions too.
+  // They are checked here, from the SAME listing, rather than with ten
+  // individual lookups: the plan creates them all under one prefix.
+  const existingParameters = names.ssmParameters.filter((name) =>
+    parameters.some((parameter) => parameter.name === name),
+  );
+  // The parameters the core deploy would create are collisions too.
+  // They are checked here, from the SAME listing, rather than with ten
+  // individual lookups: the plan creates them all under one prefix.
+  //
+  // Both findings are reported: a parameter that exists is BOTH a
+  // collision and a sign that the environment is already configured.
+  const collisionChecks: CheckResult[] = [];
+  const collisionBlockers: Finding[] = [];
+  if (existingParameters.length > 0) {
+    // The same "kind name" format as the other collision checks, so a
+    // consumer can read them all the same way.
+    const listed = existingParameters.map((name) => `ssm-parameter ${name}`);
+    collisionChecks.push({
+      id: "collisions.parameters",
+      title: "Existing Blitzlog parameters",
+      status: "fail",
+      detail: `already present: ${listed.join(", ")}`,
+      phase: "preflight",
+      remediation:
+        "Choose a different environment, or remove the existing parameters. Blitzlog never overwrites a resource it did not create.",
+      data: { collisions: listed },
+    });
+    collisionBlockers.push({
+      id: "collisions.parameters",
+      title: "Existing resources collide with this installation",
+      detail: `Already present: ${listed.join(", ")}.`,
+      phase: "preflight",
+      remediation:
+        "Choose a different environment, or remove the existing parameters. Blitzlog never overwrites a resource it did not create.",
+    });
+  }
+
   if (installed.length > 0) {
     const detail = `parameters already exist under ${names.ssmRoot}: ${installed
       .map((parameter) => parameter.name)
       .join(", ")}`;
     return {
       checks: [
+        ...collisionChecks,
         {
           id: "config.existing",
           title: "Existing Blitzlog configuration",
@@ -956,6 +1023,7 @@ async function checkExistingConfiguration(
         },
       ],
       blockers: [
+        ...collisionBlockers,
         {
           id: "config.existing",
           title: "An existing Blitzlog installation was found",
@@ -971,6 +1039,7 @@ async function checkExistingConfiguration(
 
   return {
     checks: [
+      ...collisionChecks,
       {
         id: "config.existing",
         title: "Existing Blitzlog configuration",
@@ -981,7 +1050,7 @@ async function checkExistingConfiguration(
         data: { parameters: [] },
       },
     ],
-    blockers: [],
+    blockers: collisionBlockers,
     warnings: [],
   };
 }
@@ -999,12 +1068,20 @@ async function checkAgentImage(
   region: string,
 ): Promise<Outcome> {
   let candidate: Awaited<ReturnType<InstallProvider["findAgentImageCandidate"]>> = null;
+  let listingError: string | null = null;
   try {
     candidate = await provider.findAgentImageCandidate(region);
-  } catch {
-    // The image could not be listed. That is not a reason to fail the
-    // preflight: the manifest decides the image, not this check.
+  } catch (error) {
+    // The images could not be LISTED. That is not the same as there
+    // being none, and the detail must not conflate the two.
+    listingError = error instanceof Error ? error.message : String(error);
   }
+
+  const detail = listingError
+    ? `the images in ${region} could not be listed (${listingError}); the signed install manifest names the image the install uses.`
+    : candidate
+      ? `found a candidate image ${candidate.imageId}${candidate.name ? ` (${candidate.name})` : ""} in ${region}, but it is not verified: the signed install manifest names the image the install uses.`
+      : `no agent image was found in ${region}; the signed install manifest names the image the install uses.`;
 
   return {
     checks: [
@@ -1012,12 +1089,12 @@ async function checkAgentImage(
         id: "image.agent",
         title: "Agent image",
         status: "planned",
-        detail: candidate
-          ? `found a candidate image ${candidate.imageId}${candidate.name ? ` (${candidate.name})` : ""} in ${region}, but it is not verified: the signed install manifest names the image the install uses.`
-          : `no agent image was found in ${region}; the signed install manifest names the image the install uses.`,
+        detail,
         phase: "machine-image",
         remediation: null,
-        data: candidate ? { candidateImageId: candidate.imageId, region } : { region },
+        data: candidate
+          ? { candidateImageId: candidate.imageId, region }
+          : { region, listingError },
       },
     ],
     blockers: [],

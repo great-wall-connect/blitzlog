@@ -267,8 +267,41 @@ status and the cloud resources it created.
   installation as drifted.
 - The record is a convenience. The cloud resources and the Terraform
   state remain the source of truth; `status` reads the record and then
-  checks the cloud against it — in the RECORD's provider and region,
-  not the CLI's defaults.
+  checks the cloud against it — in the RECORD's provider, region and
+  profile, not the CLI's defaults.
+- `status` verifies that the credentials belong to the account the
+  installation was recorded in. A resource whose presence cannot be
+  determined is reported as *not checked*, never as *gone* — including
+  when the credentials are for a different account.
+
+## The collision check
+
+The preflight claims "no existing Blitzlog resource uses the names this
+installation would use". That claim is only true if EVERY kind the plan
+creates is looked up, so the check covers all of them:
+
+| Kind | Lookup |
+| --- | --- |
+| `s3-bucket` | `HeadBucket` |
+| `lambda-function` | `GetFunction` |
+| `api-gateway` | `GetApis` |
+| `iam-role` | `GetRole` |
+| `iam-instance-profile` | `GetInstanceProfile` |
+| `ec2-security-group` | `DescribeSecurityGroups` |
+| `sqs-queue` | `GetQueueUrl` |
+| `sns-topic` | `ListTopics` |
+| `cloudwatch-alarm` | `DescribeAlarms` |
+| `cloudwatch-log-group` | `DescribeLogGroups` |
+| `ssm-parameter` | one `DescribeParameters` listing of the whole prefix |
+
+The agent image is not in the list: the release publishes it publicly
+and the machine-image phase resolves it rather than creating it. The
+Terraform state bucket has its own check.
+
+`tests/collisions.test.ts` walks the plan's own resource list and
+asserts that each kind is reported when a resource with that name
+already exists — so a kind added to the plan without a lookup fails a
+test rather than silently weakening the check.
 
 ## The read-only guarantee
 

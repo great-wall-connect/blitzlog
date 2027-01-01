@@ -25,11 +25,18 @@ import {
   GetBucketVersioningCommand,
   HeadBucketCommand,
 } from "@aws-sdk/client-s3";
+import { GetInstanceProfileCommand } from "@aws-sdk/client-iam";
+import { GetQueueUrlCommand } from "@aws-sdk/client-sqs";
 import { AwsProvider } from "../src/providers/aws/provider.ts";
 import {
   createSdkPorts,
+  type CloudWatchLogsSender,
+  type CloudWatchSender,
   type Ec2Sender,
+  type IamSender,
   type S3Sender,
+  type SnsSender,
+  type SqsSender,
 } from "../src/providers/aws/ports.ts";
 
 /** An EC2 sender that answers DescribeVpcs with a queue of pages. */
@@ -176,5 +183,101 @@ describe("the AWS ports", () => {
 
     assert.equal(summary.exists, false);
     assert.equal(summary.accessible, false);
+  });
+
+  it("finds the instance profile, the queue, the topic, the alarm and the log group", async () => {
+    // The kinds the plan creates beyond the obvious ones. Each needs
+    // its own lookup: a kind the provider cannot look up is a kind the
+    // preflight cannot check for a collision, and a kind `status`
+    // cannot check for drift.
+    const iam: IamSender = {
+      // The IAM sender answers two commands; a broad signature is what
+      // lets one fake stand in for both.
+      send: async (command: any): Promise<any> => {
+        assert.ok(command instanceof GetInstanceProfileCommand);
+        return {
+          InstanceProfile: { Arn: "arn:aws:iam::123456789012:instance-profile/blitzlog-dev-ec2-agent-profile" },
+          $metadata: {},
+        };
+      },
+    };
+
+    const sqs: SqsSender = {
+      send: async (command: any) => {
+        assert.ok(command instanceof GetQueueUrlCommand);
+        return {
+          QueueUrl: "https://sqs.ap-east-1.amazonaws.com/123456789012/blitzlog-dev-lambda-dlq",
+          $metadata: {},
+        };
+      },
+    };
+
+    const sns: SnsSender = {
+      send: async () => ({
+        Topics: [{ TopicArn: "arn:aws:sns:ap-east-1:123456789012:blitzlog-dev-alerts" }],
+        $metadata: {},
+      }),
+    };
+
+    const cloudwatch: CloudWatchSender = {
+      send: async () => ({
+        MetricAlarms: [
+          {
+            AlarmName: "blitzlog-dev-lambda-errors",
+            AlarmArn: "arn:aws:cloudwatch:ap-east-1:123456789012:alarm:blitzlog-dev-lambda-errors",
+          },
+        ],
+        $metadata: {},
+      }),
+    };
+
+    const cloudwatchlogs: CloudWatchLogsSender = {
+      send: async () => ({
+        logGroups: [{ logGroupName: "/aws/lambda/blitzlog-dev-handler" }],
+        $metadata: {},
+      }),
+    };
+
+    const ports = createSdkPorts({
+      region: "ap-east-1",
+      senders: { iam, sqs, sns, cloudwatch, cloudwatchlogs },
+    });
+    const provider = new AwsProvider({ ports, region: "ap-east-1" });
+
+    const profile = await provider.findResource(
+      "iam-instance-profile",
+      "blitzlog-dev-ec2-agent-profile",
+    );
+    assert.equal(profile?.name, "blitzlog-dev-ec2-agent-profile");
+
+    const queue = await provider.findResource("sqs-queue", "blitzlog-dev-lambda-dlq");
+    assert.equal(queue?.name, "blitzlog-dev-lambda-dlq");
+
+    const topic = await provider.findResource("sns-topic", "blitzlog-dev-alerts");
+    assert.equal(topic?.name, "blitzlog-dev-alerts");
+
+    const alarm = await provider.findResource("cloudwatch-alarm", "blitzlog-dev-lambda-errors");
+    assert.equal(alarm?.name, "blitzlog-dev-lambda-errors");
+
+    const logGroup = await provider.findResource(
+      "cloudwatch-log-group",
+      "/aws/lambda/blitzlog-dev-handler",
+    );
+    assert.equal(logGroup?.name, "/aws/lambda/blitzlog-dev-handler");
+  });
+
+  it("reports a queue that does not exist as not existing", async () => {
+    const sqs: SqsSender = {
+      send: async () => {
+        throw Object.assign(new Error("AWS.SimpleQueueService.NonExistentQueue"), {
+          name: "QueueDoesNotExist",
+        });
+      },
+    };
+
+    const ports = createSdkPorts({ region: "ap-east-1", senders: { sqs } });
+    const provider = new AwsProvider({ ports, region: "ap-east-1" });
+
+    assert.equal(await provider.findResource("sqs-queue", "blitzlog-dev-lambda-dlq"), null);
   });
 });

@@ -152,7 +152,8 @@
       "phase": "machine-image",
       "remediation": null,
       "data": {
-        "region": "ap-east-1"
+        "region": "ap-east-1",
+        "listingError": null
       }
     },
     {

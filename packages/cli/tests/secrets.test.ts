@@ -47,6 +47,16 @@ describe("secret redaction", () => {
     assert.equal(redactString(PEM), REDACTED);
   });
 
+  it("redacts an OpenCode Go key", () => {
+    // The value is deliberately low-entropy: it exercises the pattern
+    // without putting something that looks like a live key in the
+    // repository (the secret scanner reads this file too).
+    const key = `oc_sk_${"a".repeat(24)}`;
+    assert.equal(redactString(`key=${key}`), "key=[redacted]");
+    const hyphenated = `oc_sk-${"b".repeat(24)}`;
+    assert.equal(redactString(`key=${hyphenated}`), "key=[redacted]");
+  });
+
   it("redacts a base64 blob but not a git SHA", () => {
     const blob = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJz";
     assert.equal(redactString(blob), REDACTED);

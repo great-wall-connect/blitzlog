@@ -17,6 +17,7 @@
 import { buildEnvelope, toRecordView } from "../protocol/envelope.ts";
 import type { BlitzlogEnvelope, CheckResult, Finding } from "../protocol/types.ts";
 import { PHASE_IDS } from "../phases.ts";
+import type { InstallProvider } from "../providers/contracts.ts";
 import { isProviderName } from "../providers/index.ts";
 import type { InstallationRecord } from "../record.ts";
 import type { CommandContext } from "./context.ts";
@@ -88,22 +89,53 @@ export async function runStatus(
       remediation: "Use a version of the CLI that supports that provider.",
     });
   } else {
+    // The profile comes from the RECORD, not from the command: the
+    // installation was made with a particular profile, and checking it
+    // under a different one checks a different account.
+    const recordedProfile = record.options["profile"];
     const provider = context.createProvider({
       provider: record.provider,
       region: record.region,
-      profile: options.profile,
+      profile: typeof recordedProfile === "string" && recordedProfile.length > 0
+        ? recordedProfile
+        : undefined,
     });
     try {
-      for (const resource of created) {
-        try {
-          presence.set(
-            `${resource.kind}:${resource.id}`,
-            await provider.resourceExists(resource),
-          );
-        } catch {
-          // The cloud could not be reached for this resource. Leave it
-          // unchecked rather than calling it missing.
-          cloudReachable = false;
+      const account = await checkAccount(provider, record);
+      if (account === "mismatch") {
+        // The credentials belong to another account. Nothing here is
+        // missing; the CLI is simply looking at the wrong account, and
+        // reporting every resource as gone would be a lie.
+        cloudReachable = false;
+        warnings.push({
+          id: "record.account.mismatch",
+          title: "The credentials are for a different account",
+          detail: `The installation was recorded in account ${record.accountId}, but these credentials are for another account.`,
+          phase: null,
+          remediation: `Check the installation under the account it was made in (${recordedProfile ?? "the recorded profile"}).`,
+        });
+      } else if (account === "unknown") {
+        cloudReachable = false;
+        warnings.push({
+          id: "record.account.unknown",
+          title: "The calling account could not be determined",
+          detail:
+            "The credentials could not be read, so the resources could not be checked against the account the installation was recorded in.",
+          phase: null,
+          remediation: "Check the credentials and the region, then run `blitzlog status` again.",
+        });
+      } else {
+        for (const resource of created) {
+          try {
+            presence.set(
+              `${resource.kind}:${resource.id}`,
+              await provider.resourceExists(resource),
+            );
+          } catch {
+            // The cloud could not be reached for this resource. Leave it
+            // unchecked rather than calling it missing.
+            cloudReachable = false;
+          }
         }
       }
     } finally {
@@ -209,6 +241,29 @@ export async function runStatus(
           ],
     installation: view,
   });
+}
+
+/**
+ * Whether the credentials belong to the account the installation was
+ * recorded in.
+ *
+ * "unknown" means the credentials could not be read at all. Both
+ * "unknown" and "mismatch" mean the resources could NOT be checked —
+ * which is not the same as saying they are gone.
+ */
+async function checkAccount(
+  provider: InstallProvider,
+  record: InstallationRecord,
+): Promise<"match" | "mismatch" | "unknown"> {
+  try {
+    const identity = await provider.getCallerIdentity();
+    if (!record.accountId || record.accountId === identity.accountId) {
+      return "match";
+    }
+    return "mismatch";
+  } catch {
+    return "unknown";
+  }
 }
 
 /**

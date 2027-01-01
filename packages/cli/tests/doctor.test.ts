@@ -346,6 +346,69 @@ describe("doctor", () => {
     assert.match(blocker.remediation ?? "", /--state-bucket/);
   });
 
+  it("warns, rather than passes, when the chosen subnet cannot reach the internet", async () => {
+    // The operator chose this subnet explicitly. It exists, so it is
+    // not a failure — but it cannot host the agent, so the check has to
+    // say so.
+    const provider = new FakeProvider();
+    provider.subnets = [
+      {
+        subnetId: "subnet-no-public-ip",
+        vpcId: "vpc-0123456789abcdef0",
+        availabilityZone: "ap-east-1a",
+        cidrBlock: "10.0.1.0/24",
+        isPublic: true,
+        mapPublicIpOnLaunch: false,
+        usableForAgent: false,
+      },
+    ];
+    const context = makeContext({
+      provider,
+      runner: healthyRunner(),
+      options: { subnetId: "subnet-no-public-ip" },
+    });
+
+    const envelope = await runDoctor(context);
+
+    const check = envelope.checks.find((item) => item.id === "network.subnet");
+    assert.equal(check?.status, "warn", "the check itself is not a pass");
+    assert.ok(envelope.warnings.some((warning) => warning.id === "network.subnet.private"));
+  });
+
+  it("reports a check entry when the chosen subnet does not exist", async () => {
+    const context = makeContext({
+      provider: new FakeProvider(),
+      runner: healthyRunner(),
+      options: { subnetId: "subnet-does-not-exist" },
+    });
+
+    const envelope = await runDoctor(context);
+
+    const check = envelope.checks.find((item) => item.id === "network.subnet");
+    assert.ok(check, "the subnet check is reported");
+    assert.equal(check?.status, "fail");
+    assert.match(check?.detail ?? "", /does not exist/);
+    assert.ok(envelope.blockers.some((item) => item.id === "network.subnet"));
+  });
+
+  it("tells a missing image apart from an image it could not list", async () => {
+    const missing = makeContext({ provider: new FakeProvider(), runner: healthyRunner() });
+    const missingEnvelope = await runDoctor(missing);
+    assert.match(
+      missingEnvelope.checks.find((item) => item.id === "image.agent")?.detail ?? "",
+      /no agent image was found/,
+    );
+
+    const provider = new FakeProvider();
+    provider.cloudError = new Error("UnauthorizedOperation: ec2:DescribeImages is not allowed");
+    const unreadable = makeContext({ provider, runner: healthyRunner() });
+    const unreadableEnvelope = await runDoctor(unreadable);
+    const detail =
+      unreadableEnvelope.checks.find((item) => item.id === "image.agent")?.detail ?? "";
+    assert.match(detail, /could not be listed/);
+    assert.doesNotMatch(detail, /no agent image was found/);
+  });
+
   it("asks the operator to run the plan when nothing blocks the install", async () => {
     const context = makeContext({ provider: new FakeProvider(), runner: healthyRunner() });
 

@@ -34,7 +34,25 @@ import {
   type DescribeVpcsCommandOutput,
   EC2Client,
 } from "@aws-sdk/client-ec2";
-import { GetRoleCommand, type GetRoleCommandOutput, IAMClient } from "@aws-sdk/client-iam";
+import {
+  GetInstanceProfileCommand,
+  type GetInstanceProfileCommandOutput,
+  GetRoleCommand,
+  type GetRoleCommandOutput,
+  IAMClient,
+} from "@aws-sdk/client-iam";
+import {
+  DescribeAlarmsCommand,
+  type DescribeAlarmsCommandOutput,
+  CloudWatchClient,
+} from "@aws-sdk/client-cloudwatch";
+import {
+  DescribeLogGroupsCommand,
+  type DescribeLogGroupsCommandOutput,
+  CloudWatchLogsClient,
+} from "@aws-sdk/client-cloudwatch-logs";
+import { GetQueueUrlCommand, type GetQueueUrlCommandOutput, SQSClient } from "@aws-sdk/client-sqs";
+import { ListTopicsCommand, type ListTopicsCommandOutput, SNSClient } from "@aws-sdk/client-sns";
 import { GetFunctionCommand, type GetFunctionCommandOutput, LambdaClient } from "@aws-sdk/client-lambda";
 import {
   GetBucketEncryptionCommand,
@@ -86,8 +104,13 @@ export const READ_ONLY_AWS_OPERATIONS = {
   "s3:GetBucketEncryption": "getBucketEncryption",
   "ssm:DescribeParameters": "describeParameters",
   "iam:GetRole": "getRole",
+  "iam:GetInstanceProfile": "getInstanceProfile",
   "lambda:GetFunction": "getFunction",
   "apigateway:ListApis": "listApis",
+  "sqs:GetQueueUrl": "getQueueUrl",
+  "sns:ListTopics": "listTopics",
+  "cloudwatch:DescribeAlarms": "describeAlarms",
+  "cloudwatchlogs:DescribeLogGroups": "describeLogGroups",
 } as const;
 
 /** An operation name, e.g. `ec2:DescribeVpcs`. */
@@ -174,6 +197,7 @@ export interface SsmPort {
 
 export interface IamPort {
   getRole(args: { roleName: string }): Promise<{ arn: string } | null>;
+  getInstanceProfile(args: { instanceProfileName: string }): Promise<{ arn: string } | null>;
 }
 
 export interface LambdaPort {
@@ -182,6 +206,23 @@ export interface LambdaPort {
 
 export interface ApiGatewayPort {
   listApis(): Promise<{ apis: { apiId: string; name: string }[] }>;
+}
+
+export interface SqsPort {
+  /** The queue's URL, or null when no queue has that name. */
+  getQueueUrl(args: { queueName: string }): Promise<{ queueUrl: string } | null>;
+}
+
+export interface SnsPort {
+  listTopics(): Promise<{ topics: { topicArn: string }[] }>;
+}
+
+export interface CloudWatchPort {
+  describeAlarms(args: { alarmNames: string[] }): Promise<{ alarms: { alarmName: string; alarmArn: string }[] }>;
+}
+
+export interface CloudWatchLogsPort {
+  describeLogGroups(args: { prefix: string }): Promise<{ logGroups: { logGroupName: string }[] }>;
 }
 
 /** Every port the AWS provider needs. */
@@ -193,6 +234,10 @@ export interface AwsPorts {
   readonly iam: IamPort;
   readonly lambda: LambdaPort;
   readonly apigateway: ApiGatewayPort;
+  readonly sqs: SqsPort;
+  readonly sns: SnsPort;
+  readonly cloudwatch: CloudWatchPort;
+  readonly cloudwatchlogs: CloudWatchLogsPort;
   /** Release the SDK clients. */
   close(): void;
 }
@@ -230,6 +275,7 @@ export interface SsmSender {
 
 export interface IamSender {
   send(command: GetRoleCommand): Promise<GetRoleCommandOutput>;
+  send(command: GetInstanceProfileCommand): Promise<GetInstanceProfileCommandOutput>;
 }
 
 export interface LambdaSender {
@@ -238,6 +284,22 @@ export interface LambdaSender {
 
 export interface ApiGatewaySender {
   send(command: GetApisCommand): Promise<GetApisCommandOutput>;
+}
+
+export interface SqsSender {
+  send(command: GetQueueUrlCommand): Promise<GetQueueUrlCommandOutput>;
+}
+
+export interface SnsSender {
+  send(command: ListTopicsCommand): Promise<ListTopicsCommandOutput>;
+}
+
+export interface CloudWatchSender {
+  send(command: DescribeAlarmsCommand): Promise<DescribeAlarmsCommandOutput>;
+}
+
+export interface CloudWatchLogsSender {
+  send(command: DescribeLogGroupsCommand): Promise<DescribeLogGroupsCommandOutput>;
 }
 
 /** The senders a test can substitute for the real SDK clients. */
@@ -249,6 +311,10 @@ export interface AwsSenders {
   readonly iam?: IamSender;
   readonly lambda?: LambdaSender;
   readonly apigateway?: ApiGatewaySender;
+  readonly sqs?: SqsSender;
+  readonly sns?: SnsSender;
+  readonly cloudwatch?: CloudWatchSender;
+  readonly cloudwatchlogs?: CloudWatchLogsSender;
 }
 
 /**
@@ -290,6 +356,12 @@ export function createSdkPorts(options: {
   const lambda: LambdaSender = injected.lambda ?? own(new LambdaClient(shared));
   const apigateway: ApiGatewaySender =
     injected.apigateway ?? own(new ApiGatewayV2Client(shared));
+  const sqs: SqsSender = injected.sqs ?? own(new SQSClient(shared));
+  const sns: SnsSender = injected.sns ?? own(new SNSClient(shared));
+  const cloudwatch: CloudWatchSender =
+    injected.cloudwatch ?? own(new CloudWatchClient(shared));
+  const cloudwatchlogs: CloudWatchLogsSender =
+    injected.cloudwatchlogs ?? own(new CloudWatchLogsClient(shared));
 
   return {
     sts: {
@@ -504,6 +576,20 @@ export function createSdkPorts(options: {
           throw error;
         }
       },
+      async getInstanceProfile(args) {
+        try {
+          const out = await iam.send(
+            new GetInstanceProfileCommand({ InstanceProfileName: args.instanceProfileName }),
+          );
+          const arn = out.InstanceProfile?.Arn;
+          return arn ? { arn } : null;
+        } catch (error) {
+          if (isNotFound(error)) {
+            return null;
+          }
+          throw error;
+        }
+      },
     },
     lambda: {
       async getFunction(args) {
@@ -519,6 +605,65 @@ export function createSdkPorts(options: {
           }
           throw error;
         }
+      },
+    },
+    sqs: {
+      async getQueueUrl(args) {
+        try {
+          const out = await sqs.send(new GetQueueUrlCommand({ QueueName: args.queueName }));
+          return out.QueueUrl ? { queueUrl: out.QueueUrl } : null;
+        } catch (error) {
+          if (isNotFound(error)) {
+            return null;
+          }
+          throw error;
+        }
+      },
+    },
+    sns: {
+      async listTopics() {
+        const topics: { topicArn: string }[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await sns.send(new ListTopicsCommand({ NextToken: nextToken }));
+          for (const topic of out.Topics ?? []) {
+            topics.push({ topicArn: topic.TopicArn ?? "" });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { topics };
+      },
+    },
+    cloudwatch: {
+      async describeAlarms(args) {
+        const out = await cloudwatch.send(
+          new DescribeAlarmsCommand({ AlarmNames: args.alarmNames }),
+        );
+        return {
+          alarms: (out.MetricAlarms ?? []).map((alarm) => ({
+            alarmName: alarm.AlarmName ?? "",
+            alarmArn: alarm.AlarmArn ?? "",
+          })),
+        };
+      },
+    },
+    cloudwatchlogs: {
+      async describeLogGroups(args) {
+        const logGroups: { logGroupName: string }[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await cloudwatchlogs.send(
+            new DescribeLogGroupsCommand({
+              logGroupNamePrefix: args.prefix,
+              nextToken,
+            }),
+          );
+          for (const group of out.logGroups ?? []) {
+            logGroups.push({ logGroupName: group.logGroupName ?? "" });
+          }
+          nextToken = out.nextToken;
+        } while (nextToken);
+        return { logGroups };
       },
     },
     apigateway: {
@@ -555,7 +700,10 @@ function isNotFound(error: unknown): boolean {
     haystack.includes("notfound") ||
     haystack.includes("not found") ||
     haystack.includes("resourcenotfoundexception") ||
-    haystack.includes("nosuchbucket")
+    haystack.includes("nosuchbucket") ||
+    // SQS answers GetQueueUrl for a queue that does not exist with
+    // `QueueDoesNotExist`.
+    haystack.includes("doesnotexist")
   );
 }
 

@@ -274,6 +274,16 @@ export class AwsProvider implements InstallProvider {
         return this.findParameter(name);
       case "api-gateway":
         return this.findApi(name);
+      case "iam-instance-profile":
+        return this.findInstanceProfile(name);
+      case "sqs-queue":
+        return this.findQueue(name);
+      case "sns-topic":
+        return this.findTopic(name);
+      case "cloudwatch-alarm":
+        return this.findAlarm(name);
+      case "cloudwatch-log-group":
+        return this.findLogGroup(name);
       default:
         return null;
     }
@@ -281,15 +291,17 @@ export class AwsProvider implements InstallProvider {
 
   async resourceExists(reference: ResourceReference): Promise<boolean> {
     const found = await this.findResource(reference.kind, reference.name ?? reference.id);
-    if (!found) {
-      // A resource recorded by id (an image id) is looked up by id.
-      if (reference.kind === "ec2-image") {
-        const image = await this.describeImage(reference.id);
-        return image !== null;
-      }
-      return false;
+    if (found) {
+      return true;
     }
-    return found.id === reference.id || found.name === reference.name;
+    // A resource recorded by id (an image id) is looked up by id. The
+    // agent image is published under a versioned name, so a lookup by
+    // the recorded name would not find it.
+    if (reference.kind === "ec2-image") {
+      const image = await this.describeImage(reference.id);
+      return image !== null;
+    }
+    return false;
   }
 
   private async findBucket(name: string, kind: ResourceKind): Promise<ResourceReference | null> {
@@ -329,10 +341,13 @@ export class AwsProvider implements InstallProvider {
   }
 
   private async findImage(name: string): Promise<ResourceReference | null> {
+    // The release publishes the agent image under a versioned name
+    // ("blitzlog-agent-v1"), so the lookup matches on a prefix. AWS
+    // filter values accept a wildcard.
     const result = await this.read("ec2:DescribeImages", () =>
-      this.ports.ec2.describeImages({ names: [name] }),
+      this.ports.ec2.describeImages({ names: [`${name}*`] }),
     );
-    const image = result.images.find((candidate) => candidate.name === name);
+    const image = result.images.find((candidate) => (candidate.name ?? "").startsWith(name));
     if (!image) {
       return null;
     }
@@ -356,6 +371,70 @@ export class AwsProvider implements InstallProvider {
       return null;
     }
     return { kind: "ssm-parameter", id: parameter.name, name, phase: "core-deploy", state: "created" };
+  }
+
+  private async findInstanceProfile(name: string): Promise<ResourceReference | null> {
+    const profile = await this.read("iam:GetInstanceProfile", () =>
+      this.ports.iam.getInstanceProfile({ instanceProfileName: name }),
+    );
+    if (!profile) {
+      return null;
+    }
+    return { kind: "iam-instance-profile", id: profile.arn, name, phase: "core-deploy", state: "created" };
+  }
+
+  private async findQueue(name: string): Promise<ResourceReference | null> {
+    const queue = await this.read("sqs:GetQueueUrl", () =>
+      this.ports.sqs.getQueueUrl({ queueName: name }),
+    );
+    if (!queue) {
+      return null;
+    }
+    return { kind: "sqs-queue", id: queue.queueUrl, name, phase: "core-deploy", state: "created" };
+  }
+
+  private async findTopic(name: string): Promise<ResourceReference | null> {
+    const result = await this.read("sns:ListTopics", () => this.ports.sns.listTopics());
+    // A topic is identified by its ARN; the name is the last segment.
+    const topic = result.topics.find((candidate) => candidate.topicArn.endsWith(`:${name}`));
+    if (!topic) {
+      return null;
+    }
+    return { kind: "sns-topic", id: topic.topicArn, name, phase: "core-deploy", state: "created" };
+  }
+
+  private async findAlarm(name: string): Promise<ResourceReference | null> {
+    const result = await this.read("cloudwatch:DescribeAlarms", () =>
+      this.ports.cloudwatch.describeAlarms({ alarmNames: [name] }),
+    );
+    const alarm = result.alarms.find((candidate) => candidate.alarmName === name);
+    if (!alarm) {
+      return null;
+    }
+    return {
+      kind: "cloudwatch-alarm",
+      id: alarm.alarmArn,
+      name,
+      phase: "core-deploy",
+      state: "created",
+    };
+  }
+
+  private async findLogGroup(name: string): Promise<ResourceReference | null> {
+    const result = await this.read("cloudwatchlogs:DescribeLogGroups", () =>
+      this.ports.cloudwatchlogs.describeLogGroups({ prefix: name }),
+    );
+    const group = result.logGroups.find((candidate) => candidate.logGroupName === name);
+    if (!group) {
+      return null;
+    }
+    return {
+      kind: "cloudwatch-log-group",
+      id: group.logGroupName,
+      name,
+      phase: "core-deploy",
+      state: "created",
+    };
   }
 
   private async findApi(name: string): Promise<ResourceReference | null> {

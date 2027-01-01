@@ -188,6 +188,10 @@ class RecordingPorts implements AwsPorts {
       this.calls.push("iam.getRole");
       return null;
     },
+    getInstanceProfile: async () => {
+      this.calls.push("iam.getInstanceProfile");
+      return null;
+    },
   };
 
   readonly lambda = {
@@ -201,6 +205,34 @@ class RecordingPorts implements AwsPorts {
     listApis: async () => {
       this.calls.push("apigateway.listApis");
       return { apis: [] };
+    },
+  };
+
+  readonly sqs = {
+    getQueueUrl: async () => {
+      this.calls.push("sqs.getQueueUrl");
+      return null;
+    },
+  };
+
+  readonly sns = {
+    listTopics: async () => {
+      this.calls.push("sns.listTopics");
+      return { topics: [] };
+    },
+  };
+
+  readonly cloudwatch = {
+    describeAlarms: async () => {
+      this.calls.push("cloudwatch.describeAlarms");
+      return { alarms: [] };
+    },
+  };
+
+  readonly cloudwatchlogs = {
+    describeLogGroups: async () => {
+      this.calls.push("cloudwatchlogs.describeLogGroups");
+      return { logGroups: [] };
     },
   };
 

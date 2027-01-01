@@ -57,6 +57,8 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   // An inference provider key ("sk-cp-..." and friends).
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  // An OpenCode Go key ("oc_sk_..." and "oc_sk-...").
+  /\boc_sk[_-][A-Za-z0-9_-]{16,}\b/g,
   // A long base64 blob: an uppercase letter AND a digit, no separators.
   /(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{32,}={0,2}/g,
 ];
