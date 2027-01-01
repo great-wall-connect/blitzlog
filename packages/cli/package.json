@@ -1,0 +1,72 @@
+{
+  "name": "@blitzlog/cli",
+  "version": "0.1.0",
+  "description": "Blitzlog installer CLI - inspect an environment and produce a complete, read-only install plan.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "blitzlog": "dist/bin/blitzlog.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "test:pack": "BLITZLOG_PACK_TEST=1 node --test \"tests/pack.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@aws-sdk/client-apigatewayv2": "^3.1200.0",
+    "@aws-sdk/client-cloudwatch": "^3.1200.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1200.0",
+    "@aws-sdk/client-ec2": "^3.1200.0",
+    "@aws-sdk/client-iam": "^3.1200.0",
+    "@aws-sdk/client-lambda": "^3.1200.0",
+    "@aws-sdk/client-s3": "^3.1200.0",
+    "@aws-sdk/client-sns": "^3.1200.0",
+    "@aws-sdk/client-sqs": "^3.1200.0",
+    "@aws-sdk/client-ssm": "^3.1200.0",
+    "@aws-sdk/client-sts": "^3.1200.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.79.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/great-wall-connect/blitzlog.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/great-wall-connect/blitzlog/tree/main/packages/cli",
+  "bugs": {
+    "url": "https://github.com/great-wall-connect/blitzlog/issues"
+  },
+  "keywords": [
+    "blitzlog",
+    "cli",
+    "installer",
+    "aws",
+    "agent"
+  ]
+}

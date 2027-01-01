@@ -57,6 +57,51 @@ jobs:
           AWS_DEFAULT_REGION: us-east-1
         run: python -m pytest tests/ --ignore=tests/test_shim.py -v
 
+  node:
+    name: Lint + test (Node)
+    runs-on: ubuntu-latest
+    # The CLI package (issue #240). It is a separate npm project with
+    # its own lockfile, so the job runs inside packages/cli rather than
+    # at the repository root.
+    defaults:
+      run:
+        working-directory: packages/cli
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          # The CLI's engines field requires 22.6 or newer (Node's
+          # native TypeScript support); 24 is what the package is
+          # developed against.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/cli/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        # No cloud account, no credentials, no network: the provider,
+        # the command runner and the record store are all injected.
+        run: npm test
+
+      - name: Pack and install (smoke test)
+        # Proves that `npm pack` produces an installable tarball and
+        # that the installed binary runs. It installs the AWS SDK from
+        # the registry, so it is its own step.
+        run: npm run test:pack
+
   terraform:
     name: Validate Terraform
     runs-on: ubuntu-latest
