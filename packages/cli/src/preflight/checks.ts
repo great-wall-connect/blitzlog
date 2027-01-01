@@ -6,16 +6,35 @@
  * status, and every failure carries a remediation the operator can act
  * on. Nothing here raises a stack trace at the operator.
  *
- * A check that CANNOT run yet — because it depends on a later phase —
- * is reported with the status `planned`. It is never dropped: a check
- * that silently disappears is indistinguishable from a check that
- * passed, and the difference matters when the operator is deciding
- * whether to approve.
+ * Two rules shape the implementation:
+ *
+ *   1. NO CHECK MAY THROW. A check that fails — no credentials, no
+ *      permission, an API error — produces a failing check and a
+ *      blocker, never an exception that escapes the command. The
+ *      doctor must always return a report; a report that says "the
+ *      credentials are missing" is far more useful than an error
+ *      document that says "something went wrong".
+ *
+ *   2. A check that CANNOT run yet — because it depends on a later
+ *      phase, or because an earlier check already established that it
+ *      cannot run — is reported with the status `planned` or `skipped`.
+ *      It is never dropped: a check that silently disappears is
+ *      indistinguishable from a check that passed, and the difference
+ *      matters when the operator is deciding whether to approve.
  */
 
+import type { PhaseId } from "../phases.ts";
 import type { CheckResult, Finding, NextAction } from "../protocol/types.ts";
-import type { CallerIdentity, InstallProvider } from "../providers/contracts.ts";
-import { awsResourceNames, type AwsResourceNames } from "../naming.ts";
+import {
+  classifyProviderError,
+  type CallerIdentity,
+  type InstallProvider,
+} from "../providers/contracts.ts";
+import {
+  awsInstallationMarkerParameters,
+  awsResourceNames,
+  type AwsResourceNames,
+} from "../naming.ts";
 import type { CommandRunner } from "../runners/command.ts";
 import { COMMAND_NOT_FOUND } from "../runners/command.ts";
 
@@ -28,6 +47,10 @@ export interface PreflightOptions {
   readonly targetRepository: string | null;
   /** The Terraform state bucket the installation would use. */
   readonly stateBucket: string;
+  /** The shared bucket that holds the agent logs. */
+  readonly agentLogsBucket: string;
+  /** The shared bucket that holds the speech-to-text models. */
+  readonly sttModelsBucket: string;
   /** A VPC the operator picked. */
   readonly vpcId?: string | undefined;
   /** A subnet the operator picked. */
@@ -50,6 +73,13 @@ export interface PreflightInput {
   readonly options: PreflightOptions;
 }
 
+/** What one check contributes to the report. */
+interface Outcome {
+  readonly checks: readonly CheckResult[];
+  readonly blockers: readonly Finding[];
+  readonly warnings: readonly Finding[];
+}
+
 /**
  * Run every preflight check.
  *
@@ -59,19 +89,27 @@ export interface PreflightInput {
  */
 export async function runPreflight(input: PreflightInput): Promise<PreflightResult> {
   const { provider, runner, options } = input;
-  const names = awsResourceNames(options.environment);
+  const names = awsResourceNames(options.environment, {
+    agentLogsBucket: options.agentLogsBucket,
+    sttModelsBucket: options.sttModelsBucket,
+  });
 
   const checks: CheckResult[] = [];
   const blockers: Finding[] = [];
   const warnings: Finding[] = [];
   const actions: NextAction[] = [];
 
+  const collect = (outcome: Outcome): void => {
+    checks.push(...outcome.checks);
+    blockers.push(...outcome.blockers);
+    warnings.push(...outcome.warnings);
+  };
+
   // --- local tools ----------------------------------------------------
 
   const terraform = await checkTerraform(runner);
-  checks.push(terraform.check);
-  if (terraform.blocker) {
-    blockers.push(terraform.blocker);
+  collect(terraform);
+  if (terraform.blockers.length > 0) {
     actions.push({
       id: "install-terraform",
       type: "inform",
@@ -83,15 +121,18 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     });
   }
 
-  const git = await checkGit(runner);
-  checks.push(git.check);
-  if (git.warning) {
-    warnings.push(git.warning);
-  }
+  collect(await checkGit(runner));
 
   // --- identity -------------------------------------------------------
+  //
+  // The identity check comes first because its failure explains every
+  // other failure: without credentials, no cloud call can succeed, and
+  // reporting a dozen "could not describe VPCs" blockers would bury the
+  // one thing the operator has to fix.
 
   let identity: CallerIdentity | null = null;
+  let credentialsUsable = true;
+
   try {
     identity = await provider.getCallerIdentity();
     checks.push({
@@ -104,7 +145,9 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
       data: { accountId: identity.accountId, arn: identity.arn },
     });
   } catch (error) {
+    const code = classifyProviderError(error);
     const detail = error instanceof Error ? error.message : String(error);
+    credentialsUsable = code !== "no-credentials";
     checks.push({
       id: "identity.caller",
       title: "Caller identity",
@@ -113,7 +156,7 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
       phase: "preflight",
       remediation:
         "Configure AWS credentials for this machine (AWS_PROFILE, ~/.aws/credentials, or an instance role) and re-run.",
-      data: {},
+      data: { code },
     });
     blockers.push({
       id: "identity.caller",
@@ -126,8 +169,7 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     actions.push({
       id: "configure-credentials",
       type: "inform",
-      description:
-        "Configure AWS credentials on this machine, then re-run `blitzlog doctor`.",
+      description: "Configure AWS credentials on this machine, then re-run `blitzlog doctor`.",
       url: "https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html",
       command: null,
       options: null,
@@ -135,64 +177,150 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     });
   }
 
-  const knownRegion = await provider.isKnownRegion(options.region);
-  checks.push({
-    id: "identity.region",
-    title: "Region",
-    status: knownRegion ? "pass" : "fail",
-    detail: knownRegion
-      ? `region ${options.region} is available to this account`
-      : `region ${options.region} is not a known AWS region`,
-    phase: "preflight",
-    remediation: knownRegion
-      ? null
-      : `Pass a region that exists, for example --region ap-east-1.`,
-    data: { region: options.region },
-  });
-  if (!knownRegion) {
-    blockers.push({
-      id: "identity.region",
-      title: `Unknown region ${options.region}`,
-      detail: `AWS does not recognise the region name "${options.region}".`,
-      phase: "preflight",
-      remediation: "Pass a region that exists, for example --region ap-east-1.",
-    });
-  }
+  // The cloud checks below. Each one reports its own failure.
+  const cloud = async (
+    id: string,
+    title: string,
+    phase: PhaseId,
+    remediation: string,
+    body: () => Promise<Outcome>,
+  ): Promise<Outcome> => {
+    if (!credentialsUsable) {
+      return {
+        checks: [
+          {
+            id,
+            title,
+            status: "skipped",
+            detail: "not checked: no usable AWS credentials",
+            phase,
+            remediation: null,
+            data: {},
+          },
+        ],
+        blockers: [],
+        warnings: [],
+      };
+    }
+    try {
+      return await body();
+    } catch (error) {
+      const code = classifyProviderError(error);
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        checks: [
+          {
+            id,
+            title,
+            status: "fail",
+            detail,
+            phase,
+            remediation,
+            data: { code },
+          },
+        ],
+        blockers: [
+          {
+            id,
+            title: `${title} could not be checked`,
+            detail,
+            phase,
+            remediation,
+          },
+        ],
+        warnings: [],
+      };
+    }
+  };
 
-  // --- state bucket ---------------------------------------------------
+  collect(
+    await cloud(
+      "identity.region",
+      "Region",
+      "preflight",
+      "Pass a region that exists, for example --region ap-east-1.",
+      async () => {
+        const known = await provider.isKnownRegion(options.region);
+        return {
+          checks: [
+            {
+              id: "identity.region",
+              title: "Region",
+              status: known ? "pass" : "fail",
+              detail: known
+                ? `region ${options.region} is available to this account`
+                : `region ${options.region} is not a known AWS region`,
+              phase: "preflight",
+              remediation: known ? null : "Pass a region that exists, for example --region ap-east-1.",
+              data: { region: options.region },
+            },
+          ],
+          blockers: known
+            ? []
+            : [
+                {
+                  id: "identity.region",
+                  title: `Unknown region ${options.region}`,
+                  detail: `AWS does not recognise the region name "${options.region}".`,
+                  phase: "preflight",
+                  remediation: "Pass a region that exists, for example --region ap-east-1.",
+                },
+              ],
+          warnings: [],
+        };
+      },
+    ),
+  );
 
-  const stateBucket = await checkStateBucket(provider, options.stateBucket);
-  checks.push(stateBucket.check);
-  if (stateBucket.warning) {
-    warnings.push(stateBucket.warning);
-  }
+  collect(
+    await cloud(
+      "state.bucket",
+      "Terraform state bucket",
+      "bootstrap",
+      "Check that the credentials can read the state bucket.",
+      async () => checkStateBucket(provider, options.stateBucket),
+    ),
+  );
 
-  // --- network --------------------------------------------------------
+  collect(
+    await cloud(
+      "network",
+      "Network",
+      "preflight",
+      "Check that the credentials can describe VPCs and subnets in this region.",
+      async () => checkNetwork(provider, options),
+    ),
+  );
 
-  const network = await checkNetwork(provider, options);
-  checks.push(...network.checks);
-  blockers.push(...network.blockers);
-  warnings.push(...network.warnings);
+  collect(
+    await cloud(
+      "collisions",
+      "Existing Blitzlog resources",
+      "preflight",
+      "Check that the credentials can read the resources this installation would use.",
+      async () => checkCollisions(provider, names),
+    ),
+  );
 
-  // --- collisions and existing configuration --------------------------
+  collect(
+    await cloud(
+      "config.existing",
+      "Existing Blitzlog configuration",
+      "preflight",
+      "Check that the credentials can read the parameter store.",
+      async () => checkExistingConfiguration(provider, names),
+    ),
+  );
 
-  const collisions = await checkCollisions(provider, names);
-  checks.push(...collisions.checks);
-  blockers.push(...collisions.blockers);
-
-  const existing = await checkExistingConfiguration(provider, names);
-  checks.push(existing.check);
-  if (existing.blocker) {
-    blockers.push(existing.blocker);
-  }
-  if (existing.warning) {
-    warnings.push(existing.warning);
-  }
-
-  // --- the agent image ------------------------------------------------
-
-  const image = await checkAgentImage(provider, options.region);
-  checks.push(image.check);
+  collect(
+    await cloud(
+      "image.agent",
+      "Agent image",
+      "machine-image",
+      "Check that the credentials can describe images in this region.",
+      async () => checkAgentImage(provider, options.region),
+    ),
+  );
 
   // --- checks that cannot run until a later phase ---------------------
 
@@ -259,128 +387,181 @@ function plannedChecks(): CheckResult[] {
   ];
 }
 
-async function checkTerraform(runner: CommandRunner): Promise<{
-  check: CheckResult;
-  blocker: Finding | null;
-}> {
+async function checkTerraform(runner: CommandRunner): Promise<Outcome> {
   const result = await runner.run("terraform", ["version"]);
   if (result.code === COMMAND_NOT_FOUND) {
     return {
-      check: {
-        id: "tools.terraform",
-        title: "Terraform",
-        status: "fail",
-        detail: "terraform is not installed on this machine",
-        phase: "preflight",
-        remediation: "Install Terraform 1.0 or newer.",
-        data: {},
-      },
-      blocker: {
-        id: "tools.terraform",
-        title: "Terraform is not installed",
-        detail:
-          "Terraform is not installed: no terraform executable was found on PATH. The install applies Terraform, so the CLI cannot run without it.",
-        phase: "preflight",
-        remediation: "Install Terraform 1.0 or newer, then re-run this command.",
-      },
+      checks: [
+        {
+          id: "tools.terraform",
+          title: "Terraform",
+          status: "fail",
+          detail: "terraform is not installed on this machine",
+          phase: "preflight",
+          remediation: "Install Terraform 1.0 or newer.",
+          data: {},
+        },
+      ],
+      blockers: [
+        {
+          id: "tools.terraform",
+          title: "Terraform is not installed",
+          detail:
+            "Terraform is not installed: no terraform executable was found on PATH. The install applies Terraform, so the CLI cannot run without it.",
+          phase: "preflight",
+          remediation: "Install Terraform 1.0 or newer, then re-run this command.",
+        },
+      ],
+      warnings: [],
     };
   }
   if (result.code !== 0) {
     return {
-      check: {
-        id: "tools.terraform",
-        title: "Terraform",
-        status: "fail",
-        detail: `terraform version exited with code ${result.code}`,
-        phase: "preflight",
-        remediation: "Run `terraform version` to see what is wrong.",
-        data: { code: result.code },
-      },
-      blocker: {
-        id: "tools.terraform",
-        title: "Terraform is not working",
-        detail: `\`terraform version\` exited with code ${result.code}.`,
-        phase: "preflight",
-        remediation: "Run `terraform version` to see what is wrong, then re-run this command.",
-      },
+      checks: [
+        {
+          id: "tools.terraform",
+          title: "Terraform",
+          status: "fail",
+          detail: `terraform version exited with code ${result.code}`,
+          phase: "preflight",
+          remediation: "Run `terraform version` to see what is wrong.",
+          data: { code: result.code },
+        },
+      ],
+      blockers: [
+        {
+          id: "tools.terraform",
+          title: "Terraform is not working",
+          detail: `\`terraform version\` exited with code ${result.code}.`,
+          phase: "preflight",
+          remediation: "Run `terraform version` to see what is wrong, then re-run this command.",
+        },
+      ],
+      warnings: [],
     };
   }
 
   const version = parseTerraformVersion(result.stdout);
   const tooOld = version !== null && compareVersions(version, MINIMUM_TERRAFORM_VERSION) < 0;
   return {
-    check: {
-      id: "tools.terraform",
-      title: "Terraform",
-      status: tooOld ? "fail" : "pass",
-      detail: version
-        ? `terraform ${version}${tooOld ? ` is older than the required ${MINIMUM_TERRAFORM_VERSION}` : ""}`
-        : "terraform is installed",
-      phase: "preflight",
-      remediation: tooOld ? `Upgrade Terraform to ${MINIMUM_TERRAFORM_VERSION} or newer.` : null,
-      data: version ? { version } : {},
-    },
-    blocker: tooOld
-      ? {
-          id: "tools.terraform",
-          title: "Terraform is too old",
-          detail: `Terraform ${version} is older than the required ${MINIMUM_TERRAFORM_VERSION}.`,
-          phase: "preflight",
-          remediation: `Upgrade Terraform to ${MINIMUM_TERRAFORM_VERSION} or newer.`,
-        }
-      : null,
+    checks: [
+      {
+        id: "tools.terraform",
+        title: "Terraform",
+        status: tooOld ? "fail" : "pass",
+        detail: version
+          ? `terraform ${version}${tooOld ? ` is older than the required ${MINIMUM_TERRAFORM_VERSION}` : ""}`
+          : "terraform is installed",
+        phase: "preflight",
+        remediation: tooOld ? `Upgrade Terraform to ${MINIMUM_TERRAFORM_VERSION} or newer.` : null,
+        data: version ? { version } : {},
+      },
+    ],
+    blockers: tooOld
+      ? [
+          {
+            id: "tools.terraform",
+            title: "Terraform is too old",
+            detail: `Terraform ${version} is older than the required ${MINIMUM_TERRAFORM_VERSION}.`,
+            phase: "preflight",
+            remediation: `Upgrade Terraform to ${MINIMUM_TERRAFORM_VERSION} or newer.`,
+          },
+        ]
+      : [],
+    warnings: [],
   };
 }
 
-async function checkGit(runner: CommandRunner): Promise<{
-  check: CheckResult;
-  warning: Finding | null;
-}> {
+async function checkGit(runner: CommandRunner): Promise<Outcome> {
   const result = await runner.run("git", ["--version"]);
   const present = result.code === 0;
   return {
-    check: {
-      id: "tools.git",
-      title: "Git",
-      status: present ? "pass" : "warn",
-      detail: present
-        ? result.stdout.trim() || "git is installed"
-        : "git is not installed on this machine",
-      phase: "preflight",
-      remediation: present
-        ? null
-        : "Git is not needed to produce the plan, but the install fetches modules with it.",
-      data: {},
-    },
-    warning: present
-      ? null
-      : {
-          id: "tools.git",
-          title: "Git is not installed",
-          detail: "The install fetches Terraform modules with git.",
-          phase: "preflight",
-          remediation: "Install git before running the install.",
-        },
+    checks: [
+      {
+        id: "tools.git",
+        title: "Git",
+        status: present ? "pass" : "warn",
+        detail: present
+          ? result.stdout.trim() || "git is installed"
+          : "git is not installed on this machine",
+        phase: "preflight",
+        remediation: present
+          ? null
+          : "Git is not needed to produce the plan, but the install fetches modules with it.",
+        data: {},
+      },
+    ],
+    blockers: [],
+    warnings: present
+      ? []
+      : [
+          {
+            id: "tools.git",
+            title: "Git is not installed",
+            detail: "The install fetches Terraform modules with git.",
+            phase: "preflight",
+            remediation: "Install git before running the install.",
+          },
+        ],
   };
 }
 
-async function checkStateBucket(
-  provider: InstallProvider,
-  bucket: string,
-): Promise<{ check: CheckResult; warning: Finding | null }> {
+/**
+ * Check the Terraform state bucket.
+ *
+ * Three cases matter, and they are not the same:
+ *
+ *   - the bucket does not exist: the plan creates it, so this is fine;
+ *   - the bucket exists and these credentials can read it: check the
+ *     versioning and the encryption, and warn about each separately;
+ *   - the bucket exists and these credentials CANNOT read it: the name
+ *     is taken by somebody else, and the install cannot use it. That is
+ *     a blocker, not a warning.
+ */
+async function checkStateBucket(provider: InstallProvider, bucket: string): Promise<Outcome> {
   const summary = await provider.describeBucket(bucket);
+
   if (!summary.exists) {
     return {
-      check: {
-        id: "state.bucket",
-        title: "Terraform state bucket",
-        status: "pass",
-        detail: `s3://${bucket} does not exist yet; the plan creates it before Terraform runs`,
-        phase: "bootstrap",
-        remediation: null,
-        data: { bucket, exists: false },
-      },
-      warning: null,
+      checks: [
+        {
+          id: "state.bucket",
+          title: "Terraform state bucket",
+          status: "pass",
+          detail: `s3://${bucket} does not exist yet; the plan creates it before Terraform runs`,
+          phase: "bootstrap",
+          remediation: null,
+          data: { bucket, exists: false },
+        },
+      ],
+      blockers: [],
+      warnings: [],
+    };
+  }
+
+  if (!summary.accessible) {
+    return {
+      checks: [
+        {
+          id: "state.bucket",
+          title: "Terraform state bucket",
+          status: "fail",
+          detail: `s3://${bucket} exists, but these credentials cannot read it: the name belongs to another account`,
+          phase: "bootstrap",
+          remediation: `Choose another state bucket with --state-bucket.`,
+          data: { bucket, exists: true, accessible: false },
+        },
+      ],
+      blockers: [
+        {
+          id: "state.bucket",
+          title: "The state bucket name is taken",
+          detail: `s3://${bucket} exists but is not accessible to these credentials, so the install cannot use it.`,
+          phase: "bootstrap",
+          remediation: "Choose another state bucket with --state-bucket.",
+        },
+      ],
+      warnings: [],
     };
   }
 
@@ -405,222 +586,257 @@ async function checkStateBucket(
   }
 
   return {
-    check: {
-      id: "state.bucket",
-      title: "Terraform state bucket",
-      status: warnings.length > 0 ? "warn" : "pass",
-      detail: `s3://${bucket} exists (versioning: ${summary.versioning ?? "disabled"}, encryption: ${summary.encryption ?? "none"})`,
-      phase: "bootstrap",
-      remediation: warnings.length > 0 ? "See the warnings below." : null,
-      data: {
-        bucket,
-        exists: true,
-        versioning: summary.versioning,
-        encryption: summary.encryption,
+    checks: [
+      {
+        id: "state.bucket",
+        title: "Terraform state bucket",
+        status: warnings.length > 0 ? "warn" : "pass",
+        detail: `s3://${bucket} exists (versioning: ${summary.versioning ?? "disabled"}, encryption: ${summary.encryption ?? "none"})`,
+        phase: "bootstrap",
+        remediation: warnings.length > 0 ? "See the warnings below." : null,
+        data: {
+          bucket,
+          exists: true,
+          accessible: true,
+          versioning: summary.versioning,
+          encryption: summary.encryption,
+        },
       },
-    },
-    warning:
-      warnings.length > 0
-        ? {
-            id: "state.bucket",
-            title: "The Terraform state bucket needs attention",
-            detail: warnings.map((warning) => warning.title).join("; "),
-            phase: "bootstrap",
-            remediation: "See the individual warnings.",
-          }
-        : null,
+    ],
+    blockers: [],
+    warnings,
   };
 }
 
+/**
+ * Check the network the agent instance will run in.
+ *
+ * Two rules:
+ *
+ *   - the VPC is chosen explicitly when there is no default one. Picking
+ *     "the first VPC" silently would put the agent somewhere the
+ *     operator never chose.
+ *   - a subnet is usable only when it can both route to the internet
+ *     AND give the instance a public address. The agent is launched
+ *     without a network interface, so `MapPublicIpOnLaunch` is what
+ *     decides whether it can reach GitHub.
+ */
 async function checkNetwork(
   provider: InstallProvider,
   options: PreflightOptions,
-): Promise<{
-  checks: CheckResult[];
-  blockers: Finding[];
-  warnings: Finding[];
-}> {
+): Promise<Outcome> {
   const checks: CheckResult[] = [];
   const blockers: Finding[] = [];
   const warnings: Finding[] = [];
 
-  let vpcs: Awaited<ReturnType<InstallProvider["listVpcs"]>>;
-  try {
-    vpcs = await provider.listVpcs();
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    checks.push({
-      id: "network.vpc",
-      title: "VPC",
-      status: "fail",
-      detail,
-      phase: "preflight",
-      remediation: "Check that the credentials can describe VPCs in this region.",
-      data: {},
-    });
-    blockers.push({
-      id: "network.vpc",
-      title: "The VPCs could not be listed",
-      detail,
-      phase: "preflight",
-      remediation: "Check that the credentials can describe VPCs in this region.",
-    });
-    return { checks, blockers, warnings };
-  }
-
-  const selectedVpc = options.vpcId
-    ? vpcs.find((vpc) => vpc.vpcId === options.vpcId)
-    : (vpcs.find((vpc) => vpc.isDefault) ?? vpcs[0]);
+  const vpcs = await provider.listVpcs();
 
   if (vpcs.length === 0) {
+    return {
+      checks: [
+        {
+          id: "network.vpc",
+          title: "VPC",
+          status: "fail",
+          detail: `no VPC exists in ${options.region}`,
+          phase: "preflight",
+          remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
+          data: { region: options.region },
+        },
+      ],
+      blockers: [
+        {
+          id: "network.vpc",
+          title: "No VPC in this region",
+          detail: `The agent instance needs a VPC, and ${options.region} has none.`,
+          phase: "preflight",
+          remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
+        },
+      ],
+      warnings: [],
+    };
+  }
+
+  const defaultVpc = vpcs.find((vpc) => vpc.isDefault) ?? null;
+  const chosen = options.vpcId
+    ? vpcs.find((vpc) => vpc.vpcId === options.vpcId)
+    : (defaultVpc ?? null);
+
+  if (options.vpcId && !chosen) {
+    return {
+      checks: [
+        {
+          id: "network.vpc",
+          title: "VPC",
+          status: "fail",
+          detail: `VPC ${options.vpcId} does not exist in ${options.region}`,
+          phase: "preflight",
+          remediation: "Pass the id of a VPC that exists in this region.",
+          data: { vpcId: options.vpcId },
+        },
+      ],
+      blockers: [
+        {
+          id: "network.vpc",
+          title: "The chosen VPC does not exist",
+          detail: `VPC ${options.vpcId} is not in ${options.region}.`,
+          phase: "preflight",
+          remediation: "Pass the id of a VPC that exists in this region.",
+        },
+      ],
+      warnings: [],
+    };
+  }
+
+  let vpc = chosen;
+  if (!vpc) {
+    // No default VPC and none chosen. Rather than pick one silently,
+    // say so and let the operator choose.
+    vpc = vpcs[0] ?? null;
+    if (!vpc) {
+      return {
+        checks: [
+          {
+            id: "network.vpc",
+            title: "VPC",
+            status: "fail",
+            detail: `no VPC exists in ${options.region}`,
+            phase: "preflight",
+            remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
+            data: { region: options.region },
+          },
+        ],
+        blockers: [
+          {
+            id: "network.vpc",
+            title: "No VPC in this region",
+            detail: `The agent instance needs a VPC, and ${options.region} has none.`,
+            phase: "preflight",
+            remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
+          },
+        ],
+        warnings: [],
+      };
+    }
     checks.push({
       id: "network.vpc",
       title: "VPC",
-      status: "fail",
-      detail: `no VPC exists in ${options.region}`,
+      status: "warn",
+      detail: `no default VPC in ${options.region}; using ${vpc.vpcId}${vpc.name ? ` (${vpc.name})` : ""}`,
       phase: "preflight",
-      remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
-      data: { region: options.region },
+      remediation: "Pass the VPC you want with --vpc-id.",
+      data: { vpcId: vpc.vpcId, isDefault: false, count: vpcs.length },
     });
-    blockers.push({
-      id: "network.vpc",
-      title: "No VPC in this region",
-      detail: `The agent instance needs a VPC, and ${options.region} has none.`,
+    warnings.push({
+      id: "network.vpc.no-default",
+      title: "No default VPC",
+      detail: `This account has no default VPC in ${options.region}, so the first one (${vpc.vpcId}) was used.`,
       phase: "preflight",
-      remediation: "Create a VPC in this region, or pass an existing one with --vpc-id.",
+      remediation: "Pass the VPC you want with --vpc-id.",
     });
-    return { checks, blockers, warnings };
-  }
-
-  if (!selectedVpc) {
+  } else {
     checks.push({
       id: "network.vpc",
       title: "VPC",
-      status: "fail",
-      detail: `VPC ${options.vpcId} does not exist in ${options.region}`,
+      status: "pass",
+      detail: `using ${vpc.vpcId}${vpc.name ? ` (${vpc.name})` : ""}${vpc.isDefault ? " [default]" : ""}`,
       phase: "preflight",
-      remediation: "Pass the id of a VPC that exists in this region.",
-      data: { vpcId: options.vpcId },
+      remediation: null,
+      data: { vpcId: vpc.vpcId, isDefault: vpc.isDefault, count: vpcs.length },
     });
-    blockers.push({
-      id: "network.vpc",
-      title: "The chosen VPC does not exist",
-      detail: `VPC ${options.vpcId} is not in ${options.region}.`,
-      phase: "preflight",
-      remediation: "Pass the id of a VPC that exists in this region.",
-    });
-    return { checks, blockers, warnings };
   }
-
-  const vpc = selectedVpc;
-  checks.push({
-    id: "network.vpc",
-    title: "VPC",
-    status: "pass",
-    detail: `using ${vpc.vpcId}${vpc.name ? ` (${vpc.name})` : ""}${vpc.isDefault ? " [default]" : ""}`,
-    phase: "preflight",
-    remediation: null,
-    data: { vpcId: vpc.vpcId, isDefault: vpc.isDefault, count: vpcs.length },
-  });
 
   // --- subnets --------------------------------------------------------
 
-  let subnets: Awaited<ReturnType<InstallProvider["listSubnets"]>>;
-  try {
-    subnets = await provider.listSubnets(vpc.vpcId);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    checks.push({
-      id: "network.subnet",
-      title: "Public subnet",
-      status: "fail",
-      detail,
-      phase: "preflight",
-      remediation: "Check that the credentials can describe subnets in this region.",
-      data: {},
-    });
-    blockers.push({
-      id: "network.subnet",
-      title: "The subnets could not be listed",
-      detail,
-      phase: "preflight",
-      remediation: "Check that the credentials can describe subnets in this region.",
-    });
-    return { checks, blockers, warnings };
-  }
-
-  const publicSubnets = subnets.filter((subnet) => subnet.isPublic);
-  const selectedSubnet = options.subnetId
+  const subnets = await provider.listSubnets(vpc.vpcId);
+  const usable = subnets.filter((subnet) => subnet.usableForAgent);
+  const chosenSubnet = options.subnetId
     ? subnets.find((subnet) => subnet.subnetId === options.subnetId)
-    : publicSubnets[0];
+    : (usable[0] ?? null);
 
-  if (options.subnetId && !selectedSubnet) {
-    checks.push({
-      id: "network.subnet",
-      title: "Public subnet",
-      status: "fail",
-      detail: `subnet ${options.subnetId} does not exist in ${vpc.vpcId}`,
-      phase: "preflight",
-      remediation: "Pass the id of a subnet that exists in this VPC.",
-      data: { subnetId: options.subnetId },
-    });
-    blockers.push({
-      id: "network.subnet",
-      title: "The chosen subnet does not exist",
-      detail: `Subnet ${options.subnetId} is not in ${vpc.vpcId}.`,
-      phase: "preflight",
-      remediation: "Pass the id of a subnet that exists in this VPC.",
-    });
-    return { checks, blockers, warnings };
+  if (options.subnetId && !chosenSubnet) {
+    return {
+      checks,
+      blockers: [
+        ...blockers,
+        {
+          id: "network.subnet",
+          title: "The chosen subnet does not exist",
+          detail: `Subnet ${options.subnetId} is not in ${vpc.vpcId}.`,
+          phase: "preflight",
+          remediation: "Pass the id of a subnet that exists in this VPC.",
+        },
+      ],
+      warnings,
+    };
   }
 
-  if (!selectedSubnet) {
-    checks.push({
-      id: "network.subnet",
-      title: "Public subnet",
-      status: "fail",
-      detail: `no public subnet exists in ${vpc.vpcId}`,
-      phase: "preflight",
-      remediation:
-        "Create a subnet whose route table reaches an internet gateway, or pass one with --subnet-id.",
-      data: { vpcId: vpc.vpcId, subnets: subnets.length, publicSubnets: 0 },
-    });
-    blockers.push({
-      id: "network.subnet",
-      title: "No public subnet",
-      detail: `The agent instance needs a subnet that can reach the internet, and ${vpc.vpcId} has none.`,
-      phase: "preflight",
-      remediation:
-        "Create a subnet whose route table reaches an internet gateway, or pass one with --subnet-id.",
-    });
-    return { checks, blockers, warnings };
+  if (!chosenSubnet) {
+    const routable = subnets.filter((subnet) => subnet.isPublic);
+    return {
+      checks: [
+        ...checks,
+        {
+          id: "network.subnet",
+          title: "Public subnet",
+          status: "fail",
+          detail:
+            routable.length === 0
+              ? `no subnet in ${vpc.vpcId} routes to an internet gateway`
+              : `no subnet in ${vpc.vpcId} both routes to an internet gateway and assigns a public IP on launch`,
+          phase: "preflight",
+          remediation:
+            "The agent is launched without a network interface, so its subnet must route to an internet gateway AND have MapPublicIpOnLaunch enabled. Pass one with --subnet-id.",
+          data: {
+            vpcId: vpc.vpcId,
+            subnets: subnets.length,
+            routable: routable.length,
+            usable: 0,
+          },
+        },
+      ],
+      blockers: [
+        ...blockers,
+        {
+          id: "network.subnet",
+          title: "No usable subnet",
+          detail: `The agent instance needs a subnet that can reach the internet, and ${vpc.vpcId} has none.`,
+          phase: "preflight",
+          remediation:
+            "The agent is launched without a network interface, so its subnet must route to an internet gateway AND have MapPublicIpOnLaunch enabled. Pass one with --subnet-id.",
+        },
+      ],
+      warnings,
+    };
   }
 
   checks.push({
     id: "network.subnet",
     title: "Public subnet",
     status: "pass",
-    detail: `using ${selectedSubnet.subnetId} in ${selectedSubnet.availabilityZone}${selectedSubnet.isPublic ? "" : " (not public)"}`,
+    detail: `using ${chosenSubnet.subnetId} in ${chosenSubnet.availabilityZone}`,
     phase: "preflight",
     remediation: null,
     data: {
-      subnetId: selectedSubnet.subnetId,
-      availabilityZone: selectedSubnet.availabilityZone,
-      isPublic: selectedSubnet.isPublic,
-      publicSubnetCount: publicSubnets.length,
+      subnetId: chosenSubnet.subnetId,
+      availabilityZone: chosenSubnet.availabilityZone,
+      isPublic: chosenSubnet.isPublic,
+      mapPublicIpOnLaunch: chosenSubnet.mapPublicIpOnLaunch,
+      usableSubnetCount: usable.length,
     },
   });
 
-  if (!selectedSubnet.isPublic) {
-    const warning: Finding = {
+  if (!chosenSubnet.usableForAgent) {
+    warnings.push({
       id: "network.subnet.private",
-      title: "The chosen subnet is not public",
-      detail: `Subnet ${selectedSubnet.subnetId} has no route to an internet gateway.`,
+      title: "The chosen subnet cannot reach the internet",
+      detail: chosenSubnet.isPublic
+        ? `Subnet ${chosenSubnet.subnetId} routes to an internet gateway but does not assign a public IP on launch, so the agent instance would have no address to reach GitHub.`
+        : `Subnet ${chosenSubnet.subnetId} has no route to an internet gateway.`,
       phase: "preflight",
       remediation:
-        "The agent reaches GitHub and the inference provider over the internet; a private subnet needs a NAT gateway.",
-    };
-    warnings.push(warning);
+        "Enable MapPublicIpOnLaunch on the subnet, or pass a subnet that has it with --subnet-id.",
+    });
   }
 
   return { checks, blockers, warnings };
@@ -637,7 +853,7 @@ async function checkNetwork(
 async function checkCollisions(
   provider: InstallProvider,
   names: AwsResourceNames,
-): Promise<{ checks: CheckResult[]; blockers: Finding[] }> {
+): Promise<Outcome> {
   const checks: CheckResult[] = [];
   const blockers: Finding[] = [];
 
@@ -647,11 +863,13 @@ async function checkCollisions(
     { kind: "iam-role", name: names.lambdaRole },
     { kind: "iam-role", name: names.ec2AgentRole },
     { kind: "iam-role", name: names.schedulerRole },
+    { kind: "iam-role", name: names.ec2AgentProfile },
     { kind: "ec2-security-group", name: names.agentSecurityGroup },
   ];
 
   const storage: { kind: Parameters<InstallProvider["findResource"]>[0]; name: string }[] = [
     { kind: "s3-bucket", name: names.sttModelsBucket },
+    { kind: "s3-bucket", name: names.agentLogsBucket },
   ];
 
   for (const group of [
@@ -692,7 +910,7 @@ async function checkCollisions(
     }
   }
 
-  return { checks, blockers };
+  return { checks, blockers, warnings: [] };
 }
 
 /**
@@ -701,97 +919,109 @@ async function checkCollisions(
  * Blitzlog does not adopt an existing installation silently. An
  * operator has to say so explicitly, which is what issue #242 turns
  * into a migration step.
+ *
+ * The parameter names are the ones the stacks actually write. There are
+ * two conventions in the tree — the bootstrap stack writes flat leaf
+ * names (`github-app-id`) and the core module reads nested ones
+ * (`github-app/id`) — so both are matched.
+ *
+ * A failure to LIST the parameters is reported as a failure. Silently
+ * treating "I could not read the parameter store" as "there is nothing
+ * there" would let the install proceed into an environment it has not
+ * inspected.
  */
 async function checkExistingConfiguration(
   provider: InstallProvider,
   names: AwsResourceNames,
-): Promise<{ check: CheckResult; blocker: Finding | null; warning: Finding | null }> {
-  let parameters: Awaited<ReturnType<InstallProvider["listParameters"]>>;
-  try {
-    parameters = await provider.listParameters(names.ssmRoot);
-  } catch {
-    parameters = [];
-  }
-
-  const installed = parameters.filter((parameter) =>
-    /\/github-app\/(id|installation-id)$/.test(parameter.name),
-  );
+): Promise<Outcome> {
+  const parameters = await provider.listParameters(names.ssmRoot);
+  const markers = awsInstallationMarkerParameters(names.environment);
+  const installed = parameters.filter((parameter) => markers.has(parameter.name));
 
   if (installed.length > 0) {
     const detail = `parameters already exist under ${names.ssmRoot}: ${installed
       .map((parameter) => parameter.name)
       .join(", ")}`;
     return {
-      check: {
-        id: "config.existing",
-        title: "Existing Blitzlog configuration",
-        status: "fail",
-        detail,
-        phase: "preflight",
-        remediation:
-          "This account already holds a Blitzlog installation. Blitzlog does not adopt it silently; migrate it explicitly or install into a different environment.",
-        data: { parameters: installed.map((parameter) => parameter.name) },
-      },
-      blocker: {
-        id: "config.existing",
-        title: "An existing Blitzlog installation was found",
-        detail,
-        phase: "preflight",
-        remediation:
-          "Blitzlog does not adopt an existing installation silently. Migrate it explicitly, or install into a different environment.",
-      },
-      warning: null,
+      checks: [
+        {
+          id: "config.existing",
+          title: "Existing Blitzlog configuration",
+          status: "fail",
+          detail,
+          phase: "preflight",
+          remediation:
+            "This account already holds a Blitzlog installation. Blitzlog does not adopt it silently; migrate it explicitly or install into a different environment.",
+          data: { parameters: installed.map((parameter) => parameter.name) },
+        },
+      ],
+      blockers: [
+        {
+          id: "config.existing",
+          title: "An existing Blitzlog installation was found",
+          detail,
+          phase: "preflight",
+          remediation:
+            "Blitzlog does not adopt an existing installation silently. Migrate it explicitly, or install into a different environment.",
+        },
+      ],
+      warnings: [],
     };
   }
 
   return {
-    check: {
-      id: "config.existing",
-      title: "Existing Blitzlog configuration",
-      status: "pass",
-      detail: `no Blitzlog parameters exist under ${names.ssmRoot}`,
-      phase: "preflight",
-      remediation: null,
-      data: { parameters: [] },
-    },
-    blocker: null,
-    warning: null,
+    checks: [
+      {
+        id: "config.existing",
+        title: "Existing Blitzlog configuration",
+        status: "pass",
+        detail: `no Blitzlog parameters exist under ${names.ssmRoot}`,
+        phase: "preflight",
+        remediation: null,
+        data: { parameters: [] },
+      },
+    ],
+    blockers: [],
+    warnings: [],
   };
 }
 
+/**
+ * Look for the agent image.
+ *
+ * The check never reports a pass. Nothing here can verify that an
+ * image is the Blitzlog agent image: the signed install manifest
+ * (issue #241) is the trust anchor, and until it exists an image whose
+ * NAME matches is a candidate, not a verified image.
+ */
 async function checkAgentImage(
   provider: InstallProvider,
   region: string,
-): Promise<{ check: CheckResult }> {
+): Promise<Outcome> {
+  let candidate: Awaited<ReturnType<InstallProvider["findAgentImageCandidate"]>> = null;
   try {
-    const image = await provider.resolveAgentImage(region);
-    if (image) {
-      return {
-        check: {
-          id: "image.agent",
-          title: "Agent image",
-          status: "pass",
-          detail: `found ${image.imageId}${image.name ? ` (${image.name})` : ""} in ${region}`,
-          phase: "machine-image",
-          remediation: null,
-          data: { imageId: image.imageId, name: image.name },
-        },
-      };
-    }
+    candidate = await provider.findAgentImageCandidate(region);
   } catch {
-    // Fall through to the planned check: not being able to list images
-    // is not a reason to fail the preflight.
+    // The image could not be listed. That is not a reason to fail the
+    // preflight: the manifest decides the image, not this check.
   }
+
   return {
-    check: {
-      id: "image.agent",
-      title: "Agent image",
-      status: "planned",
-      detail: `no agent image is published for ${region} yet; the release manifest names the image the install uses.`,
-      phase: "machine-image",
-      remediation: null,
-      data: { region },
-    },
+    checks: [
+      {
+        id: "image.agent",
+        title: "Agent image",
+        status: "planned",
+        detail: candidate
+          ? `found a candidate image ${candidate.imageId}${candidate.name ? ` (${candidate.name})` : ""} in ${region}, but it is not verified: the signed install manifest names the image the install uses.`
+          : `no agent image was found in ${region}; the signed install manifest names the image the install uses.`,
+        phase: "machine-image",
+        remediation: null,
+        data: candidate ? { candidateImageId: candidate.imageId, region } : { region },
+      },
+    ],
+    blockers: [],
+    warnings: [],
   };
 }
 

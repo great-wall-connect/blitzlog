@@ -12,29 +12,54 @@
  *
  * The SDK-backed implementation is at the bottom of this file. It is
  * the only place in the CLI that imports the AWS SDK.
+ *
+ * Every list call is PAGINATED. The contracts promise "every VPC",
+ * "every subnet"; an account with more than one page of results would
+ * otherwise get a false pass (a colliding resource on page 2 is not
+ * seen) or a false failure (a subnet on page 2 is not found).
  */
 
 import {
   DescribeImagesCommand,
+  type DescribeImagesCommandOutput,
   DescribeRegionsCommand,
+  type DescribeRegionsCommandOutput,
   DescribeRouteTablesCommand,
+  type DescribeRouteTablesCommandOutput,
   DescribeSecurityGroupsCommand,
+  type DescribeSecurityGroupsCommandOutput,
   DescribeSubnetsCommand,
+  type DescribeSubnetsCommandOutput,
   DescribeVpcsCommand,
+  type DescribeVpcsCommandOutput,
   EC2Client,
 } from "@aws-sdk/client-ec2";
-import { GetRoleCommand, IAMClient, ListRolesCommand } from "@aws-sdk/client-iam";
-import { GetFunctionCommand, LambdaClient, ListFunctionsCommand } from "@aws-sdk/client-lambda";
+import { GetRoleCommand, type GetRoleCommandOutput, IAMClient } from "@aws-sdk/client-iam";
+import { GetFunctionCommand, type GetFunctionCommandOutput, LambdaClient } from "@aws-sdk/client-lambda";
 import {
   GetBucketEncryptionCommand,
+  type GetBucketEncryptionCommandOutput,
   GetBucketVersioningCommand,
+  type GetBucketVersioningCommandOutput,
   HeadBucketCommand,
-  ListBucketsCommand,
+  type HeadBucketCommandOutput,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { DescribeParametersCommand, SSMClient } from "@aws-sdk/client-ssm";
-import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
-import { ApiGatewayV2Client, GetApisCommand } from "@aws-sdk/client-apigatewayv2";
+import {
+  DescribeParametersCommand,
+  type DescribeParametersCommandOutput,
+  SSMClient,
+} from "@aws-sdk/client-ssm";
+import {
+  GetCallerIdentityCommand,
+  type GetCallerIdentityCommandOutput,
+  STSClient,
+} from "@aws-sdk/client-sts";
+import {
+  ApiGatewayV2Client,
+  GetApisCommand,
+  type GetApisCommandOutput,
+} from "@aws-sdk/client-apigatewayv2";
 
 /**
  * Every AWS operation the read-only path may call, and the port method
@@ -56,15 +81,12 @@ export const READ_ONLY_AWS_OPERATIONS = {
   "ec2:DescribeRouteTables": "describeRouteTables",
   "ec2:DescribeImages": "describeImages",
   "ec2:DescribeSecurityGroups": "describeSecurityGroups",
-  "s3:ListBuckets": "listBuckets",
   "s3:HeadBucket": "headBucket",
   "s3:GetBucketVersioning": "getBucketVersioning",
   "s3:GetBucketEncryption": "getBucketEncryption",
   "ssm:DescribeParameters": "describeParameters",
   "iam:GetRole": "getRole",
-  "iam:ListRoles": "listRoles",
   "lambda:GetFunction": "getFunction",
-  "lambda:ListFunctions": "listFunctions",
   "apigateway:ListApis": "listApis",
 } as const;
 
@@ -132,10 +154,16 @@ export interface Ec2Port {
 }
 
 export interface S3Port {
-  listBuckets(): Promise<{ buckets: { name: string }[] }>;
   /** Resolves when the bucket exists and is accessible; rejects otherwise. */
   headBucket(args: { bucket: string }): Promise<void>;
   getBucketVersioning(args: { bucket: string }): Promise<{ status: string | null }>;
+  /**
+   * The bucket's default encryption.
+   *
+   * Resolves with a null algorithm when the bucket has no encryption
+   * configuration. AWS answers that case with an error, not an empty
+   * document, so the port normalises it.
+   */
   getBucketEncryption(args: { bucket: string }): Promise<{ algorithm: string | null }>;
 }
 
@@ -146,12 +174,10 @@ export interface SsmPort {
 
 export interface IamPort {
   getRole(args: { roleName: string }): Promise<{ arn: string } | null>;
-  listRoles(args: { pathPrefix?: string }): Promise<{ roles: { roleName: string; arn: string }[] }>;
 }
 
 export interface LambdaPort {
   getFunction(args: { functionName: string }): Promise<{ arn: string } | null>;
-  listFunctions(args: { prefix?: string }): Promise<{ functions: { functionName: string; arn: string }[] }>;
 }
 
 export interface ApiGatewayPort {
@@ -172,14 +198,72 @@ export interface AwsPorts {
 }
 
 /**
- * Build the real, SDK-backed ports.
+ * The SDK senders the ports use.
+ *
+ * Each one is the slice of an SDK client the read-only path touches.
+ * The real clients satisfy them, and a test can substitute its own —
+ * which is what makes pagination and the error normalisation testable
+ * without an AWS account.
+ */
+export interface StsSender {
+  send(command: GetCallerIdentityCommand): Promise<GetCallerIdentityCommandOutput>;
+}
+
+export interface Ec2Sender {
+  send(command: DescribeRegionsCommand): Promise<DescribeRegionsCommandOutput>;
+  send(command: DescribeVpcsCommand): Promise<DescribeVpcsCommandOutput>;
+  send(command: DescribeSubnetsCommand): Promise<DescribeSubnetsCommandOutput>;
+  send(command: DescribeRouteTablesCommand): Promise<DescribeRouteTablesCommandOutput>;
+  send(command: DescribeImagesCommand): Promise<DescribeImagesCommandOutput>;
+  send(command: DescribeSecurityGroupsCommand): Promise<DescribeSecurityGroupsCommandOutput>;
+}
+
+export interface S3Sender {
+  send(command: HeadBucketCommand): Promise<HeadBucketCommandOutput>;
+  send(command: GetBucketVersioningCommand): Promise<GetBucketVersioningCommandOutput>;
+  send(command: GetBucketEncryptionCommand): Promise<GetBucketEncryptionCommandOutput>;
+}
+
+export interface SsmSender {
+  send(command: DescribeParametersCommand): Promise<DescribeParametersCommandOutput>;
+}
+
+export interface IamSender {
+  send(command: GetRoleCommand): Promise<GetRoleCommandOutput>;
+}
+
+export interface LambdaSender {
+  send(command: GetFunctionCommand): Promise<GetFunctionCommandOutput>;
+}
+
+export interface ApiGatewaySender {
+  send(command: GetApisCommand): Promise<GetApisCommandOutput>;
+}
+
+/** The senders a test can substitute for the real SDK clients. */
+export interface AwsSenders {
+  readonly sts?: StsSender;
+  readonly ec2?: Ec2Sender;
+  readonly s3?: S3Sender;
+  readonly ssm?: SsmSender;
+  readonly iam?: IamSender;
+  readonly lambda?: LambdaSender;
+  readonly apigateway?: ApiGatewaySender;
+}
+
+/**
+ * Build the SDK-backed ports.
  *
  * The SDK clients are created lazily so that constructing a provider
  * never opens a connection, and `close()` is safe to call twice.
+ *
+ * A test can pass `senders` instead of letting the real clients be
+ * created; the ports then talk to the test's doubles.
  */
 export function createSdkPorts(options: {
   region: string;
   profile?: string | undefined;
+  senders?: AwsSenders | undefined;
 }): AwsPorts {
   const region = options.region;
   const profile = options.profile;
@@ -188,13 +272,24 @@ export function createSdkPorts(options: {
     ...(profile ? { profile } : {}),
   };
 
-  const sts = new STSClient(shared);
-  const ec2 = new EC2Client(shared);
-  const s3 = new S3Client(shared);
-  const ssm = new SSMClient(shared);
-  const iam = new IAMClient(shared);
-  const lambda = new LambdaClient(shared);
-  const apigateway = new ApiGatewayV2Client(shared);
+  const injected = options.senders ?? {};
+
+  // The real clients are created only when the caller did not supply a
+  // sender, and they are the only things `close()` destroys.
+  const destroyers: (() => void)[] = [];
+  const own = <T extends { destroy(): void }>(client: T): T => {
+    destroyers.push(() => client.destroy());
+    return client;
+  };
+
+  const sts: StsSender = injected.sts ?? own(new STSClient(shared));
+  const ec2: Ec2Sender = injected.ec2 ?? own(new EC2Client(shared));
+  const s3: S3Sender = injected.s3 ?? own(new S3Client(shared));
+  const ssm: SsmSender = injected.ssm ?? own(new SSMClient(shared));
+  const iam: IamSender = injected.iam ?? own(new IAMClient(shared));
+  const lambda: LambdaSender = injected.lambda ?? own(new LambdaClient(shared));
+  const apigateway: ApiGatewaySender =
+    injected.apigateway ?? own(new ApiGatewayV2Client(shared));
 
   return {
     sts: {
@@ -217,139 +312,184 @@ export function createSdkPorts(options: {
         };
       },
       async describeVpcs(args) {
-        const out = await ec2.send(new DescribeVpcsCommand({ VpcIds: args.vpcIds }));
-        return {
-          vpcs: (out.Vpcs ?? []).map((vpc) => ({
-            vpcId: vpc.VpcId ?? "",
-            name: vpc.Tags?.find((tag) => tag.Key === "Name")?.Value ?? null,
-            isDefault: vpc.IsDefault ?? false,
-            cidrBlock: vpc.CidrBlock ?? null,
-          })),
-        };
+        const vpcs: AwsVpc[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await ec2.send(
+            new DescribeVpcsCommand({ VpcIds: args.vpcIds, NextToken: nextToken }),
+          );
+          for (const vpc of out.Vpcs ?? []) {
+            vpcs.push({
+              vpcId: vpc.VpcId ?? "",
+              name: vpc.Tags?.find((tag) => tag.Key === "Name")?.Value ?? null,
+              isDefault: vpc.IsDefault ?? false,
+              cidrBlock: vpc.CidrBlock ?? null,
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { vpcs };
       },
       async describeSubnets(args) {
-        const out = await ec2.send(
-          new DescribeSubnetsCommand({
-            Filters: [{ Name: "vpc-id", Values: [args.vpcId] }],
-          }),
-        );
-        return {
-          subnets: (out.Subnets ?? []).map((subnet) => ({
-            subnetId: subnet.SubnetId ?? "",
-            vpcId: subnet.VpcId ?? "",
-            availabilityZone: subnet.AvailabilityZone ?? null,
-            cidrBlock: subnet.CidrBlock ?? null,
-            mapPublicIpOnLaunch: subnet.MapPublicIpOnLaunch ?? false,
-          })),
-        };
+        const subnets: AwsSubnet[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await ec2.send(
+            new DescribeSubnetsCommand({
+              Filters: [{ Name: "vpc-id", Values: [args.vpcId] }],
+              NextToken: nextToken,
+            }),
+          );
+          for (const subnet of out.Subnets ?? []) {
+            subnets.push({
+              subnetId: subnet.SubnetId ?? "",
+              vpcId: subnet.VpcId ?? "",
+              availabilityZone: subnet.AvailabilityZone ?? null,
+              cidrBlock: subnet.CidrBlock ?? null,
+              mapPublicIpOnLaunch: subnet.MapPublicIpOnLaunch ?? false,
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { subnets };
       },
       async describeRouteTables(args) {
-        const out = await ec2.send(
-          new DescribeRouteTablesCommand({
-            Filters: [{ Name: "vpc-id", Values: [args.vpcId] }],
-          }),
-        );
-        return {
-          routeTables: (out.RouteTables ?? []).map((table) => ({
-            routeTableId: table.RouteTableId ?? "",
-            isMain: table.Associations?.some((association) => association.Main) ?? false,
-            subnetIds: (table.Associations ?? [])
-              .map((association) => association.SubnetId)
-              .filter((id): id is string => typeof id === "string"),
-            hasInternetGateway: (table.Routes ?? []).some(
-              (route) =>
-                typeof route.GatewayId === "string" && route.GatewayId.startsWith("igw-"),
-            ),
-          })),
-        };
+        const routeTables: AwsRouteTable[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await ec2.send(
+            new DescribeRouteTablesCommand({
+              Filters: [{ Name: "vpc-id", Values: [args.vpcId] }],
+              NextToken: nextToken,
+            }),
+          );
+          for (const table of out.RouteTables ?? []) {
+            routeTables.push({
+              routeTableId: table.RouteTableId ?? "",
+              isMain: table.Associations?.some((association) => association.Main) ?? false,
+              subnetIds: (table.Associations ?? [])
+                .map((association) => association.SubnetId)
+                .filter((id): id is string => typeof id === "string"),
+              hasInternetGateway: (table.Routes ?? []).some(
+                (route) =>
+                  typeof route.GatewayId === "string" && route.GatewayId.startsWith("igw-"),
+              ),
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { routeTables };
       },
       async describeImages(args) {
+        const images: AwsImage[] = [];
         const filters = [
           ...(args.imageIds?.length ? [{ Name: "image-id", Values: args.imageIds }] : []),
           ...(args.names?.length ? [{ Name: "name", Values: args.names }] : []),
         ];
-        const out = await ec2.send(
-          new DescribeImagesCommand({
-            ImageIds: args.imageIds,
-            Filters: filters.length > 0 ? filters : undefined,
-          }),
-        );
-        return {
-          images: (out.Images ?? []).map((image) => ({
-            imageId: image.ImageId ?? "",
-            name: image.Name ?? null,
-            description: image.Description ?? null,
-            architecture: image.Architecture ?? null,
-            ownerId: image.OwnerId ?? null,
-            creationDate: image.CreationDate ?? null,
-          })),
-        };
+        let nextToken: string | undefined;
+        do {
+          const out = await ec2.send(
+            new DescribeImagesCommand({
+              ImageIds: args.imageIds,
+              Filters: filters.length > 0 ? filters : undefined,
+              NextToken: nextToken,
+            }),
+          );
+          for (const image of out.Images ?? []) {
+            images.push({
+              imageId: image.ImageId ?? "",
+              name: image.Name ?? null,
+              description: image.Description ?? null,
+              architecture: image.Architecture ?? null,
+              ownerId: image.OwnerId ?? null,
+              creationDate: image.CreationDate ?? null,
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { images };
       },
       async describeSecurityGroups(args) {
-        const out = await ec2.send(
-          new DescribeSecurityGroupsCommand({
-            Filters: args.groupNames?.length
-              ? [{ Name: "group-name", Values: args.groupNames }]
-              : undefined,
-          }),
-        );
-        return {
-          groups: (out.SecurityGroups ?? []).map((group) => ({
-            groupId: group.GroupId ?? "",
-            groupName: group.GroupName ?? "",
-            vpcId: group.VpcId ?? null,
-          })),
-        };
+        const groups: AwsSecurityGroup[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await ec2.send(
+            new DescribeSecurityGroupsCommand({
+              Filters: args.groupNames?.length
+                ? [{ Name: "group-name", Values: args.groupNames }]
+                : undefined,
+              NextToken: nextToken,
+            }),
+          );
+          for (const group of out.SecurityGroups ?? []) {
+            groups.push({
+              groupId: group.GroupId ?? "",
+              groupName: group.GroupName ?? "",
+              vpcId: group.VpcId ?? null,
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { groups };
       },
     },
     s3: {
-      async listBuckets() {
-        const out = await s3.send(new ListBucketsCommand({}));
-        return { buckets: (out.Buckets ?? []).map((bucket) => ({ name: bucket.Name ?? "" })) };
-      },
       async headBucket(args) {
         await s3.send(new HeadBucketCommand({ Bucket: args.bucket }));
       },
       async getBucketVersioning(args) {
-        const out = await s3.send(
-          new GetBucketVersioningCommand({ Bucket: args.bucket }),
-        );
+        const out = await s3.send(new GetBucketVersioningCommand({ Bucket: args.bucket }));
         return { status: out.Status ?? null };
       },
       async getBucketEncryption(args) {
-        const out = await s3.send(
-          new GetBucketEncryptionCommand({ Bucket: args.bucket }),
-        );
-        const rule = out.ServerSideEncryptionConfiguration?.Rules?.[0];
-        const defaultRule = rule?.ApplyServerSideEncryptionByDefault;
-        return {
-          algorithm:
-            defaultRule?.SSEAlgorithm ?? defaultRule?.SSEAlgorithm ?? null,
-        };
+        try {
+          const out = await s3.send(new GetBucketEncryptionCommand({ Bucket: args.bucket }));
+          const rule = out.ServerSideEncryptionConfiguration?.Rules?.[0];
+          return {
+            algorithm: rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ?? null,
+          };
+        } catch (error) {
+          // AWS answers "this bucket has no encryption configuration"
+          // with an error, not with an empty document. A bucket without
+          // encryption is a thing the preflight must be able to REPORT,
+          // so it is normalised into a null algorithm here rather than
+          // thrown.
+          if (isNoEncryptionConfiguration(error)) {
+            return { algorithm: null };
+          }
+          throw error;
+        }
       },
     },
     ssm: {
       async describeParameters(args) {
-        const out = await ssm.send(
-          new DescribeParametersCommand({
-            ParameterFilters: [
-              {
-                Key: "Name",
-                Option: args.exact ? "Equals" : "BeginsWith",
-                Values: [args.path],
-              },
-            ],
-          }),
-        );
-        return {
-          parameters: (out.Parameters ?? []).map((parameter) => ({
-            name: parameter.Name ?? "",
-            type: parameter.Type ?? "String",
-            lastModified: parameter.LastModifiedDate
-              ? parameter.LastModifiedDate.toISOString()
-              : null,
-          })),
-        };
+        const parameters: AwsParameter[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await ssm.send(
+            new DescribeParametersCommand({
+              ParameterFilters: [
+                {
+                  Key: "Name",
+                  Option: args.exact ? "Equals" : "BeginsWith",
+                  Values: [args.path],
+                },
+              ],
+              NextToken: nextToken,
+            }),
+          );
+          for (const parameter of out.Parameters ?? []) {
+            parameters.push({
+              name: parameter.Name ?? "",
+              type: parameter.Type ?? "String",
+              lastModified: parameter.LastModifiedDate
+                ? parameter.LastModifiedDate.toISOString()
+                : null,
+            });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { parameters };
       },
     },
     iam: {
@@ -363,15 +503,6 @@ export function createSdkPorts(options: {
           }
           throw error;
         }
-      },
-      async listRoles(args) {
-        const out = await iam.send(new ListRolesCommand({ PathPrefix: args.pathPrefix }));
-        return {
-          roles: (out.Roles ?? []).map((role) => ({
-            roleName: role.RoleName ?? "",
-            arn: role.Arn ?? "",
-          })),
-        };
       },
     },
     lambda: {
@@ -389,31 +520,27 @@ export function createSdkPorts(options: {
           throw error;
         }
       },
-      async listFunctions(args) {
-        const out = await lambda.send(new ListFunctionsCommand({ FunctionVersion: "ALL" }));
-        return {
-          functions: (out.Functions ?? [])
-            .filter((fn) => !args.prefix || fn.FunctionName?.startsWith(args.prefix))
-            .map((fn) => ({ functionName: fn.FunctionName ?? "", arn: fn.FunctionArn ?? "" })),
-        };
-      },
     },
     apigateway: {
       async listApis() {
-        const out = await apigateway.send(new GetApisCommand({}));
-        return {
-          apis: (out.Items ?? []).map((api) => ({ apiId: api.ApiId ?? "", name: api.Name ?? "" })),
-        };
+        const apis: { apiId: string; name: string }[] = [];
+        let nextToken: string | undefined;
+        do {
+          const out = await apigateway.send(new GetApisCommand({ NextToken: nextToken }));
+          for (const api of out.Items ?? []) {
+            apis.push({ apiId: api.ApiId ?? "", name: api.Name ?? "" });
+          }
+          nextToken = out.NextToken;
+        } while (nextToken);
+        return { apis };
       },
     },
     close() {
-      sts.destroy();
-      ec2.destroy();
-      s3.destroy();
-      ssm.destroy();
-      iam.destroy();
-      lambda.destroy();
-      apigateway.destroy();
+      // Only the clients this function created are destroyed. An
+      // injected sender belongs to the caller.
+      for (const destroy of destroyers) {
+        destroy();
+      }
     },
   };
 }
@@ -429,5 +556,22 @@ function isNotFound(error: unknown): boolean {
     haystack.includes("not found") ||
     haystack.includes("resourcenotfoundexception") ||
     haystack.includes("nosuchbucket")
+  );
+}
+
+/**
+ * Whether an SDK error means "this bucket has no encryption
+ * configuration".
+ *
+ * The error is a 404 with a specific code, and it means "nothing is
+ * configured" — not "the request failed".
+ */
+function isNoEncryptionConfiguration(error: unknown): boolean {
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : String(error);
+  const haystack = `${name} ${message}`.toLowerCase();
+  return (
+    haystack.includes("serversideencryptionconfigurationnotfounderror") ||
+    haystack.includes("server side encryption configuration does not exist")
   );
 }

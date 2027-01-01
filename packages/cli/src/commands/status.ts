@@ -8,11 +8,16 @@
  * the status cross-checks the record against the cloud, and says so
  * plainly when it cannot: a resource whose presence could not be
  * determined is reported as "not checked", never as "gone".
+ *
+ * The cloud is checked in the RECORD's provider and region, not the
+ * CLI's defaults. A record written for `eu-west-1` must be checked in
+ * `eu-west-1`, or every resource looks missing.
  */
 
 import { buildEnvelope, toRecordView } from "../protocol/envelope.ts";
 import type { BlitzlogEnvelope, CheckResult, Finding } from "../protocol/types.ts";
 import { PHASE_IDS } from "../phases.ts";
+import { isProviderName } from "../providers/index.ts";
 import type { InstallationRecord } from "../record.ts";
 import type { CommandContext } from "./context.ts";
 
@@ -20,7 +25,7 @@ export async function runStatus(
   context: CommandContext,
   installationId?: string,
 ): Promise<BlitzlogEnvelope> {
-  const { provider, store, options } = context;
+  const { store, options } = context;
 
   const record = installationId
     ? await store.read(installationId)
@@ -66,26 +71,56 @@ export async function runStatus(
   }
 
   const presence = new Map<string, boolean>();
+  const warnings: Finding[] = [];
   let cloudReachable = true;
-  for (const resource of record.resources) {
+
+  const created = record.resources.filter((resource) => resource.state === "created");
+
+  if (!isProviderName(record.provider)) {
+    // The record names a provider this CLI cannot talk to yet. Say so
+    // rather than checking the wrong cloud.
+    cloudReachable = false;
+    warnings.push({
+      id: "record.provider.unsupported",
+      title: "The installation's provider is not supported by this CLI",
+      detail: `The record names the provider "${record.provider}", which this version cannot check.`,
+      phase: null,
+      remediation: "Use a version of the CLI that supports that provider.",
+    });
+  } else {
+    const provider = context.createProvider({
+      provider: record.provider,
+      region: record.region,
+      profile: options.profile,
+    });
     try {
-      presence.set(
-        `${resource.kind}:${resource.id}`,
-        await provider.resourceExists(resource),
-      );
-    } catch {
-      // The cloud could not be reached for this resource. Leave it
-      // unchecked rather than calling it missing.
-      cloudReachable = false;
+      for (const resource of created) {
+        try {
+          presence.set(
+            `${resource.kind}:${resource.id}`,
+            await provider.resourceExists(resource),
+          );
+        } catch {
+          // The cloud could not be reached for this resource. Leave it
+          // unchecked rather than calling it missing.
+          cloudReachable = false;
+        }
+      }
+    } finally {
+      await provider.close?.();
     }
   }
 
   const view = toRecordView(record, presence);
-  const missing = view.resources.filter((resource) => resource.present === false);
-  const unchecked = view.resources.filter((resource) => resource.present === null);
+  const missing = view.resources.filter(
+    (resource) => resource.state === "created" && resource.present === false,
+  );
+  const unchecked = view.resources.filter(
+    (resource) => resource.state === "created" && resource.present === null,
+  );
+  const planned = view.resources.filter((resource) => resource.state === "planned");
 
   const checks: CheckResult[] = [];
-  const warnings: Finding[] = [];
 
   checks.push({
     id: "record.phases",
@@ -108,16 +143,18 @@ export async function runStatus(
             .join(", ")}`
         : unchecked.length > 0
           ? `${unchecked.length} resource(s) could not be checked because the cloud could not be reached`
-          : `all ${view.resources.length} recorded resource(s) are present`,
+          : created.length === 0
+            ? `no resource has been created yet; ${planned.length} are still planned`
+            : `all ${created.length} created resource(s) are present`,
     phase: null,
     remediation:
       missing.length > 0
         ? "The installation has drifted from its record. Re-run the install, or investigate before changing anything."
         : null,
-    data: { missing: missing.map((resource) => resource.id) },
+    data: { missing: missing.map((resource) => resource.id), planned: planned.length },
   });
 
-  if (!cloudReachable) {
+  if (!cloudReachable && isProviderName(record.provider)) {
     warnings.push({
       id: "record.resources.unreachable",
       title: "The cloud could not be reached",

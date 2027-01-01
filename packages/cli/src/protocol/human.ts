@@ -81,12 +81,14 @@ export function renderHuman(envelope: BlitzlogEnvelope): string {
     if (installation.resources.length > 0) {
       lines.push("  Resources:");
       for (const resource of installation.resources) {
-        const presence =
-          resource.present === null
-            ? "not checked"
-            : resource.present
-              ? "present"
-              : "MISSING";
+        let presence: string;
+        if (resource.state === "planned") {
+          presence = "planned";
+        } else if (resource.present === null) {
+          presence = "not checked";
+        } else {
+          presence = resource.present ? "present" : "MISSING";
+        }
         lines.push(`    ${presence.padEnd(11)} ${resource.kind} ${resource.name ?? resource.id}`);
       }
     }

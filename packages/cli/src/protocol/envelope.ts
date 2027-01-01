@@ -161,7 +161,9 @@ export function toRecordView(
       id: resource.id,
       name: resource.name,
       phase: resource.phase,
-      present: presence.get(`${resource.kind}:${resource.id}`) ?? null,
+      state: resource.state,
+      present:
+        resource.state === "planned" ? null : (presence.get(`${resource.kind}:${resource.id}`) ?? null),
     })),
   };
 }

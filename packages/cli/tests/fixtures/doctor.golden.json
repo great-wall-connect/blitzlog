@@ -107,7 +107,8 @@
         "subnetId": "subnet-0123456789abcdef0",
         "availabilityZone": "ap-east-1a",
         "isPublic": true,
-        "publicSubnetCount": 1
+        "mapPublicIpOnLaunch": true,
+        "usableSubnetCount": 1
       }
     },
     {
@@ -147,7 +148,7 @@
       "id": "image.agent",
       "title": "Agent image",
       "status": "planned",
-      "detail": "no agent image is published for ap-east-1 yet; the release manifest names the image the install uses.",
+      "detail": "no agent image was found in ap-east-1; the signed install manifest names the image the install uses.",
       "phase": "machine-image",
       "remediation": null,
       "data": {

@@ -2,17 +2,19 @@
  * The install plan.
  *
  * The plan is a description of what an installation WOULD do. It
- * creates nothing, changes nothing and writes nothing.
+ * creates nothing, changes nothing.
  *
  * It has to answer three questions for the operator:
  *
  *   1. What would be created? Every resource is named, with the phase
- *      that creates it.
+ *      that creates it. The inventory mirrors what the Terraform
+ *      stacks actually create, so the operator can see the whole
+ *      footprint before approving it.
  *   2. What would it cost, and what does it risk? The disclosure is
  *      never empty, and it never promises a cap the platform does not
  *      enforce.
  *   3. What do I run? The plan ends with the exact command the
- *      operator runs themselves.
+ *      operator runs themselves, carrying every choice they made.
  */
 
 import type { PhaseId, PhaseStatus } from "../phases.ts";
@@ -24,6 +26,7 @@ import type {
   PlannedStep,
 } from "../protocol/types.ts";
 import type { AwsResourceNames } from "../naming.ts";
+import type { GlobalOptions } from "../commands/context.ts";
 import type { PreflightResult } from "../preflight/checks.ts";
 
 export interface PlanInput {
@@ -36,6 +39,7 @@ export interface PlanInput {
   readonly stateBucket: string;
   readonly names: AwsResourceNames;
   readonly preflight: PreflightResult;
+  readonly options: GlobalOptions;
   readonly createdAt?: string;
 }
 
@@ -50,14 +54,23 @@ export interface PlanInput {
 export function buildInstallPlan(input: PlanInput): InstallPlan {
   const names = input.names;
   const blocked = input.preflight.blockers.length > 0;
+  const stateBucketExists =
+    input.preflight.checks.find((check) => check.id === "state.bucket")?.data.exists === true;
 
   const resources: PlannedResource[] = [
     {
       kind: "terraform-state",
       name: input.stateBucket,
       phase: "bootstrap",
-      action: "create",
+      action: stateBucketExists ? "reuse" : "create",
       detail: "The S3 bucket that holds the Terraform state. It must exist before Terraform initialises.",
+    },
+    {
+      kind: "s3-bucket",
+      name: names.agentLogsBucket,
+      phase: "bootstrap",
+      action: "create",
+      detail: "The shared bucket holding the agent logs and the session archives.",
     },
     {
       kind: "s3-bucket",
@@ -81,6 +94,13 @@ export function buildInstallPlan(input: PlanInput): InstallPlan {
       detail: "The HTTP API in front of the webhook handler.",
     },
     {
+      kind: "cloudwatch-log-group",
+      name: names.lambdaLogGroup,
+      phase: "core-deploy",
+      action: "create",
+      detail: "The log group the webhook handler writes to.",
+    },
+    {
       kind: "iam-role",
       name: names.lambdaRole,
       phase: "core-deploy",
@@ -102,12 +122,49 @@ export function buildInstallPlan(input: PlanInput): InstallPlan {
       detail: "The role the scheduler assumes.",
     },
     {
+      kind: "iam-instance-profile",
+      name: names.ec2AgentProfile,
+      phase: "core-deploy",
+      action: "create",
+      detail: "The instance profile that carries the agent role.",
+    },
+    {
       kind: "ec2-security-group",
       name: names.agentSecurityGroup,
       phase: "core-deploy",
       action: "create",
       detail: "The security group on the agent instance.",
     },
+    {
+      kind: "sqs-queue",
+      name: names.lambdaDlq,
+      phase: "core-deploy",
+      action: "create",
+      detail: "The dead-letter queue in front of the webhook handler.",
+    },
+    {
+      kind: "sns-topic",
+      name: names.alertsTopic,
+      phase: "core-deploy",
+      action: "create",
+      detail: "The topic the CloudWatch alarm publishes to.",
+    },
+    {
+      kind: "cloudwatch-alarm",
+      name: names.lambdaErrorsAlarm,
+      phase: "core-deploy",
+      action: "create",
+      detail: "The alarm on the webhook handler's error count.",
+    },
+    ...names.ssmParameters.map(
+      (parameter): PlannedResource => ({
+        kind: "ssm-parameter",
+        name: parameter,
+        phase: "core-deploy",
+        action: "create",
+        detail: "A parameter the deployment reads. The secret ones are written to the secret store, never through Terraform.",
+      }),
+    ),
     {
       kind: "ec2-image",
       name: "blitzlog-agent",
@@ -174,7 +231,8 @@ export function buildInstallPlan(input: PlanInput): InstallPlan {
     ],
     "core-deploy": [
       {
-        description: "Apply the core stack: the webhook API, the handler, the roles and the scheduler.",
+        description:
+          "Apply the core stack: the webhook API, the handler, the roles, the instance profile, the scheduler and the alarms.",
         operatorRequired: true,
       },
     ],
@@ -259,12 +317,12 @@ export function buildInstallPlan(input: PlanInput): InstallPlan {
  */
 function buildCostAndRisk(input: PlanInput): string[] {
   const disclosure = [
-    "This plan creates billable AWS resources: a Lambda function, an HTTP API, three IAM roles, a security group and S3 buckets.",
+    "This plan creates billable AWS resources: a Lambda function, an HTTP API, three IAM roles, an instance profile, a security group, a dead-letter queue, an SNS topic and a CloudWatch alarm.",
     "The agent runs on an EC2 spot instance. The plan does not create it, but the installation does, and it keeps running until it is stopped.",
     "Blitzlog enforces no run-length or spend cap on AWS: the agent instance can run until someone stops it, and nothing in this plan bounds the cost. (Issue #200 is open.)",
-    "The installation needs permission to create IAM roles, S3 buckets, Lambda functions, API Gateways and EC2 images in this account.",
+    "The installation needs permission to create IAM roles, S3 buckets, Lambda functions, API Gateways, SQS queues, SNS topics, CloudWatch alarms and EC2 images in this account.",
     "Secrets are written to the cloud secret store as encrypted parameters. They never pass through a Terraform variable, the Terraform state, a process argument or a log line.",
-    "This plan creates nothing. It is a description of what the install would do, and the operator runs the install themselves.",
+    "This plan creates nothing in the cloud. It is a description of what the install would do, and the operator runs the install themselves.",
   ];
   if (input.targetRepository) {
     disclosure.push(
@@ -280,14 +338,36 @@ function buildCostAndRisk(input: PlanInput): string[] {
  * The plan ends here. The mutating flow is operator-run by design: it
  * creates billable resources and writes credentials, so it is never
  * started by an agent.
+ *
+ * The command carries EVERY choice the operator made, so that running
+ * it reproduces the installation this plan describes. A command that
+ * dropped the repository or the subnet would install something other
+ * than what was planned.
  */
 function buildOperatorCommand(input: PlanInput): string {
-  return [
+  const options = input.options;
+  const parts = [
     "npx @blitzlog/cli install",
     "--continue",
     `--installation ${input.installationId}`,
     `--provider ${input.provider}`,
     `--region ${input.region}`,
     `--environment ${input.environment}`,
-  ].join(" ");
+  ];
+  if (options.targetRepository) {
+    parts.push(`--repo ${options.targetRepository}`);
+  }
+  if (options.vpcId) {
+    parts.push(`--vpc-id ${options.vpcId}`);
+  }
+  if (options.subnetId) {
+    parts.push(`--subnet-id ${options.subnetId}`);
+  }
+  parts.push(`--state-bucket ${options.stateBucket}`);
+  parts.push(`--agent-logs-bucket ${options.agentLogsBucket}`);
+  parts.push(`--stt-models-bucket ${options.sttModelsBucket}`);
+  if (options.profile) {
+    parts.push(`--profile ${options.profile}`);
+  }
+  return parts.join(" ");
 }

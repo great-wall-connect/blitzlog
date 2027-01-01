@@ -22,8 +22,20 @@ function aRecord(overrides: Partial<InstallationRecord> = {}): InstallationRecor
       targetRepository: "great-wall-connect/blitzlog",
     },
     resources: [
-      { kind: "lambda-function", id: "blitzlog-dev-handler", name: "blitzlog-dev-handler", phase: "core-deploy" },
-      { kind: "s3-bucket", id: "gwc-infra-tf-state", name: "gwc-infra-tf-state", phase: "bootstrap" },
+      {
+        kind: "lambda-function",
+        id: "blitzlog-dev-handler",
+        name: "blitzlog-dev-handler",
+        phase: "core-deploy",
+        state: "created",
+      },
+      {
+        kind: "s3-bucket",
+        id: "gwc-infra-tf-state",
+        name: "gwc-infra-tf-state",
+        phase: "bootstrap",
+        state: "created",
+      },
     ],
   });
   return { ...base, ...overrides };
@@ -100,6 +112,70 @@ describe("status", () => {
     assert.equal(missing?.[0]?.id, "gwc-infra-tf-state");
   });
 
+  it("does not call a resource that is only planned a drift", async () => {
+    // A plan records the resources it WOULD create. They do not exist
+    // yet, and their absence is not drift.
+    const record = aRecord({
+      resources: [
+        {
+          kind: "lambda-function",
+          id: "blitzlog-dev-handler",
+          name: "blitzlog-dev-handler",
+          phase: "core-deploy",
+          state: "planned",
+        },
+      ],
+    });
+    const provider = new FakeProvider();
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+    });
+
+    const envelope = await runStatus(context);
+
+    assert.equal(envelope.blockers.length, 0, "a planned resource is not drift");
+    const resource = envelope.installation?.resources[0];
+    assert.equal(resource?.state, "planned");
+    assert.equal(resource?.present, null);
+    assert.ok(
+      !provider.calls.some((call) => call.startsWith("resourceExists")),
+      "a planned resource is not looked up in the cloud",
+    );
+  });
+
+  it("checks the cloud in the record's region, not the cli default", async () => {
+    const record = aRecord({ region: "eu-west-1" });
+    const selections: { region: string }[] = [];
+    const provider = new FakeProvider();
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+      options: { region: "ap-east-1" },
+    });
+
+    const withSpy: typeof context = {
+      ...context,
+      createProvider: (selection) => {
+        selections.push({ region: selection.region });
+        return provider;
+      },
+    };
+
+    const envelope = await runStatus(withSpy);
+
+    assert.deepEqual(selections, [{ region: "eu-west-1" }]);
+    assert.equal(envelope.region, "eu-west-1");
+  });
+
   it("says a resource is unchecked, not missing, when the cloud cannot be reached", async () => {
     const record = aRecord();
     const provider = new FakeProvider();
@@ -120,6 +196,26 @@ describe("status", () => {
     assert.equal(missing?.length, 0, "an unreachable cloud is not a missing resource");
     assert.equal(unchecked?.length, 2);
     assert.ok(envelope.warnings.some((warning) => warning.id === "record.resources.unreachable"));
+  });
+
+  it("does not check the cloud when the record names a provider this cli cannot talk to", async () => {
+    const record = aRecord({ provider: "alicloud" });
+    const provider = new FakeProvider();
+    const context = makeContext({
+      provider,
+      store: {
+        read: async () => record,
+        list: async () => [record],
+        write: async () => undefined,
+      },
+    });
+
+    const envelope = await runStatus(context);
+
+    assert.ok(
+      envelope.warnings.some((warning) => warning.id === "record.provider.unsupported"),
+    );
+    assert.ok(!provider.calls.some((call) => call.startsWith("resourceExists")));
   });
 
   it("finds the installation by id when one is named", async () => {

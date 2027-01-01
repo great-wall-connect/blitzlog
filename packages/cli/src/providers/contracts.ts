@@ -65,11 +65,24 @@ export interface SubnetSummary {
   /**
    * True when the subnet's route table sends traffic to an internet
    * gateway — that is what "public subnet" means for an instance that
-   * has to reach the internet and be reachable by the webhook.
+   * has to reach the internet.
    */
   readonly isPublic: boolean;
   /** True when instances launched here get a public IP address. */
   readonly mapPublicIpOnLaunch: boolean;
+  /**
+   * True when an agent instance launched here can actually reach the
+   * internet.
+   *
+   * Both conditions are needed: the route table must reach an internet
+   * gateway, AND the subnet must assign a public IP on launch. The
+   * agent is launched with `RunInstances` and no network interface, so
+   * it gets its public address from the subnet's
+   * `MapPublicIpOnLaunch` setting and nothing else. A subnet with a
+   * route to the gateway but `MapPublicIpOnLaunch=false` produces an
+   * instance that cannot reach GitHub.
+   */
+  readonly usableForAgent: boolean;
 }
 
 export interface NetworkProvider {
@@ -110,7 +123,17 @@ export interface SecretStoreProvider {
  */
 export interface BucketSummary {
   readonly name: string;
+  /** False when no bucket of that name exists. */
   readonly exists: boolean;
+  /**
+   * False when the bucket exists but these credentials cannot read it.
+   *
+   * A bucket owned by another account answers HeadBucket with 403. The
+   * name is taken either way, so the preflight has to be able to tell
+   * "you cannot have this name" apart from "this is yours and it is
+   * fine".
+   */
+  readonly accessible: boolean;
   /** `Enabled`, `Suspended` or null when the bucket does not exist. */
   readonly versioning: string | null;
   /** The default server-side encryption algorithm, or null. */
@@ -134,13 +157,19 @@ export interface ImageSummary {
 
 export interface ImageProvider {
   /**
-   * Find the agent image available in a region.
+   * Find an image that LOOKS like the agent image in a region.
    *
-   * Returns null when the region has no agent image yet — the release
-   * publishes public AMIs per region (issue #241), and a region that
-   * is not covered is a blocker, not a crash.
+   * The result is a CANDIDATE, not a verified image. Nothing here
+   * checks the owner, the signature or the manifest, so a caller must
+   * not report it as the agent image it will use. The signed install
+   * manifest (issue #241) is the trust anchor; until it exists, the
+   * only honest answer is "this image looks right, and here is why we
+   * cannot yet prove it is".
+   *
+   * Returns null when the region has no candidate — a region the
+   * release does not cover is a blocker, not a crash.
    */
-  resolveAgentImage(region: string): Promise<ImageSummary | null>;
+  findAgentImageCandidate(region: string): Promise<ImageSummary | null>;
   /** One image by id, or null when it does not exist. */
   describeImage(imageId: string): Promise<ImageSummary | null>;
 }
@@ -228,7 +257,14 @@ export function classifyProviderError(error: unknown): ProviderErrorCode {
   ) {
     return "no-credentials";
   }
-  if (haystack.includes("accessdenied") || haystack.includes("access denied") || haystack.includes("not authorized")) {
+  if (
+    haystack.includes("accessdenied") ||
+    haystack.includes("access denied") ||
+    haystack.includes("not authorized") ||
+    // S3 answers HeadBucket on a bucket owned by another account with
+    // a bare "Forbidden".
+    haystack.includes("forbidden")
+  ) {
     return "denied";
   }
   if (haystack.includes("throttling") || haystack.includes("serviceunavailable") || haystack.includes("timeout")) {

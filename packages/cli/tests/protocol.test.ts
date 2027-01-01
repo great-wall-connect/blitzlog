@@ -194,6 +194,56 @@ describe("the CLI's output streams", () => {
     assert.match(stderr, /unknown command: nonsense/);
   });
 
+  it("writes a json document even when the arguments do not parse", async () => {
+    // The README promises that stdout is JSON in --json mode. A usage
+    // error must not break that promise.
+    let stdout = "";
+    let stderr = "";
+    const context = makeContext({ provider: new FakeProvider(), runner: healthyRunner() });
+
+    const exitCode = await main(
+      ["doctor", "--json", "--bad-option"],
+      {
+        stdout: (text) => {
+          stdout += text;
+        },
+        stderr: (text) => {
+          stderr += text;
+        },
+      },
+      { createContext: () => context },
+    );
+
+    assert.equal(exitCode, 2);
+    const parsed = JSON.parse(stdout) as {
+      schemaVersion: string;
+      error: { code: string; message: string };
+    };
+    assert.equal(parsed.schemaVersion, "1.0");
+    assert.equal(parsed.error.code, "cli-error");
+    assert.match(parsed.error.message, /bad-option/);
+    assert.ok(stderr.length > 0, "the human message still goes to stderr");
+  });
+
+  it("redacts a credential that reaches an error message", async () => {
+    let stdout = "";
+    const context = makeContext({ provider: new FakeProvider(), runner: healthyRunner() });
+
+    await main(
+      ["doctor", "--json", "--repo", "not a repository"],
+      {
+        stdout: (text) => {
+          stdout += text;
+        },
+        stderr: () => undefined,
+      },
+      { createContext: () => context },
+    );
+
+    assert.ok(!stdout.includes("ghp_"));
+    assert.ok(!stdout.includes("AKIA"));
+  });
+
   it("refuses to perform the install, and says how to plan it", async () => {
     let stdout = "";
     let stderr = "";
@@ -214,6 +264,30 @@ describe("the CLI's output streams", () => {
 
     assert.equal(exitCode, 2);
     assert.match(stderr, /install --plan/);
+    assert.equal(stdout, "");
+  });
+
+  it("refuses the mutating flow with a clear message rather than an unknown option", async () => {
+    let stdout = "";
+    let stderr = "";
+    const context = makeContext({ provider: new FakeProvider(), runner: healthyRunner() });
+
+    const exitCode = await main(
+      ["install", "--continue", "--installation", "blz-abc"],
+      {
+        stdout: (text) => {
+          stdout += text;
+        },
+        stderr: (text) => {
+          stderr += text;
+        },
+      },
+      { createContext: () => context },
+    );
+
+    assert.equal(exitCode, 2);
+    assert.match(stderr, /mutating flow is not part of this release/);
+    assert.doesNotMatch(stderr, /unknown option/);
     assert.equal(stdout, "");
   });
 });

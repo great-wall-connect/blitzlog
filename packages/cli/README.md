@@ -53,7 +53,8 @@ blitzlog status --json
 | --- | --- | --- |
 | `--json` | off | Write the protocol document to stdout. Diagnostics go to stderr. |
 | `--plan` | off | Produce the plan instead of performing the install. |
-| `--record` | off | Keep the install record the plan produced. |
+| `--continue` | off | Continue an installation. The mutating flow (#242). |
+| `--no-record` | off | Do not keep the install record the plan produced. |
 | `--installation <id>` | most recent | The installation to report on. |
 | `--provider <name>` | `aws` | The cloud provider. |
 | `--region <name>` | `ap-east-1` | The region. |
@@ -61,8 +62,10 @@ blitzlog status --json
 | `--environment <name>` | `dev` | The environment (`dev` or `prod`). |
 | `--repo <owner/name>` | none | The repository the agent serves. |
 | `--state-bucket <name>` | `gwc-infra-tf-state` | The Terraform state bucket. |
+| `--agent-logs-bucket <name>` | `gwc-blitzlog-agent-logs` | The shared agent-logs bucket. |
+| `--stt-models-bucket <name>` | `gwc-blitzlog-stt-models` | The shared speech-to-text models bucket. |
 | `--vpc-id <id>` | the default VPC | The VPC to use. |
-| `--subnet-id <id>` | the first public subnet | The subnet to use. |
+| `--subnet-id <id>` | the first usable subnet | The subnet to use. |
 
 ### Exit codes
 
@@ -132,6 +135,11 @@ One entry per check the command ran.
 `planned` means the check **cannot run yet** — it depends on a later
 phase. A planned check is reported, never dropped: a check that
 silently disappears is indistinguishable from a check that passed.
+
+`skipped` means the check could not run because an EARLIER check
+already established that it cannot: with no AWS credentials, the cloud
+checks are skipped with the reason, rather than each one failing with
+the same error.
 
 ### `blockers` and `warnings`
 
@@ -251,14 +259,22 @@ status and the cloud resources it created.
 - No API key, GitHub private key, webhook secret, token or generated
   secret value may ever be in it. `write()` **refuses** a record that
   contains one rather than trusting the caller to have been careful.
+- `install --plan` writes it by default: it is how the operator's
+  choices survive into the install (#242). `--no-record` opts out.
+- A record distinguishes a resource that EXISTS from one that is only
+  PLANNED. A fresh plan lists resources that do not exist yet;
+  recording them as existing would make `status` report a brand new
+  installation as drifted.
 - The record is a convenience. The cloud resources and the Terraform
   state remain the source of truth; `status` reads the record and then
-  checks the cloud against it.
+  checks the cloud against it — in the RECORD's provider and region,
+  not the CLI's defaults.
 
 ## The read-only guarantee
 
-`doctor`, `install --plan` and `status` never mutate anything. That is
-enforced in three places, and tested in `tests/read-only.test.ts`:
+`doctor`, `install --plan` and `status` never mutate anything IN THE
+CLOUD. That is enforced in three places, and tested in
+`tests/read-only.test.ts`:
 
 1. **The provider contracts cannot express a mutation.** There is no
    `create`, `put` or `delete` in `src/providers/contracts.ts`.
@@ -268,6 +284,10 @@ enforced in three places, and tested in `tests/read-only.test.ts`:
    verb — so the allowlist cannot quietly grow a `CreateBucket`.
 3. **The command runner records every process it starts.** The read-only
    path may only run `terraform version` and `git --version`.
+
+Locally, `doctor` and `status` write no file at all. `install --plan`
+writes exactly one thing: the local, non-secret install record, and
+only when the operator has not passed `--no-record`.
 
 Secrets never appear in the JSON output, the readable output, the
 install record or an error message. See `src/protocol/redact.ts` and
@@ -290,6 +310,9 @@ npm run test:pack   # npm pack + install in a clean directory (slow)
 
 The test suite needs no AWS account, no network and no credentials:
 the provider, the command runner and the record store are all injected.
+The AWS ports are tested through injected SDK senders
+(`tests/aws-ports.test.ts`), which is how the pagination and the
+error normalisation are covered.
 
 ## Licence
 

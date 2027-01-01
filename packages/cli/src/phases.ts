@@ -142,12 +142,6 @@ export const PHASE_METADATA: Readonly<Record<PhaseId, PhaseMetadata>> = {
   },
 };
 
-/** Every phase, in order, with its metadata. */
-export const PHASES: readonly { id: PhaseId; metadata: PhaseMetadata }[] = PHASE_IDS.map((id) => ({
-  id,
-  metadata: PHASE_METADATA[id],
-}));
-
 /**
  * The phases that create resources, in order. Used by the plan builder
  * to list what an install would create.

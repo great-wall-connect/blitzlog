@@ -30,7 +30,7 @@ describe("argument parsing", () => {
       "install",
       "--plan",
       "--json",
-      "--record",
+      "--no-record",
       "--region",
       "eu-west-1",
       "--profile",
@@ -41,6 +41,10 @@ describe("argument parsing", () => {
       "great-wall-connect/blitzlog",
       "--state-bucket",
       "my-state",
+      "--agent-logs-bucket",
+      "my-logs",
+      "--stt-models-bucket",
+      "my-models",
       "--vpc-id",
       "vpc-1",
       "--subnet-id",
@@ -51,14 +55,31 @@ describe("argument parsing", () => {
     assert.equal(args.command, "install");
     assert.equal(args.plan, true);
     assert.equal(args.json, true);
-    assert.equal(args.record, true);
+    assert.equal(args.record, false);
     assert.equal(args.region, "eu-west-1");
     assert.equal(args.profile, "terraform");
     assert.equal(args.environment, "prod");
     assert.equal(args.targetRepository, "great-wall-connect/blitzlog");
     assert.equal(args.stateBucket, "my-state");
+    assert.equal(args.agentLogsBucket, "my-logs");
+    assert.equal(args.sttModelsBucket, "my-models");
     assert.equal(args.vpcId, "vpc-1");
     assert.equal(args.subnetId, "subnet-1");
+    assert.equal(args.installation, "blz-abc");
+  });
+
+  it("keeps the install record unless the operator opts out", () => {
+    assert.equal(parseArgs(["install", "--plan"]).record, true);
+    assert.equal(parseArgs(["install", "--plan", "--no-record"]).record, false);
+  });
+
+  it("accepts the continue flag the operator handoff uses", () => {
+    // The plan hands the operator `install --continue ...`. The flag
+    // has to parse, or the handoff command would fail with "unknown
+    // option" instead of a clear refusal.
+    const args = parseArgs(["install", "--continue", "--installation", "blz-abc"]);
+    assert.equal(args.command, "install");
+    assert.equal(args.continue, true);
     assert.equal(args.installation, "blz-abc");
   });
 

@@ -19,7 +19,7 @@
  */
 
 import type { PhaseId, PhaseStatus } from "../phases.ts";
-import type { ResourceKind } from "../resources.ts";
+import type { ResourceKind, ResourceState } from "../resources.ts";
 
 /**
  * The version of the JSON envelope.
@@ -253,6 +253,12 @@ export interface InstallationRecordView {
     readonly id: string;
     readonly name: string | null;
     readonly phase: string;
+    /** Whether the resource has been created yet. */
+    readonly state: ResourceState;
+    /**
+     * Whether the resource still exists. Null when it could not be
+     * determined — which is not the same as "gone".
+     */
     readonly present: boolean | null;
   }[];
 }

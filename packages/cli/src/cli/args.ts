@@ -8,7 +8,14 @@
 
 import { parseArgs as parseNodeArgs } from "node:util";
 
-import { DEFAULT_REGION, DEFAULT_STATE_BUCKET, ENVIRONMENTS } from "../naming.ts";
+import {
+  DEFAULT_AGENT_LOGS_BUCKET,
+  DEFAULT_REGION,
+  DEFAULT_STATE_BUCKET,
+  DEFAULT_STT_MODELS_BUCKET,
+  ENVIRONMENTS,
+  isEnvironment,
+} from "../naming.ts";
 import { isProviderName, SUPPORTED_PROVIDERS, type ProviderName } from "../providers/index.ts";
 import { CliError } from "./errors.ts";
 
@@ -20,7 +27,9 @@ export interface ParsedArgs {
   readonly json: boolean;
   /** `--plan`: produce the plan instead of performing the install. */
   readonly plan: boolean;
-  /** `--record`: keep the install record the plan produced. */
+  /** `--continue`: resume an installation. The mutating flow. */
+  readonly continue: boolean;
+  /** Whether the install record is kept. Off with `--no-record`. */
   readonly record: boolean;
   /** The installation to report on. */
   readonly installation: string | undefined;
@@ -30,6 +39,8 @@ export interface ParsedArgs {
   readonly environment: string;
   readonly targetRepository: string | null;
   readonly stateBucket: string;
+  readonly agentLogsBucket: string;
+  readonly sttModelsBucket: string;
   readonly vpcId: string | undefined;
   readonly subnetId: string | undefined;
 }
@@ -37,7 +48,8 @@ export interface ParsedArgs {
 const OPTIONS = {
   json: { type: "boolean", default: false },
   plan: { type: "boolean", default: false },
-  record: { type: "boolean", default: false },
+  continue: { type: "boolean", default: false },
+  "no-record": { type: "boolean", default: false },
   installation: { type: "string" },
   provider: { type: "string" },
   region: { type: "string" },
@@ -45,6 +57,8 @@ const OPTIONS = {
   environment: { type: "string" },
   repo: { type: "string" },
   "state-bucket": { type: "string" },
+  "agent-logs-bucket": { type: "string" },
+  "stt-models-bucket": { type: "string" },
   "vpc-id": { type: "string" },
   "subnet-id": { type: "string" },
   help: { type: "boolean", default: false },
@@ -74,6 +88,17 @@ function parseOrThrow(argv: readonly string[]) {
   }
 }
 
+/**
+ * Whether the caller asked for JSON output.
+ *
+ * Checked before the arguments are parsed, so that a usage error still
+ * produces a JSON document on stdout. The README promises that stdout
+ * is JSON in `--json` mode; a bad option must not break that promise.
+ */
+export function wantsJson(argv: readonly string[]): boolean {
+  return argv.includes("--json");
+}
+
 /** Parse the command line. Throws a `CliError` on bad input. */
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   const parsed = parseOrThrow(argv);
@@ -85,7 +110,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     command: "help",
     json: values.json,
     plan: values.plan,
-    record: values.record,
+    continue: values.continue,
+    record: !values["no-record"],
     installation: values.installation,
     provider: "aws",
     region: values.region ?? DEFAULT_REGION,
@@ -93,6 +119,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     environment: values.environment ?? "dev",
     targetRepository: values.repo ?? null,
     stateBucket: values["state-bucket"] ?? DEFAULT_STATE_BUCKET,
+    agentLogsBucket: values["agent-logs-bucket"] ?? DEFAULT_AGENT_LOGS_BUCKET,
+    sttModelsBucket: values["stt-models-bucket"] ?? DEFAULT_STT_MODELS_BUCKET,
     vpcId: values["vpc-id"],
     subnetId: values["subnet-id"],
   });
@@ -127,7 +155,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   }
 
   const environment = values.environment ?? "dev";
-  if (!ENVIRONMENTS.includes(environment as (typeof ENVIRONMENTS)[number])) {
+  if (!isEnvironment(environment)) {
     throw new CliError(
       `unknown environment: ${environment} (supported: ${ENVIRONMENTS.join(", ")})`,
     );
@@ -148,6 +176,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     environment,
     targetRepository,
     stateBucket: values["state-bucket"] ?? DEFAULT_STATE_BUCKET,
+    agentLogsBucket: values["agent-logs-bucket"] ?? DEFAULT_AGENT_LOGS_BUCKET,
+    sttModelsBucket: values["stt-models-bucket"] ?? DEFAULT_STT_MODELS_BUCKET,
     vpcId: values["vpc-id"],
     subnetId: values["subnet-id"],
   };
@@ -159,13 +189,14 @@ export function helpText(): string {
 
 Usage:
   blitzlog doctor [options]        Inspect the machine, the account and the region.
-  blitzlog install --plan [options] Produce the install plan. Creates nothing.
+  blitzlog install --plan [options] Produce the install plan. Creates nothing in the cloud.
   blitzlog status [options]        Report a recorded installation.
 
 Options:
   --json                   Write the protocol document to stdout. Diagnostics go to stderr.
   --plan                   Produce the plan instead of performing the install.
-  --record                 Keep the install record the plan produced.
+  --continue               Continue an installation. The mutating flow.
+  --no-record              Do not keep the install record the plan produced.
   --installation <id>      The installation to report on.
   --provider <name>        The cloud provider (aws).
   --region <name>          The region (default ${DEFAULT_REGION}).
@@ -173,6 +204,8 @@ Options:
   --environment <name>     The environment (${ENVIRONMENTS.join(", ")}).
   --repo <owner/name>      The repository the agent serves.
   --state-bucket <name>    The Terraform state bucket (default ${DEFAULT_STATE_BUCKET}).
+  --agent-logs-bucket <name>  The shared agent-logs bucket (default ${DEFAULT_AGENT_LOGS_BUCKET}).
+  --stt-models-bucket <name>  The shared speech-to-text models bucket (default ${DEFAULT_STT_MODELS_BUCKET}).
   --vpc-id <id>            The VPC to use.
   --subnet-id <id>         The subnet to use.
   --version                Print the version.

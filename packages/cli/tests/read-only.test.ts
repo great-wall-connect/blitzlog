@@ -162,10 +162,6 @@ class RecordingPorts implements AwsPorts {
   };
 
   readonly s3 = {
-    listBuckets: async () => {
-      this.calls.push("s3.listBuckets");
-      return { buckets: [] };
-    },
     headBucket: async () => {
       this.calls.push("s3.headBucket");
       throw Object.assign(new Error("NotFound"), { name: "NotFound" });
@@ -192,20 +188,12 @@ class RecordingPorts implements AwsPorts {
       this.calls.push("iam.getRole");
       return null;
     },
-    listRoles: async () => {
-      this.calls.push("iam.listRoles");
-      return { roles: [] };
-    },
   };
 
   readonly lambda = {
     getFunction: async () => {
       this.calls.push("lambda.getFunction");
       return null;
-    },
-    listFunctions: async () => {
-      this.calls.push("lambda.listFunctions");
-      return { functions: [] };
     },
   };
 
@@ -243,7 +231,7 @@ describe("the read-only invariant", () => {
     await provider.listParameters("/blitzlog/dev");
     await provider.describeParameter("/blitzlog/dev/github-app/id");
     await provider.describeBucket("gwc-infra-tf-state");
-    await provider.resolveAgentImage("ap-east-1");
+    await provider.findAgentImageCandidate("ap-east-1");
     await provider.describeImage("ami-1");
     await provider.findResource("lambda-function", "blitzlog-dev-handler");
     await provider.findResource("iam-role", "blitzlog-dev-lambda-role");
@@ -257,6 +245,7 @@ describe("the read-only invariant", () => {
       id: "arn:aws:lambda:::function:x",
       name: "blitzlog-dev-handler",
       phase: "core-deploy",
+      state: "created",
     });
 
     const allowedOperations = new Set(Object.keys(READ_ONLY_AWS_OPERATIONS));
@@ -347,7 +336,7 @@ describe("the read-only invariant", () => {
     }
   });
 
-  it("doctor, install --plan and status write no file", async () => {
+  it("doctor and status write no file at all", async () => {
     const directory = await mkdtemp(join(tmpdir(), "blitzlog-readonly-"));
     const previous = process.env.BLITZLOG_STATE_DIR;
     process.env.BLITZLOG_STATE_DIR = directory;
@@ -360,7 +349,6 @@ describe("the read-only invariant", () => {
       });
 
       await runDoctor(context);
-      await runInstallPlan(context);
       await runStatus(context);
 
       const entries = await readdir(directory);
@@ -371,6 +359,38 @@ describe("the read-only invariant", () => {
       } else {
         process.env.BLITZLOG_STATE_DIR = previous;
       }
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("install --plan writes only the local record, and no record when asked not to", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "blitzlog-readonly-"));
+    try {
+      const store = new FileRecordStore(directory);
+      const context = makeContext({
+        provider: new FakeProvider(),
+        runner: healthyRunner(),
+        store,
+        options: { record: false },
+      });
+
+      await runInstallPlan(context);
+      assert.deepEqual(await readdir(directory), [], "--no-record writes nothing");
+
+      const withRecord = makeContext({
+        provider: new FakeProvider(),
+        runner: healthyRunner(),
+        store: new FileRecordStore(directory),
+      });
+      await runInstallPlan(withRecord);
+
+      // The only thing written is the local install record. The cloud
+      // is untouched — the AWS operation recording above is what
+      // proves that, and the record is the operator's own choices.
+      const entries = await readdir(directory);
+      assert.equal(entries.length, 1);
+      assert.match(entries[0] ?? "", /^blz-[0-9a-f]{16}\.json$/);
+    } finally {
       await rm(directory, { recursive: true, force: true });
     }
   });

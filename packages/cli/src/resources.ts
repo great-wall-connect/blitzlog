@@ -12,11 +12,16 @@
 export const RESOURCE_KINDS = [
   "s3-bucket",
   "iam-role",
+  "iam-instance-profile",
   "lambda-function",
   "api-gateway",
   "ec2-image",
   "ec2-security-group",
   "ssm-parameter",
+  "sqs-queue",
+  "sns-topic",
+  "cloudwatch-alarm",
+  "cloudwatch-log-group",
   "terraform-state",
 ] as const;
 
@@ -27,11 +32,22 @@ export function isResourceKind(value: string): value is ResourceKind {
 }
 
 /**
+ * Whether a resource has been created yet.
+ *
+ * A plan lists resources that do not exist. A record that called them
+ * "created" would make `status` report a brand new installation as
+ * drifted, so the two states are kept apart.
+ */
+export const RESOURCE_STATES = ["planned", "created"] as const;
+
+export type ResourceState = (typeof RESOURCE_STATES)[number];
+
+/**
  * A reference to a resource an installation created or will create.
  *
- * Only identifying information is stored: an id, a name and an optional
- * ARN. No credential, no endpoint that embeds a key, no generated
- * secret value.
+ * Only identifying information is stored: an id, a name and a phase.
+ * No credential, no endpoint that embeds a key, no generated secret
+ * value.
  */
 export interface ResourceReference {
   readonly kind: ResourceKind;
@@ -41,4 +57,6 @@ export interface ResourceReference {
   readonly name: string | null;
   /** The phase that owns the resource. */
   readonly phase: string;
+  /** Whether the resource exists yet. */
+  readonly state: ResourceState;
 }

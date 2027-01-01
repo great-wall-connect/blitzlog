@@ -81,6 +81,7 @@ export {
   type ImageSummary,
   type InstallProvider,
   type NetworkProvider,
+  type ObjectStoreProvider,
   type ParameterSummary,
   type SecretStoreProvider,
   type SubnetSummary,
@@ -97,8 +98,16 @@ export { AwsProvider } from "./providers/aws/provider.ts";
 export {
   createSdkPorts,
   READ_ONLY_AWS_OPERATIONS,
+  type ApiGatewaySender,
   type AwsOperation,
   type AwsPorts,
+  type AwsSenders,
+  type Ec2Sender,
+  type IamSender,
+  type LambdaSender,
+  type S3Sender,
+  type SsmSender,
+  type StsSender,
 } from "./providers/aws/ports.ts";
 
 export {
@@ -120,18 +129,24 @@ export {
 } from "./runners/command.ts";
 
 export {
+  awsInstallationMarkerParameters,
   awsResourceNames,
+  DEFAULT_AGENT_LOGS_BUCKET,
   DEFAULT_REGION,
   DEFAULT_STATE_BUCKET,
+  DEFAULT_STT_MODELS_BUCKET,
   ENVIRONMENTS,
+  isEnvironment,
   type AwsResourceNames,
   type Environment,
 } from "./naming.ts";
 export {
   isResourceKind,
   RESOURCE_KINDS,
+  RESOURCE_STATES,
   type ResourceKind,
   type ResourceReference,
+  type ResourceState,
 } from "./resources.ts";
 
 export { CLI_NAME, CLI_VERSION } from "./version.ts";

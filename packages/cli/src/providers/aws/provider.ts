@@ -133,13 +133,18 @@ export class AwsProvider implements InstallProvider {
 
     return subnets.subnets.map((subnet) => {
       const table = bySubnet.get(subnet.subnetId) ?? mainTable;
+      const isPublic = table?.hasInternetGateway ?? false;
       return {
         subnetId: subnet.subnetId,
         vpcId: subnet.vpcId,
         availabilityZone: subnet.availabilityZone ?? "",
         cidrBlock: subnet.cidrBlock ?? "",
-        isPublic: table?.hasInternetGateway ?? false,
+        isPublic,
         mapPublicIpOnLaunch: subnet.mapPublicIpOnLaunch,
+        // The agent is launched without a network interface, so it
+        // depends on the subnet for its public address. A route to the
+        // gateway is not enough on its own.
+        usableForAgent: isPublic && subnet.mapPublicIpOnLaunch,
       };
     });
   }
@@ -179,12 +184,12 @@ export class AwsProvider implements InstallProvider {
       await this.read("s3:HeadBucket", () => this.ports.s3.headBucket({ bucket: name }));
     } catch (error) {
       if (isNotFoundError(error)) {
-        return { name, exists: false, versioning: null, encryption: null };
+        return { name, exists: false, accessible: false, versioning: null, encryption: null };
       }
       if (isDeniedError(error)) {
         // The bucket exists but belongs to somebody else. Its
         // configuration is not readable, and it is not usable either.
-        return { name, exists: true, versioning: null, encryption: null };
+        return { name, exists: true, accessible: false, versioning: null, encryption: null };
       }
       throw error;
     }
@@ -201,6 +206,7 @@ export class AwsProvider implements InstallProvider {
     return {
       name,
       exists: true,
+      accessible: true,
       versioning: versioning.status,
       encryption: encryption.algorithm,
     };
@@ -208,7 +214,7 @@ export class AwsProvider implements InstallProvider {
 
   // --- images ---------------------------------------------------------
 
-  async resolveAgentImage(region: string): Promise<ImageSummary | null> {
+  async findAgentImageCandidate(region: string): Promise<ImageSummary | null> {
     const result = await this.read("ec2:DescribeImages", () =>
       this.ports.ec2.describeImages({ names: [`${AGENT_IMAGE_NAME_PREFIX}-*`] }),
     );
@@ -289,7 +295,7 @@ export class AwsProvider implements InstallProvider {
   private async findBucket(name: string, kind: ResourceKind): Promise<ResourceReference | null> {
     try {
       await this.read("s3:HeadBucket", () => this.ports.s3.headBucket({ bucket: name }));
-      return { kind, id: name, name, phase: "bootstrap" };
+      return { kind, id: name, name, phase: "bootstrap", state: "created" };
     } catch (error) {
       if (isNotFoundError(error)) {
         return null;
@@ -298,7 +304,7 @@ export class AwsProvider implements InstallProvider {
       // somebody else. The name is taken either way, which is exactly
       // what a collision check needs to know.
       if (isDeniedError(error)) {
-        return { kind, id: name, name, phase: "bootstrap" };
+        return { kind, id: name, name, phase: "bootstrap", state: "created" };
       }
       throw error;
     }
@@ -309,7 +315,7 @@ export class AwsProvider implements InstallProvider {
     if (!role) {
       return null;
     }
-    return { kind: "iam-role", id: role.arn, name, phase: "core-deploy" };
+    return { kind: "iam-role", id: role.arn, name, phase: "core-deploy", state: "created" };
   }
 
   private async findFunction(name: string): Promise<ResourceReference | null> {
@@ -319,7 +325,7 @@ export class AwsProvider implements InstallProvider {
     if (!fn) {
       return null;
     }
-    return { kind: "lambda-function", id: fn.arn, name, phase: "core-deploy" };
+    return { kind: "lambda-function", id: fn.arn, name, phase: "core-deploy", state: "created" };
   }
 
   private async findImage(name: string): Promise<ResourceReference | null> {
@@ -330,7 +336,7 @@ export class AwsProvider implements InstallProvider {
     if (!image) {
       return null;
     }
-    return { kind: "ec2-image", id: image.imageId, name, phase: "machine-image" };
+    return { kind: "ec2-image", id: image.imageId, name, phase: "machine-image", state: "created" };
   }
 
   private async findSecurityGroup(name: string): Promise<ResourceReference | null> {
@@ -341,7 +347,7 @@ export class AwsProvider implements InstallProvider {
     if (!group) {
       return null;
     }
-    return { kind: "ec2-security-group", id: group.groupId, name, phase: "core-deploy" };
+    return { kind: "ec2-security-group", id: group.groupId, name, phase: "core-deploy", state: "created" };
   }
 
   private async findParameter(name: string): Promise<ResourceReference | null> {
@@ -349,7 +355,7 @@ export class AwsProvider implements InstallProvider {
     if (!parameter) {
       return null;
     }
-    return { kind: "ssm-parameter", id: parameter.name, name, phase: "core-deploy" };
+    return { kind: "ssm-parameter", id: parameter.name, name, phase: "core-deploy", state: "created" };
   }
 
   private async findApi(name: string): Promise<ResourceReference | null> {
@@ -358,7 +364,7 @@ export class AwsProvider implements InstallProvider {
     if (!api) {
       return null;
     }
-    return { kind: "api-gateway", id: api.apiId, name, phase: "core-deploy" };
+    return { kind: "api-gateway", id: api.apiId, name, phase: "core-deploy", state: "created" };
   }
 
   // --- internals ------------------------------------------------------
