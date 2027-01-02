@@ -162,6 +162,11 @@ runtime, it shrinks to ~30 lines:
   caller-chosen tag. The only gate is an **image-size gate** (2 GB max).
   There is **no Trivy / vulnerability gate** — an earlier version of
   this document claimed one; see issue #164.
+  The image is also **run** here, under the production hardening flags:
+  the smoke test (toolchain, plugins, writable paths) and two
+  end-to-end tests — one proving the plugins fire, one proving the
+  agent can work under the permission policy (see [the agent's
+  permission policy](#the-agents-permission-policy)).
 - **`.github/workflows/release.yml`** — the release pipeline. Builds +
   pushes the agent image and bakes a corresponding AMI (pr-test → dev
   AMI, release → prod AMI). Replaces what was previously a separate
@@ -207,6 +212,99 @@ runtime, it shrinks to ~30 lines:
 - **Per-launch rollback**: `aws ssm delete-parameter --name
   /blitzlog/<env>/agent-ami-id-docker-<family>` falls back to the
   upstream minimal AMI.
+
+### The agent's permission policy
+
+OpenCode 2's `permissions` array is the agent's whole policy: the rules
+are ordered and the **last** match wins, and a permission that matches
+nothing resolves to `ask`. The entrypoint renders the array into
+`$HOME/.config/opencode/opencode.json`
+(`packages/images/agent/entrypoint.sh`, `opencode_permissions`).
+
+That matters because the agent runs **unattended**. There is nobody to
+answer a permission prompt, so an `ask` is not a question — it is an
+auto-rejected tool call: the agent loses the path it was working on and
+stops. The run for issue #241 downloaded a signing certificate into
+`/tmp`, was auto-rejected on the `external_directory` permission, and
+then exited 0 having changed nothing.
+
+So the array states the posture instead of inheriting it:
+
+| Permission | Effect | Why |
+| --- | --- | --- |
+| `read`, `glob`, `grep`, `edit`, `shell`, `webfetch`, `websearch`, `subagent` | allow on `*` | the agent's toolkit |
+| `external_directory` | allow on `/tmp/*` | the container's scratch space — a tmpfs that holds no host state and dies with the container |
+| `question` | deny | the container has no interactive form channel; a denial is a crisp error, a prompt is a hang |
+
+The `external_directory` rule is deliberately narrow. The alternative —
+`opencode run --auto`, whose hidden aliases are `--yolo` and
+`--dangerously-skip-permissions` — approves every permission that is
+not explicitly denied, which is broader than this needs and hides the
+rules that are still missing.
+
+#### The two OpenCode versions do not share a config dialect
+
+The rule above matters more on one version than on the other, and the
+two versions do not agree on how a policy is written:
+
+| | OpenCode 1 | OpenCode 2 |
+| --- | --- | --- |
+| the policy | the `permission` **map** | the `permissions` **array** |
+| `external_directory` by default | **asks** for every path outside `/tmp/opencode` | allows everything |
+| reads a config carrying the other shape | **refuses it**: "V2 permissions are not supported by OpenCode V1" | migrates the V1 map, the V1 `agent` block and the V1 `provider` block |
+
+So on OpenCode 2 the rule *states* the posture — the built-in agent
+rules allow everything — while on OpenCode 1 it is what stops the ask.
+The run for issue #241 was on **OpenCode 1**: its log carries OpenCode
+1's rejection message ("The user rejected permission to use this
+specific tool call."), and `/tmp` is not in OpenCode 1's whitelist,
+which covers `/tmp/opencode` — opencode's own scratch dir, not the
+container's.
+
+The image ships OpenCode 2, so the shipped config stays V2-native.
+The end-to-end test renders the **same** policy in OpenCode 1's
+dialect and runs a real OpenCode 1 session against it (the CLI is
+installed by the test — it is not in the image), then runs a control
+session with the `external_directory` rule removed and asserts that
+OpenCode 1 *refuses* the call. Without that control the OpenCode 1 leg
+would pass on OpenCode 1's own behaviour rather than on the policy.
+
+Two gates keep the policy honest:
+
+- `tests/test_entrypoint_model_config.py` renders the config and
+  evaluates the rules the way OpenCode does — the last match wins, and
+  an unmatched permission is `ask`. It fails if any permission is left
+  undecided.
+- `tests/test_opencode_v1_dialect.py` pins the OpenCode 1 rendering:
+  the same decisions, the same order, and — against OpenCode 1's own
+  defaults — the scratch space allowed where the defaults alone ask.
+- `packages/images/agent/permission-e2e-test.sh` runs a real session
+  (against a mock provider on loopback) in which the model writes a
+  file under `/tmp`, reads it back and downloads one — the exact shape
+  of the call that was refused. The run must not ask for a permission
+  at any point, on either version. CI runs it on every image build.
+
+### A run that produced nothing is a failure
+
+`opencode run` exits 0 even when the agent did nothing at all, and the
+host used to read that as a clean run: the final autosave created a
+branch at the unchanged base commit and the instance was terminated as
+if the work had been done.
+
+The autonomous path now measures the run's **output** instead:
+
+- a run that produced **no commit of the agent's own** and opened **no
+  PR** is a failed run — the exit code is non-zero, the log names the
+  reason, and the issue gets a comment saying so;
+- a run that committed but opened no PR is a warning, not a failure;
+- the autosave checkpoints (the periodic plugin's and the final save's)
+  are not counted as the agent's output: they capture what the agent
+  left uncommitted, so counting them would hide the very failure this
+  measures.
+
+The commits that count are the ones made **during the run**. An agent
+that branches off another base brings that base's history with it, and
+those commits are older than the run.
 
 ## Security: the container boundary
 

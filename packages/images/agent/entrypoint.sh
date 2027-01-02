@@ -421,6 +421,21 @@ local_llm_fallback="${LOCAL_LLM_FALLBACK:-closed}"
 # `question` is denied: it is a V2-only tool (V1 had no equivalent) and
 # the container has no interactive form channel to answer it. Denying it
 # keeps the V1 behaviour and turns "wait forever" into a crisp error.
+#
+# `external_directory` is ALLOWED for the container's scratch space
+# (`/tmp/*`) and only there. It is the one permission whose absence
+# cost a whole run: opencode asks before a tool touches a path outside
+# the project, and an unattended run has nobody to answer — the CLI
+# auto-rejects the call, the agent loses the path it was working on
+# and stops (issue #241: a run that downloaded a signing certificate
+# into /tmp, was auto-rejected, and exited 0 having changed nothing).
+#
+# The rule is deliberately narrow. The alternative — `--auto`, whose
+# hidden aliases are `--yolo` and `--dangerously-skip-permissions` —
+# approves every permission that is not explicitly denied, which is
+# broader than this needs and hides the rules that are still missing.
+# `/tmp` is the container's own tmpfs, so allowing it costs nothing:
+# it holds no host state and dies with the container.
 opencode_permissions='[
     { "action": "read", "resource": "*", "effect": "allow" },
     { "action": "glob", "resource": "*", "effect": "allow" },
@@ -430,6 +445,7 @@ opencode_permissions='[
     { "action": "webfetch", "resource": "*", "effect": "allow" },
     { "action": "websearch", "resource": "*", "effect": "allow" },
     { "action": "subagent", "resource": "*", "effect": "allow" },
+    { "action": "external_directory", "resource": "/tmp/*", "effect": "allow" },
     { "action": "question", "resource": "*", "effect": "deny" }
   ]'
 
@@ -895,6 +911,20 @@ if [ "$MODE" = "autonomous" ]; then
     git clone "https://github.com/${REPO}.git" repo
     cd repo
 
+    # The commit the agent starts from, and the time it started.
+    #
+    # Both answer the same question — "did the agent make anything?" —
+    # from the repository rather than from the agent's own account of
+    # what it did. The base commit is what the tree is compared
+    # against; the epoch is what separates the commits the agent made
+    # during the run from the ones it inherited. An agent that branches
+    # off another base (issue #241 branched off `epic/install`) brings
+    # that base's history with it, and those commits are older than
+    # the run — they are not the agent's output.
+    BASE_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
+    CLONE_EPOCH=$(date +%s)
+    log "Base commit: ${BASE_COMMIT:-unknown} (epoch ${CLONE_EPOCH})"
+
     # Project-side bootstrap (mirrors the current _install_toolchain_script)
     if [ -f mise.toml ] || [ -f .tool-versions ]; then
         install_mise
@@ -967,6 +997,99 @@ if [ "$MODE" = "autonomous" ]; then
         log "PR open for ${CURRENT_BRANCH}; WIP fully captured, skipping final autosave"
     fi
     # --- End final WIP save ---------------------------------------------
+
+    # --- Did the run deliver anything? --------------------------------
+    #
+    # Issue #250: `opencode run` exits 0 even when the agent did
+    # nothing at all, and the host read that as a clean run — the
+    # final autosave created a branch at the unchanged base commit
+    # and the instance was terminated as if the work had been done.
+    # Issue #241 is the proof: the agent was auto-rejected on a
+    # permission prompt that nobody could answer, gave up, and the run
+    # "succeeded" with no commit and no PR.
+    #
+    # So the run's OUTPUT is measured, not its exit code. A run that
+    # produced no commit of the agent's own and opened no PR is a
+    # FAILED run: the reason is named in the log, on the issue, and in
+    # the exit code the host sees.
+    #
+    # The commits the agent made are the ones made DURING the run.
+    # The autosave checkpoints (the periodic plugin's and the final
+    # save's) commit what the agent left uncommitted, so they carry
+    # the agent's work without being its output — counting them would
+    # turn "the agent did nothing" into "the agent committed
+    # something" and hide the very failure this measures.
+    AGENT_COMMITS=0
+    if [ -n "$BASE_COMMIT" ] && [ -n "$CLONE_EPOCH" ]; then
+        AGENT_COMMITS=$(git log --since="@$CLONE_EPOCH" --all --format='%s' 2>/dev/null \
+            | awk '!/^autosave: / { n++ } END { print n + 0 }') || AGENT_COMMITS=0
+    fi
+
+    # A PR is the deliverable (see AGENTS.md): the agent opens it from
+    # the branch it worked on. Every local branch is checked, not just
+    # the current one — an agent that worked on a branch and left it
+    # behind still delivered.
+    PR_FOUND=false
+    for branch in $(git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null); do
+        [ -n "$branch" ] || continue
+        if gh pr view "$branch" >/dev/null 2>&1; then
+            PR_FOUND=true
+            break
+        fi
+    done
+
+    if [ "$AGENT_COMMITS" -gt 0 ] && [ "$PR_FOUND" = "false" ]; then
+        # The work exists but nothing was proposed for review. The
+        # issue's bar for a FAILED run is "no commit AND no PR", so
+        # this is a warning rather than a failure — but it is still
+        # not a clean success, and the operator has to see it.
+        log "WARN: the agent committed $AGENT_COMMITS commit(s) but opened no PR — the work is on autosave/issue-${ISSUE_TAG:-unknown}, not up for review"
+    fi
+
+    if [ "$AGENT_COMMITS" -eq 0 ] && [ "$PR_FOUND" = "false" ]; then
+        # The reason, in the operator's words. The run log names the
+        # tool calls that were refused: in an unattended run a refused
+        # call is not something the agent can route around, it is the
+        # end of its path (issue #241).
+        REJECTED=$(grep -c "auto-rejecting" /var/log/blitzlog/opencode-run.log 2>/dev/null) || REJECTED=0
+        REJECTED_DETAIL=$(grep -m 1 "permission requested:" /var/log/blitzlog/opencode-run.log 2>/dev/null \
+            | sed 's/.*permission requested: //; s/; auto-rejecting.*//') || REJECTED_DETAIL=""
+        REASON="the agent produced no commit and opened no PR"
+        if [ "${REJECTED:-0}" -gt 0 ]; then
+            REASON="$REASON; ${REJECTED} permission prompt(s) were auto-rejected because nobody is there to answer them"
+            if [ -n "$REJECTED_DETAIL" ]; then
+                REASON="$REASON ($REJECTED_DETAIL)"
+            fi
+        fi
+        if [ -n "$WIP" ]; then
+            REASON="$REASON; the agent's uncommitted work was preserved on autosave/issue-${ISSUE_TAG:-unknown}"
+        fi
+        log "FATAL: the autonomous run delivered nothing — $REASON"
+        log "FATAL: the run log is /var/log/blitzlog/opencode-run.log; the agent's own summary is in the session archive"
+
+        # The operator looks at the issue, not at the run log: say it
+        # there. A comment that cannot be posted is logged and does not
+        # mask the failure itself.
+        if [ -n "${ISSUE_NUMBER:-}" ]; then
+            COMMENT="The autonomous run for this issue **failed**: ${REASON}.
+
+- branch: \`${CURRENT_BRANCH:-unknown}\`
+- commits by the agent: ${AGENT_COMMITS}
+- pull request: none
+- opencode exit code: ${EXIT}
+- run log: \`opencode-run.log\` in the run's S3 log prefix
+
+Nothing was delivered, so there is no PR to review. If the agent left work behind it is preserved on \`autosave/issue-${ISSUE_TAG:-unknown}\`."
+            gh issue comment "$ISSUE_NUMBER" --body "$COMMENT" >/dev/null 2>&1 \
+                || log "WARN: could not comment on issue #${ISSUE_NUMBER} — the failure is in the log and in the exit code"
+        fi
+
+        # The host reads the exit code: 0 here means "the agent did
+        # nothing", which is not a success.
+        if [ "$EXIT" -eq 0 ]; then
+            EXIT=1
+        fi
+    fi
 
     exit "$EXIT"
 else
