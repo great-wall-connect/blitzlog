@@ -33,6 +33,7 @@ DOCKERFILE = os.path.join(AGENT_DIR, "Dockerfile")
 SMOKE_TEST = os.path.join(AGENT_DIR, "smoke-test.sh")
 INSTALLER = os.path.join(AGENT_DIR, "install-opencode-plugins.sh")
 SHUTDOWN_HELPER = os.path.join(AGENT_DIR, "assisted-shutdown.sh")
+PERMISSION_E2E_TEST = os.path.join(AGENT_DIR, "permission-e2e-test.sh")
 WATCHDOGS = (
     os.path.join(
         REPO_ROOT, "infra", "aws", "packer", "scripts-docker-ubuntu", "watchdog.sh"
@@ -454,6 +455,72 @@ class TestGeneratedConfigIsV2Native(unittest.TestCase):
         self.assertIn(
             '"action": "question", "resource": "*", "effect": "deny"', self.text
         )
+
+
+class TestThePermissionPolicyIsProvenAtRuntime(unittest.TestCase):
+    """The permission policy has to hold at runtime, not only in the
+    source (issue #250).
+
+    A permission with no rule resolves to `ask`, and an unattended run
+    has nobody to answer it: the CLI auto-rejects the tool call, the
+    agent loses its path, and the run ends having changed nothing.
+    The end-to-end test is what proves the scratch space is usable —
+    the model writes a file under /tmp, reads it back and downloads
+    one, and the run must not ask for a permission at any point.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = _read(PERMISSION_E2E_TEST)
+        cls.workflow = _read(
+            os.path.join(REPO_ROOT, ".github", "workflows", "docker-images.yml")
+        )
+
+    def test_the_script_ships_with_the_image_sources(self):
+        self.assertTrue(
+            os.path.exists(PERMISSION_E2E_TEST),
+            "the permission end-to-end script must exist — the config "
+            "test can only prove what the entrypoint renders, not that "
+            "the agent can use it",
+        )
+
+    def test_ci_runs_it(self):
+        self.assertIn(
+            "permission-e2e-test.sh",
+            self.workflow,
+            "CI must run the permission end-to-end check — it is the only "
+            "thing that catches a policy the agent cannot work under",
+        )
+
+    def test_the_permissions_come_from_the_entrypoint(self):
+        """A copy would drift, and the test would then prove nothing
+        about the image."""
+        self.assertIn(
+            "opencode_permissions",
+            self.script,
+            "the test must read the permissions out of the entrypoint",
+        )
+        self.assertNotIn(
+            '"action": "external_directory"',
+            self.script,
+            "the test must not carry its own copy of the rules — it has "
+            "to exercise the ones the image ships",
+        )
+
+    def test_it_asserts_that_nothing_was_asked(self):
+        self.assertIn(
+            "permission requested",
+            self.script,
+            "the test must fail when the run asks for a permission — that "
+            "is the failure this issue is about",
+        )
+
+    def test_it_uses_the_scratch_space(self):
+        """The write, the read and the download are the three calls the
+        issue #241 run was refused."""
+        for what in ("probe.txt", "downloaded.txt", "curl"):
+            with self.subTest(what=what):
+                self.assertIn(what, self.script)
 
 
 class TestTheHostContractDroppedTheV1Username(unittest.TestCase):

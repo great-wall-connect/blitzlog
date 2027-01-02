@@ -158,3 +158,27 @@ jobs:
             -v "$RUNNER_TEMP/e2e-logs:/var/log/blitzlog" \
             "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${BUILT_TAG}" \
             sh /plugin-e2e-test.sh
+
+      # The permission policy is what keeps an unattended run alive
+      # (issue #250): a permission with no rule resolves to `ask`, and
+      # nobody is there to answer it — the CLI auto-rejects the tool
+      # call, the agent loses its path and stops, and the run then
+      # exits 0 having changed nothing.
+      #
+      # This proves the scratch space is usable: the model writes a
+      # file under /tmp, reads it back and downloads one, and the run
+      # must not ask for a permission at any point. The session runs
+      # against the mock provider on loopback, so it needs no model
+      # credentials.
+      - name: Permission end-to-end test (the scratch space needs no prompt)
+        run: |
+          . packages/images/agent/container-hardening.env
+          mkdir -p "$RUNNER_TEMP/perm-e2e-workspace"
+          chmod 0777 "$RUNNER_TEMP/perm-e2e-workspace"
+          docker run --rm $BLITZLOG_HARDENING_FLAGS $BLITZLOG_TMPFS_MOUNTS \
+            --entrypoint="" \
+            -v "$PWD/packages/images/agent/permission-e2e-test.sh:/permission-e2e-test.sh:ro" \
+            -v "$RUNNER_TEMP/gh-config:${BLITZLOG_CONTAINER_HOME}/.config/gh:ro" \
+            -v "$RUNNER_TEMP/perm-e2e-workspace:/workspace" \
+            "${REGISTRY}/${OWNER}/${IMAGE_NAME}:${BUILT_TAG}" \
+            sh /permission-e2e-test.sh
