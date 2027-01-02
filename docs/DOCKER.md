@@ -269,7 +269,7 @@ session with the `external_directory` rule removed and asserts that
 OpenCode 1 *refuses* the call. Without that control the OpenCode 1 leg
 would pass on OpenCode 1's own behaviour rather than on the policy.
 
-Two gates keep the policy honest:
+Three gates keep the policy honest:
 
 - `tests/test_entrypoint_model_config.py` renders the config and
   evaluates the rules the way OpenCode does — the last match wins, and
@@ -302,9 +302,21 @@ The autonomous path now measures the run's **output** instead:
   left uncommitted, so counting them would hide the very failure this
   measures.
 
-The commits that count are the ones made **during the run**. An agent
-that branches off another base brings that base's history with it, and
-those commits are older than the run.
+The commits that count are the ones **committed here** — the reflog
+says so, and a timestamp does not. `git log --since` counts every
+commit with a newer date, including one *fetched* from origin while
+the run was going: someone else's work would then pass for the
+agent's, a run that did nothing would look like a run that committed
+something, and the silent success above would stay silent. A reflog
+entry is written for a local commit and for nothing else, so it counts
+the agent's commits and only those — and it needs no timestamp either,
+because a commit the agent *inherited* was never committed here. An
+agent that branches off another base brings that base's history with
+it, and none of it is the agent's output.
+
+`tests/test_autonomous_outcome.py` pins this: it clones a repository
+the way the container does, pushes a commit to `origin` mid-run,
+fetches it, and asserts that the run is still reported as a failure.
 
 ## Security: the container boundary
 

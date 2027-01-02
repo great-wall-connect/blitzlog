@@ -16,7 +16,6 @@ rather than the shape of the source.
 import os
 import subprocess
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -50,6 +49,7 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
         pr=False,
         wip=False,
         branch_from_another_base=False,
+        fetched_commit=False,
     ):
         """Run the outcome block against a repository in a given state.
 
@@ -59,7 +59,8 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             repo = tmp / "repo"
-            repo.mkdir()
+            origin = tmp / "origin.git"
+            seed = tmp / "seed"
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             log_file = tmp / "run.log"
@@ -85,26 +86,45 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
             )
             gh.chmod(0o755)
 
-            def git(*args, date=None):
+            def run_git(where, *args, date=None):
                 env = dict(os.environ)
                 if date:
                     env["GIT_AUTHOR_DATE"] = date
                     env["GIT_COMMITTER_DATE"] = date
                 subprocess.run(
-                    ["git", "-C", str(repo), *args],
+                    ["git", "-C", str(where), *args],
                     check=True,
                     capture_output=True,
                     env=env,
                 )
 
-            git("init", "-q", ".")
+            def git(*args, date=None):
+                run_git(repo, *args, date=date)
+
+            # The container CLONES the repository, and that is what the
+            # agent's own commits have to be told apart from: a clone's
+            # reflog records the clone, not a commit. A base commit
+            # built in place would be a local commit, and the agent
+            # would be credited with work it never did.
+            run_git(tmp, "init", "-q", "--bare", str(origin))
+            seed.mkdir()
+            run_git(seed, "init", "-q", ".")
+            run_git(seed, "config", "user.email", "upstream@example.com")
+            run_git(seed, "config", "user.name", "Upstream")
+            (seed / "README.md").write_text("base\n")
+            run_git(seed, "add", "-A")
+            # The upstream commit is recent, exactly as a real one is:
+            # a count that keys on a timestamp would pick it up.
+            run_git(seed, "commit", "-q", "-m", "base")
+            run_git(seed, "remote", "add", "origin", str(origin))
+            run_git(seed, "push", "-q", "-u", "origin", "HEAD")
+            subprocess.run(
+                ["git", "clone", "-q", str(origin), str(repo)],
+                check=True,
+                capture_output=True,
+            )
             git("config", "user.email", "agent@example.com")
             git("config", "user.name", "Agent")
-            (repo / "README.md").write_text("base\n")
-            git("add", "-A")
-            # The base commit is old: it is what the agent starts from,
-            # not something the agent made.
-            git("commit", "-q", "-m", "base", date="2020-01-01T00:00:00Z")
             base = subprocess.run(
                 ["git", "-C", str(repo), "rev-parse", "HEAD"],
                 check=True,
@@ -112,9 +132,16 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
                 text=True,
             ).stdout.strip()
 
-            # The epoch the run started at. Everything the agent commits
-            # comes after it.
-            epoch = int(time.time())
+            if fetched_commit:
+                # Someone else pushes while the run is going, and the
+                # agent fetches it. That commit is NOT the agent's —
+                # it was never committed here — and a count that keys
+                # on a timestamp would claim it was.
+                (seed / "upstream.txt").write_text("someone else's work\n")
+                run_git(seed, "add", "-A")
+                run_git(seed, "commit", "-q", "-m", "feat: someone else's commit")
+                run_git(seed, "push", "-q", "origin", "HEAD")
+                git("fetch", "-q", "origin")
 
             for index, message in enumerate(autosave_commits):
                 (repo / f"autosave-{index}.txt").write_text("checkpoint\n")
@@ -145,8 +172,6 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
                     "set -eu",
                     f'cd "{repo}"',
                     'log() { printf \'%s\\n\' "$*" >> "' + str(log_file) + '"; }',
-                    f'BASE_COMMIT="{base}"',
-                    f'CLONE_EPOCH="{epoch}"',
                     'CURRENT_BRANCH="main"',
                     'WIP=" M uncommitted.txt"' if wip else 'WIP=""',
                     "EXIT=0",
@@ -210,6 +235,31 @@ class TestTheAutonomousRunReportsItsOutcome(unittest.TestCase):
         failed run.
         """
         result = self._run(branch_from_another_base=True)
+        self.assertEqual(result["exit"], 1, result["log"])
+
+    def test_a_commit_fetched_during_the_run_is_not_the_agents(self):
+        """Someone else's work must not pass for the agent's.
+
+        The container clones the repository, and the agent may fetch
+        while it works — a commit pushed to origin during the run
+        arrives with a fresh timestamp. It is not the agent's commit
+        (it was never committed here), so counting it would make a
+        run that did nothing look like a run that committed
+        something — and the silent success this measures would stay
+        silent.
+        """
+        result = self._run(fetched_commit=True)
+        self.assertEqual(
+            result["exit"],
+            1,
+            f"a fetched commit must not count as the agent's: {result['log']}",
+        )
+        self.assertIn("no commit", result["log"])
+
+    def test_the_cloned_history_is_not_the_agents(self):
+        """The base commit the clone brought is not the agent's work
+        either — and it carries the upstream's own timestamp."""
+        result = self._run()
         self.assertEqual(result["exit"], 1, result["log"])
 
     def test_a_run_that_committed_is_not_a_failure(self):

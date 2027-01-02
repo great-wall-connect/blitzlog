@@ -911,20 +911,6 @@ if [ "$MODE" = "autonomous" ]; then
     git clone "https://github.com/${REPO}.git" repo
     cd repo
 
-    # The commit the agent starts from, and the time it started.
-    #
-    # Both answer the same question — "did the agent make anything?" —
-    # from the repository rather than from the agent's own account of
-    # what it did. The base commit is what the tree is compared
-    # against; the epoch is what separates the commits the agent made
-    # during the run from the ones it inherited. An agent that branches
-    # off another base (issue #241 branched off `epic/install`) brings
-    # that base's history with it, and those commits are older than
-    # the run — they are not the agent's output.
-    BASE_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
-    CLONE_EPOCH=$(date +%s)
-    log "Base commit: ${BASE_COMMIT:-unknown} (epoch ${CLONE_EPOCH})"
-
     # Project-side bootstrap (mirrors the current _install_toolchain_script)
     if [ -f mise.toml ] || [ -f .tool-versions ]; then
         install_mise
@@ -1013,17 +999,28 @@ if [ "$MODE" = "autonomous" ]; then
     # FAILED run: the reason is named in the log, on the issue, and in
     # the exit code the host sees.
     #
-    # The commits the agent made are the ones made DURING the run.
+    # The commits the agent made ITSELF come from the reflog, not from
+    # a timestamp. `git log --since` counts every commit with a newer
+    # date, and that includes a commit FETCHED from origin during the
+    # run — someone else's work would then pass for the agent's, a run
+    # that did nothing would look like a run that committed something,
+    # and the silent success this measures would stay silent. A
+    # reflog entry is written for a local commit and for nothing else,
+    # so it counts the agent's commits and only those.
+    #
+    # The reflog needs no timestamp either: a commit the agent
+    # INHERITED was never committed here. An agent that branches off
+    # another base (issue #241 branched off `epic/install`) brings
+    # that base's history with it, and none of it is the agent's
+    # output.
+    #
     # The autosave checkpoints (the periodic plugin's and the final
     # save's) commit what the agent left uncommitted, so they carry
     # the agent's work without being its output — counting them would
     # turn "the agent did nothing" into "the agent committed
     # something" and hide the very failure this measures.
-    AGENT_COMMITS=0
-    if [ -n "$BASE_COMMIT" ] && [ -n "$CLONE_EPOCH" ]; then
-        AGENT_COMMITS=$(git log --since="@$CLONE_EPOCH" --all --format='%s' 2>/dev/null \
-            | awk '!/^autosave: / { n++ } END { print n + 0 }') || AGENT_COMMITS=0
-    fi
+    AGENT_COMMITS=$(git reflog show --format='%gs' HEAD 2>/dev/null \
+        | awk '/^commit/ && !/^commit: autosave: / { n++ } END { print n + 0 }') || AGENT_COMMITS=0
 
     # A PR is the deliverable (see AGENTS.md): the agent opens it from
     # the branch it worked on. Every local branch is checked, not just
